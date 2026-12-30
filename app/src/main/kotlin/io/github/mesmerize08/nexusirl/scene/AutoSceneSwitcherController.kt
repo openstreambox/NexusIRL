@@ -87,13 +87,24 @@ object AutoSceneSwitcherController {
                 syncState(database)
             }
         }
+        scope.launch {
+            StreamController.selectedSceneId.collect { sceneId ->
+                engine.onSelectedSceneChanged(sceneId)
+            }
+        }
     }
 
-    /** Selects [id] as the active switcher (or null to turn off) and persists it. */
-    fun setSwitcher(context: Context, id: UUID?) {
+    /**
+     * Selects [id] as the active switcher (or null to turn off) and persists it.
+     * Returns false without modifying settings or state when [id] does not match any switcher.
+     */
+    fun setSwitcher(context: Context, id: UUID?): Boolean {
         start(context)
-        val settingsStore = store ?: return
-        switcher?.setSwitcher(id)
+        val settingsStore = store ?: return false
+        val engine = switcher ?: return false
+        if (!engine.setSwitcher(id)) {
+            return false
+        }
         settingsStore.update { db ->
             if (db.autoSceneSwitchers.switcherId == id) {
                 db
@@ -102,6 +113,7 @@ object AutoSceneSwitcherController {
             }
         }
         syncState(settingsStore.current)
+        return true
     }
 
     /** Deletes switcher [id], turning auto switching off if it was the selected one. */
@@ -143,17 +155,16 @@ object AutoSceneSwitcherController {
     /**
      * Matches Moblin's `isSceneVideoSourceActive`: phone cameras and "None" count as active.
      *
-     * For RTMP scenes we query [IngestController.isStreamConnected] rather than `isStreamReady`:
-     * NexusIRL decodes an [io.github.mesmerize08.nexusirl.media.pipeline.ingest.IngestSource]
-     * lazily only after its scene is shown in `VideoPipeline`, so `isStreamReady` stays false
-     * while another scene is on air. `isStreamConnected` reflects an active, non-ended publisher
-     * and drops immediately on disconnect or decoder failure.
+     * For RTMP scenes we query [IngestController.isStreamVideoAvailable] (video config, a
+     * startable buffered key frame or already-started decoder, and recent video within 5 s):
+     * `isStreamReady` stays false off-air because decoding is lazy, while `isStreamConnected`
+     * alone would accept an audio-only or stalled publisher.
      */
     internal fun isSceneVideoSourceActive(scenes: List<SettingsScene>, sceneId: UUID): Boolean {
         val scene = scenes.firstOrNull { it.enabled && it.id == sceneId } ?: return false
         return when (scene.camera) {
             SceneCamera.BACK, SceneCamera.FRONT, SceneCamera.NONE -> true
-            SceneCamera.RTMP -> IngestController.isStreamConnected(scene.rtmpCameraId)
+            SceneCamera.RTMP -> IngestController.isStreamVideoAvailable(scene.rtmpCameraId)
         }
     }
 

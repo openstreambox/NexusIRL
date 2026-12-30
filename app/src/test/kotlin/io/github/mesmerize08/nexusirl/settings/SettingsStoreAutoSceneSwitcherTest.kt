@@ -71,6 +71,18 @@ class SettingsStoreAutoSceneSwitcherTest {
         assertTrue(store.current.autoSceneSwitchers.switchers.isEmpty())
     }
 
+    @Test
+    fun explicitNullSettingsAndUnknownDataSurvive() {
+        val store = SettingsStore(File(directory, "settings.json"), InMemorySecretStore())
+        store.import(
+            """{"autoSceneSwitchers":{"switcherId":null,"future":17,"switchers":[{"name":"Loop","scenes":[{"sceneId":null,"extraData":true}]}]}}""",
+        )
+        val json = SwiftJson.parseToJsonElement(store.exportJson()) as JsonObject
+        val switches = json.getValue("autoSceneSwitchers") as JsonObject
+        assertTrue("future" in switches && "extraData" in switches.toString())
+        assertTrue("switcherId" in switches && "sceneId" in switches.toString(), switches.toString())
+    }
+
     private fun assertContainsAll(expected: JsonElement, actual: JsonElement, path: String) {
         when (expected) {
             is JsonObject -> {

@@ -70,6 +70,7 @@ class IngestSource(
     private val schedule = IngestDecodeSchedule()
     private val watchdog = IngestNoPictureWatchdog()
     private val inFlight = IngestDecoderInFlight()
+    private val videoAvailability = IngestVideoAvailability(VIDEO_STALE_NANOS)
     private val video = BufferedVideo<IngestVideoDecoder.DecodedFrame>(
         name = name,
         update = true,
@@ -135,6 +136,20 @@ class IngestSource(
     /** Ended or closed: nothing more is decoded or rendered. */
     val isEnded: Boolean get() = !isActive
 
+    /**
+     * True while this source is active, has a video configuration, has a buffered key frame to
+     * start from (or already started decoding from one), and has received video within
+     * [VIDEO_STALE_NANOS]. Safe to query before the source has ever been shown on a surface.
+     */
+    val hasUsableVideo: Boolean
+        get() {
+            if (!isActive) return false
+            val now = clock.nanoTime()
+            return synchronized(videoLock) {
+                isActive && videoAvailability.isAvailable(now, jitter.hasKeyFrame())
+            }
+        }
+
     /** The PTS of the frame [updateVideo] rendered last (for tests). */
     @Volatile
     internal var lastRenderedPtsNanos = 0L
@@ -180,6 +195,7 @@ class IngestSource(
             videoCodec = codec
             videoConfig = config.copyOf()
             restartVideo()
+            videoAvailability.onVideoConfig()
             surface?.let { configureDecoder(codec, config, it) }
         }
     }
@@ -194,6 +210,7 @@ class IngestSource(
             // Data again after a pause: whatever the decoder held back is not a dead decoder.
             lastAddNanos?.let { if (now - it > RESTART_GAP_NANOS) watchdog.onRestart() }
             lastAddNanos = now
+            videoAvailability.onVideoUnit(now)
             jitter.add(IngestVideoAccessUnit(isKeyFrame, ptsNanos, dtsNanos, lengthPrefixed))
         }
     }
@@ -328,6 +345,7 @@ class IngestSource(
         video.clear()
         inFlight.clear()
         watchdog.onRestart()
+        videoAvailability.onRestart()
         newestDecodedPtsNanos = null
         lastDecodedPtsNanos = null
         skipDecodedBeforeNanos = null
@@ -347,6 +365,7 @@ class IngestSource(
         video.clear()
         inFlight.clear()
         watchdog.onRestart()
+        videoAvailability.onRestart()
         newestDecodedPtsNanos = null
         lastDecodedPtsNanos = null
         skipDecodedBeforeNanos = jitter.oldestPtsNanos()
@@ -359,6 +378,7 @@ class IngestSource(
             val unit = jitter.takeDue(limitDtsNanos) ?: return
             inFlight.add(unit.ptsNanos)
             watchdog.onQueued(now)
+            if (unit.isKeyFrame) videoAvailability.onKeyFrameQueuedToDecoder()
             videoDecoder.queue(unit)
         }
     }
@@ -417,6 +437,7 @@ class IngestSource(
             jitter.clear()
             video.clear()
             inFlight.clear()
+            videoAvailability.onShutdown()
             // The decoder is closed: nothing decodes into it any more.
             releaseParking()
         }
@@ -464,6 +485,9 @@ class IngestSource(
     companion object {
         /** Sources decoding video at once in the process (spec decision 7). */
         const val MAX_DECODING = 2
+
+        /** How long without incoming video before a publisher no longer counts as usable video. */
+        const val VIDEO_STALE_NANOS = IngestVideoAvailability.DEFAULT_STALE_NANOS
 
         private const val TAG = "IngestSource"
         private const val CHUNK_FRAMES = 1024

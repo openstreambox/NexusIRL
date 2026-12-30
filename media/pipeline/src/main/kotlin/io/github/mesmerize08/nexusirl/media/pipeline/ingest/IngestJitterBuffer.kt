@@ -32,6 +32,9 @@ class IngestJitterBuffer(
 
     val size: Int get() = units.size
 
+    /** True while the buffer holds at least one key frame a decoder can start from. */
+    fun hasKeyFrame(): Boolean = units.any { it.isKeyFrame }
+
     /** Adds a unit, in DTS order as received. */
     fun add(incoming: IngestVideoAccessUnit) {
         if (waitingForKeyFrame && !incoming.isKeyFrame) return

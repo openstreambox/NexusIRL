@@ -428,4 +428,177 @@ class AutoSceneSwitcherTest {
         assertEquals(false, AutoSceneSwitcher.shouldTick(id, uiVisible = false, live = false, recording = false))
         assertEquals(false, AutoSceneSwitcher.shouldTick(null, uiVisible = true, live = true, recording = true))
     }
+
+    @Test
+    fun removingPlayingEntryStillLeavesOnDisconnect() {
+        val eRtmp = SettingsAutoSceneSwitcherScene(sceneId = rtmpScene.id, time = 300)
+        val eBack = SettingsAutoSceneSwitcherScene(sceneId = backScene.id, time = 5)
+        val sw = SettingsAutoSceneSwitcher(scenes = listOf(eRtmp, eBack))
+        val h = Harness(SettingsAutoSceneSwitchers(switcherId = sw.id, switchers = listOf(sw)))
+        h.connectedRtmp += rtmpStreamId
+        h.tickSeconds()
+        assertEquals(rtmpScene.id, h.currentSelected)
+
+        // Remove playing entry from switcher while RTMP is on air, then disconnect RTMP.
+        h.switchers = SettingsAutoSceneSwitchers(switcherId = sw.id, switchers = listOf(sw.copy(scenes = listOf(eBack))))
+        h.switcher.onSettingsChanged()
+        h.connectedRtmp.clear()
+        h.switcher.onVideoSourceDisconnected()
+        assertEquals(backScene.id, h.currentSelected)
+    }
+
+    @Test
+    fun noReselectWhenOnlyOneSceneAvailable() {
+        val sw = SettingsAutoSceneSwitcher(
+            scenes = listOf(
+                SettingsAutoSceneSwitcherScene(sceneId = backScene.id, time = 5),
+                SettingsAutoSceneSwitcherScene(sceneId = rtmpScene.id, time = 5),
+            ),
+        )
+        val h = Harness(SettingsAutoSceneSwitchers(switcherId = sw.id, switchers = listOf(sw)))
+        h.tickSeconds(3600)
+        assertEquals(1, h.selectedHistory.size)
+    }
+
+    @Test
+    fun skipUnavailableBeforeTestingShuffleRepeat() {
+        val a = SettingsAutoSceneSwitcherScene(sceneId = backScene.id, time = 5)
+        val b = SettingsAutoSceneSwitcherScene(sceneId = frontScene.id, time = 5)
+        val c = SettingsAutoSceneSwitcherScene(sceneId = rtmpScene.id, time = 5)
+        val sw = SettingsAutoSceneSwitcher(shuffle = true, scenes = listOf(a, b, c))
+        var round = 0
+        val h = Harness(
+            initialSwitchers = SettingsAutoSceneSwitchers(switcherId = sw.id, switchers = listOf(sw)),
+            shuffleFn = { q ->
+                q.clear()
+                q.addAll(if (round++ == 0) listOf(b.id, a.id, c.id) else listOf(a.id, b.id, c.id))
+            },
+        )
+        h.tickSeconds()
+        assertEquals(a.id, h.switcher.currentSwitcherSceneId)
+        h.tickSeconds(5)
+        assertEquals(b.id, h.switcher.currentSwitcherSceneId)
+        h.tickSeconds(5)
+        assertEquals(a.id, h.switcher.currentSwitcherSceneId)
+    }
+
+    @Test
+    fun unrelatedPublishMustNotInterruptManualChoice() {
+        val sw = SettingsAutoSceneSwitcher(
+            scenes = listOf(
+                SettingsAutoSceneSwitcherScene(sceneId = backScene.id, time = 300),
+                SettingsAutoSceneSwitcherScene(sceneId = frontScene.id, time = 5),
+            ),
+        )
+        val h = Harness(SettingsAutoSceneSwitchers(switcherId = sw.id, switchers = listOf(sw)))
+        h.tickSeconds()
+        assertEquals(backScene.id, h.currentSelected)
+        // User manually picks offline RTMP camera while waiting for it; another camera publishes.
+        h.currentSelected = rtmpScene.id
+        h.connectedRtmp += rtmpStream2Id
+        h.switcher.onVideoSourceDisconnected()
+        assertEquals(rtmpScene.id, h.currentSelected)
+    }
+
+    @Test
+    fun staleSelectionNotActive() {
+        val h = Harness(SettingsAutoSceneSwitchers(switcherId = UUID.randomUUID(), switchers = emptyList()))
+        h.tickSeconds()
+        assertNull(h.switcher.currentSwitcherId)
+    }
+
+    @Test
+    fun appendDuringActiveSceneKeepsUpcomingOrder() {
+        val sw = SettingsAutoSceneSwitcher(
+            scenes = listOf(
+                SettingsAutoSceneSwitcherScene(sceneId = backScene.id, time = 5),
+                SettingsAutoSceneSwitcherScene(sceneId = frontScene.id, time = 5),
+            ),
+        )
+        val h = Harness(SettingsAutoSceneSwitchers(switcherId = sw.id, switchers = listOf(sw)))
+        h.tickSeconds()
+        assertEquals(backScene.id, h.currentSelected)
+        val updated = sw.copy(scenes = sw.scenes + SettingsAutoSceneSwitcherScene(sceneId = noneScene.id, time = 5))
+        h.switchers = SettingsAutoSceneSwitchers(switcherId = sw.id, switchers = listOf(updated))
+        h.switcher.onSettingsChanged()
+        h.tickSeconds(5)
+        assertEquals(frontScene.id, h.currentSelected)
+    }
+
+    @Test
+    fun differentScenesWithSamePhoneCameraStillSwitch() {
+        val backWidgetScene = SettingsScene(
+            id = UUID.fromString("00000000-0000-4000-8000-000000000009"),
+            name = "BackWidget",
+            cameraPosition = "Back",
+        )
+        val sw = SettingsAutoSceneSwitcher(
+            scenes = listOf(
+                SettingsAutoSceneSwitcherScene(sceneId = backScene.id, time = 5),
+                SettingsAutoSceneSwitcherScene(sceneId = backWidgetScene.id, time = 5),
+            ),
+        )
+        val h = Harness(
+            initialSwitchers = SettingsAutoSceneSwitchers(switcherId = sw.id, switchers = listOf(sw)),
+            initialScenes = listOf(backScene, backWidgetScene),
+        )
+        h.tickSeconds(1)
+        assertEquals(backScene.id, h.currentSelected)
+        h.tickSeconds(5)
+        assertEquals(backWidgetScene.id, h.currentSelected)
+        h.tickSeconds(5)
+        assertEquals(backScene.id, h.currentSelected)
+        assertEquals(3, h.selectedHistory.size)
+    }
+
+    @Test
+    fun manualSelectionHoldsUntilOriginalDeadline() {
+        val sw = SettingsAutoSceneSwitcher(
+            scenes = listOf(
+                SettingsAutoSceneSwitcherScene(sceneId = backScene.id, time = 10),
+                SettingsAutoSceneSwitcherScene(sceneId = frontScene.id, time = 5),
+            ),
+        )
+        val h = Harness(SettingsAutoSceneSwitchers(switcherId = sw.id, switchers = listOf(sw)))
+        h.tickSeconds()
+        assertEquals(backScene.id, h.currentSelected)
+        h.currentSelected = noneScene.id
+        h.switcher.onSelectedSceneChanged(noneScene.id)
+        h.switcher.onVideoSourceDisconnected()
+        h.tickSeconds(9)
+        assertEquals(noneScene.id, h.currentSelected)
+        h.tickSeconds()
+        assertEquals(frontScene.id, h.currentSelected)
+    }
+
+    @Test
+    fun unknownSwitcherIdRejectedWithoutMutatingState() {
+        val sw = SettingsAutoSceneSwitcher(scenes = listOf(SettingsAutoSceneSwitcherScene(sceneId = backScene.id, time = 5)))
+        val h = Harness(SettingsAutoSceneSwitchers(switcherId = sw.id, switchers = listOf(sw)))
+        assertEquals(sw.id, h.switcher.currentSwitcherId)
+        assertEquals(false, h.switcher.setSwitcher(UUID.randomUUID()))
+        assertEquals(sw.id, h.switcher.currentSwitcherId)
+        assertEquals(true, h.switcher.setSwitcher(null))
+        assertNull(h.switcher.currentSwitcherId)
+        assertEquals(false, h.switcher.setSwitcher(UUID.randomUUID()))
+        assertNull(h.switcher.currentSwitcherId)
+    }
+
+    @Test
+    fun oneEntryKeepsWorkingAfterDisconnectAndReturn() {
+        val sw = SettingsAutoSceneSwitcher(scenes = listOf(SettingsAutoSceneSwitcherScene(sceneId = rtmpScene.id, time = 5)))
+        val h = Harness(SettingsAutoSceneSwitchers(switcherId = sw.id, switchers = listOf(sw)))
+        h.connectedRtmp += rtmpStreamId
+        h.tickSeconds()
+        h.connectedRtmp.clear()
+        h.switcher.onVideoSourceDisconnected()
+        h.tickSeconds(10)
+        assertEquals(1, h.selectedHistory.size)
+        assertEquals(1, h.logs.size)
+        h.currentSelected = frontScene.id
+        h.switcher.onSelectedSceneChanged(frontScene.id)
+        h.connectedRtmp += rtmpStreamId
+        h.tickSeconds()
+        assertEquals(rtmpScene.id, h.currentSelected)
+    }
 }

@@ -585,6 +585,7 @@ object StreamController {
             liveStream?.let(ObsController::onStop)
             liveStream = null
         }
+        AutoSceneSwitcherController.updateLifecycle(context, uiVisible = uiVisible, live = isLive, recording = activeRecording != null)
         MoblinkStreamerController.stopTunnels()
         val appContext = context.applicationContext
         captureControl.run({ stopping?.stop() }) { afterCaptureEnded(appContext) }
@@ -760,6 +761,7 @@ object StreamController {
         val active = activeRecording ?: return onResult(RecordingResult.NOTHING_RECORDED)
         activeRecording = null
         mutableRecording.value = null
+        AutoSceneSwitcherController.updateLifecycle(context, uiVisible = uiVisible, live = isLive, recording = false)
         val appContext = context.applicationContext
         captureControl.run({
             active.file?.let { finishRecording(appContext, it) } ?: RecordingResult.NOTHING_RECORDED

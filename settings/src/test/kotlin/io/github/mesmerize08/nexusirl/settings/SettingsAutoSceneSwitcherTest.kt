@@ -3,6 +3,7 @@ package io.github.mesmerize08.nexusirl.settings
 import io.github.mesmerize08.nexusirl.core.codable.SwiftJson
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -90,11 +91,14 @@ class SettingsAutoSceneSwitcherTest {
         val exported = SwiftJson.parseToJsonElement(database.toJson())
         assertContainsAll(original, exported, "$")
 
-        // Verify null sceneId is omitted (Swift JSONEncoder convention), not written as null.
+        // Verify explicit null is emitted for null sceneId and switcherId, matching Moblin's custom encoder.
         val exportedEntry2 = exported.jsonObject["autoSceneSwitchers"]!!
             .jsonObject["switchers"]!!.jsonArray[0]
             .jsonObject["scenes"]!!.jsonArray[1].jsonObject
-        assertFalse("sceneId" in exportedEntry2)
+        assertEquals(JsonNull, exportedEntry2["sceneId"])
+
+        val offJson = SwiftJson.parseToJsonElement(Database.fromJson("""{"autoSceneSwitchers":{"switcherId":null}}""").toJson())
+        assertEquals(JsonNull, offJson.jsonObject["autoSceneSwitchers"]!!.jsonObject["switcherId"])
     }
 
     private fun assertContainsAll(expected: JsonElement, actual: JsonElement, path: String) {

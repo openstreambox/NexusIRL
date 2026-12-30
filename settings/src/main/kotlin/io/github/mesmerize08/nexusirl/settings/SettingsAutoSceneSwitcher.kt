@@ -9,8 +9,13 @@ import io.github.mesmerize08.nexusirl.core.codable.SwiftPreservingSerializer
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.KeepGeneratedSerializer
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.Transient
+import kotlinx.serialization.encoding.Encoder
+import kotlinx.serialization.json.JsonEncoder
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import java.util.UUID
 
 private val EMPTY_EXTRA = JsonObject(emptyMap())
@@ -24,7 +29,16 @@ data class SettingsAutoSceneSwitcherScene(
     val time: Int = DEFAULT_TIME,
     @Transient override var extra: JsonObject = EMPTY_EXTRA,
 ) : SwiftPreserving {
-    object Serializer : SwiftPreservingSerializer<SettingsAutoSceneSwitcherScene>(generatedSerializer())
+    // Upstream calls generic KeyedEncodingContainer.encode(_:forKey:) for sceneId, emitting explicit null.
+    object Serializer : SwiftPreservingSerializer<SettingsAutoSceneSwitcherScene>(generatedSerializer()) {
+        override fun serialize(encoder: Encoder, value: SettingsAutoSceneSwitcherScene) {
+            val jsonEncoder = encoder as? JsonEncoder
+                ?: throw SerializationException("${descriptor.serialName} supports JSON only")
+            val modelled = jsonEncoder.json.encodeToJsonElement(generatedSerializer(), value).jsonObject
+            val withNull = if (value.sceneId == null) modelled + ("sceneId" to JsonNull) else modelled
+            jsonEncoder.encodeJsonElement(JsonObject(value.extra + withNull))
+        }
+    }
 
     companion object {
         const val DEFAULT_TIME = 15
@@ -56,5 +70,14 @@ data class SettingsAutoSceneSwitchers(
     val switchers: List<SettingsAutoSceneSwitcher> = emptyList(),
     @Transient override var extra: JsonObject = EMPTY_EXTRA,
 ) : SwiftPreserving {
-    object Serializer : SwiftPreservingSerializer<SettingsAutoSceneSwitchers>(generatedSerializer())
+    // Upstream calls generic KeyedEncodingContainer.encode(_:forKey:) for switcherId, emitting explicit null.
+    object Serializer : SwiftPreservingSerializer<SettingsAutoSceneSwitchers>(generatedSerializer()) {
+        override fun serialize(encoder: Encoder, value: SettingsAutoSceneSwitchers) {
+            val jsonEncoder = encoder as? JsonEncoder
+                ?: throw SerializationException("${descriptor.serialName} supports JSON only")
+            val modelled = jsonEncoder.json.encodeToJsonElement(generatedSerializer(), value).jsonObject
+            val withNull = if (value.switcherId == null) modelled + ("switcherId" to JsonNull) else modelled
+            jsonEncoder.encodeJsonElement(JsonObject(value.extra + withNull))
+        }
+    }
 }
