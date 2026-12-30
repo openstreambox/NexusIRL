@@ -30,7 +30,8 @@ and versions follow [Semantic Versioning](https://semver.org) (0.x: anything may
 ### Fixed
 - The picture no longer falls behind the sound on a phone that misses frames.
 - Ending a stream or a recording no longer hangs when the video encoder does.
-- Additional destinations keep asking for a key frame until their picture starts, as the main one already did.
+- Additional destinations keep asking for a key frame every 250 ms until their picture starts, as the main one already did.
+- RTMP streams keep the real time between the first picture and the first sound, instead of starting both at zero.
 - Stopping the remote control assistant no longer hangs when its streamer is closing the connection.
 - Ignore replies for old Moblink tunnels after switching or stopping a stream.
 
