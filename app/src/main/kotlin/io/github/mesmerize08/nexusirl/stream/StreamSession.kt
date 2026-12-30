@@ -30,6 +30,7 @@ import io.github.mesmerize08.nexusirl.transport.srt.net.DatagramUdpLinkFactory
 import io.github.mesmerize08.nexusirl.transport.srt.net.InterfaceType
 import io.github.mesmerize08.nexusirl.transport.srt.srtla.BondingConnection
 import io.github.mesmerize08.nexusirl.transport.srt.srtla.ConnectionPriorities
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -358,6 +359,13 @@ class StreamSession(
                 override fun onMoblinkDestinationAddress(host: String, port: Int) {
                     if (!ending) {
                         MoblinkStreamerController.startTunnels(host, port)
+                    }
+                }
+
+                // Upstream moblinkStreamerRestartTunnel: a relay path failed, ask it for a new tunnel.
+                override fun onMoblinkRestartTunnel(relayId: UUID) {
+                    if (!ending && eventGeneration == generation && !stopped) {
+                        MoblinkStreamerController.restartTunnel(relayId)
                     }
                 }
             },

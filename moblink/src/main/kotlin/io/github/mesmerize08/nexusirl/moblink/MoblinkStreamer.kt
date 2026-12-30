@@ -1,4 +1,4 @@
-// Port of Moblin/Moblink/MoblinkStreamer.swift @97e26d2: the streamer side, which uses other phones
+// Port of Moblin/Moblink/MoblinkStreamer.swift @6c649424f: the streamer side, which uses other phones
 // on the same Wi-Fi as extra SRTLA paths. Adds docs/PORT_PLAN.md §9.6: local interfaces only and a
 // wrong-password lockout.
 package io.github.mesmerize08.nexusirl.moblink
@@ -135,6 +135,16 @@ class MoblinkStreamer(
         }
     }
 
+    /** Upstream `restartTunnel`: a relay's SRTLA path failed, ask it for a new tunnel. */
+    fun restartTunnel(relayId: UUID) {
+        synchronized(lock) {
+            val target = destination ?: return
+            val relay = relays.values.firstOrNull { it.identified && it.relayId == relayId } ?: return
+            listener.log("Relay ${relay.name}: restarting tunnel")
+            startTunnel(relay, target)
+        }
+    }
+
     /** Upstream `updateStatus` + `getStatuses`: asks every relay for battery and thermal state. */
     fun updateStatus() {
         val identified = synchronized(lock) { relays.values.filter { it.identified } }
@@ -166,8 +176,8 @@ class MoblinkStreamer(
     private fun startTunnel(relay: Relay, target: Destination) {
         if (destination !== target || relays[relay.socket] !== relay) return
         relay.clearTunnel()
-        // A removal listener can synchronously stop or replace this start.
-        if (destination !== target || relays[relay.socket] !== relay) return
+        // A removal listener can synchronously stop, replace or restart this start.
+        if (destination !== target || relays[relay.socket] !== relay || relay.tunnelRequestId != null) return
         val (address, destinationPort) = target
         relay.tunnelRequestId = relay.request(MoblinkRequest.StartTunnel(address, destinationPort)) { result, data ->
             relay.tunnelRequestId = null

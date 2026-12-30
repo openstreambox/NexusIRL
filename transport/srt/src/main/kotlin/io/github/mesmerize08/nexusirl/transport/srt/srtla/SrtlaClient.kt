@@ -62,6 +62,7 @@ class SrtlaClient(
     private var priorities = normalizePriorities(connectionPriorities)
     private var latestFlushDataPacketsTime = clock.nanoTime()
     private var availableInterfaces: List<BondingInterface> = emptyList()
+    private val moblinkRestart = MoblinkTunnelRestart(executor, listener::onMoblinkRestartTunnel)
 
     init {
         if (passThrough) {
@@ -111,6 +112,7 @@ class SrtlaClient(
         }
         remoteConnections = ArrayList()
         connectTimer?.cancel()
+        moblinkRestart.stop()
         state = State.IDLE
     }
 
@@ -173,6 +175,12 @@ class SrtlaClient(
             if (state == State.IDLE) {
                 return@execute
             }
+            moblinkRestart.onTunnelAdded(relayId)
+            val existing = remoteConnections.filter { it.relayId == relayId }
+            for (old in existing) {
+                stopRemote(old)
+                remoteConnections.remove(old)
+            }
             val connection = newRemoteConnection(InterfaceType.OTHER, via, getRelayConnectionPriority(relayId), relayId, name)
             connection.listener = remoteListener
             connection.start(host, port)
@@ -188,6 +196,7 @@ class SrtlaClient(
             }
             val connection = remoteConnections.firstOrNull { it.destinationHost == host && it.destinationPort == port }
                 ?: return@execute
+            connection.relayId?.let(moblinkRestart::onTunnelRemoved)
             stopRemote(connection)
             remoteConnections.remove(connection)
         }
@@ -213,6 +222,7 @@ class SrtlaClient(
                     },
                 )
             }
+            moblinkRestart.onPrioritiesChanged { relayId -> getRelayConnectionPriority(relayId) > 0f }
         }
     }
 
@@ -364,8 +374,12 @@ class SrtlaClient(
             }
         }
 
+        override fun onDataCarried(connection: RemoteConnection) {
+            connection.relayId?.let(moblinkRestart::onDataCarried)
+        }
+
         override fun onMoblinkReconnect(connection: RemoteConnection) {
-            connection.relayId?.let { listener.onMoblinkRestartTunnel(it) }
+            connection.relayId?.let { moblinkRestart.onPathFailed(it, connection.isEnabled()) }
         }
     }
 

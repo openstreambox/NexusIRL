@@ -29,7 +29,7 @@ import java.util.UUID
  * or NexusIRL's relay find it (mDNS `_moblink._tcp`) and lend their mobile data as extra SRTLA
  * paths while live. Only LAN, hotspot and Tailscale connections are accepted, never mobile data.
  *
- * Call from the main thread, except [startTunnels] and [stopTunnels] (any thread).
+ * Call from the main thread, except [startTunnels], [stopTunnels] and [restartTunnel] (any thread).
  */
 @SuppressLint("StaticFieldLeak") // Holds only the application context.
 object MoblinkStreamerController {
@@ -187,6 +187,11 @@ object MoblinkStreamerController {
     /** Upstream `stopTunnels`: the stream ended. Any thread. */
     fun stopTunnels() {
         streamer?.stopTunnels()
+    }
+
+    /** Upstream `restartTunnel`: a relay path failed, ask it for a new tunnel. Any thread. */
+    fun restartTunnel(relayId: UUID) {
+        streamer?.let { current -> Thread({ current.restartTunnel(relayId) }, "moblink-restart").apply { isDaemon = true }.start() }
     }
 
     private const val STATUS_MILLIS = 10_000L

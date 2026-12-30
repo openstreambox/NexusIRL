@@ -18,6 +18,7 @@ import io.github.mesmerize08.nexusirl.transport.srt.srtla.SrtlaClient
 import io.github.mesmerize08.nexusirl.transport.srt.srtla.SrtlaClientListener
 import java.net.URI
 import java.net.URLDecoder
+import java.util.UUID
 
 /** Parsed `srt://` or `srtla://` stream URL. */
 data class SrtUrl(
@@ -105,6 +106,9 @@ class SrtStream(
 
         /** SRTLA: where Moblink relays should tunnel to (upstream `moblinkStreamerDestinationAddress`). */
         fun onMoblinkDestinationAddress(host: String, port: Int) {}
+
+        /** SRTLA: one Moblink relay's path failed, ask it for a new tunnel (upstream `moblinkStreamerRestartTunnel`). */
+        fun onMoblinkRestartTunnel(relayId: UUID) {}
     }
 
     private val url = SrtUrl.parse(config.url)
@@ -282,6 +286,8 @@ class SrtStream(
         }
 
         override fun onMoblinkDestinationAddress(address: String, port: Int) = listener.onMoblinkDestinationAddress(address, port)
+
+        override fun onMoblinkRestartTunnel(relayId: UUID) = listener.onMoblinkRestartTunnel(relayId)
     }
 
     private val senderListener = object : SrtSender.Listener {
