@@ -18,7 +18,9 @@ and versions follow [Semantic Versioning](https://semver.org) (0.x: anything may
   microphones, the order of an imported Moblin microphone list decides; otherwise the newest stream
   comes first. A phone microphone that is busy after a network one is tried again every 3 seconds.
 - Adaptive video resolution (Streams → edit → Video → Adaptive resolution, off by default): lowers encoding resolution when the bitrate drops and steps back up after 3 seconds of recovery, while keeping local recordings at full size.
-- Adaptive bitrate for RTMP streams (following each stream's RTMP adaptive bitrate setting).
+- Adaptive bitrate for RTMP streams, on by default as in Moblin: a stream starts at a low bitrate, climbs to the
+  configured one and goes down again when the connection cannot keep up. To always send the configured bitrate, turn
+  it off under Streams → edit → RTMP → Adaptive bitrate. Earlier versions had the setting, but it did nothing.
 - The desktop SRTLA receiver accepts `--bind ADDRESS`. Use `--bind 127.0.0.1` for local tests.
 - `moblin://` setup links can also set up remote control, after a separate confirmation.
 - Recordings are written to storage about once a second, so a crash, power loss or full disk costs
