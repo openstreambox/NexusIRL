@@ -403,7 +403,9 @@ class RtmpStream(
             return
         }
         val rebased = rebaseTimeStamp(presentationTimeStamp.seconds) ?: return
-        val delta = prevRebasedAudioTimeStamp?.let { (rebased - it) * 1000 } ?: 0.0
+        // First audio frame uses its offset from baseTimeStamp (not 0), so audio starting after
+        // the first video frame keeps exact A/V sync in the FLV timeline.
+        val delta = (rebased - (prevRebasedAudioTimeStamp ?: 0.0)) * 1000
         if (delta < 0) {
             return
         }
@@ -420,7 +422,7 @@ class RtmpStream(
         }
         val config = videoConfig ?: return
         val rebased = rebaseTimeStamp((decodeTimeStamp ?: presentationTimeStamp).seconds) ?: return
-        val delta = prevRebasedVideoTimeStamp?.let { (rebased - it) * 1000 } ?: 0.0
+        val delta = (rebased - (prevRebasedVideoTimeStamp ?: 0.0)) * 1000
         if (delta < 0) {
             return
         }
