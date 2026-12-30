@@ -33,6 +33,9 @@ data class SettingsRemoteControlStreamer(
     @Transient override var extra: JsonObject = JsonObject(emptyMap()),
 ) : SwiftPreserving {
     object Serializer : SwiftPreservingSerializer<SettingsRemoteControlStreamer>(generatedSerializer())
+
+    override fun toString(): String = "SettingsRemoteControlStreamer(enabled=$enabled, name=$name, url=${StreamUrlSecrets.display(url)}, " +
+        "previewFps=$previewFps, allowSettingsImport=$allowSettingsImport)"
 }
 
 /** Upstream `SettingsRemoteControlAssistant`: this device as the assistant, listening on [port]. */
@@ -67,6 +70,8 @@ data class SettingsRemoteControlWeb(
     val androidPort: Int
         get() = if (port < 1024) 8080 else port.coerceAtMost(65534)
 
+    override fun toString(): String = "SettingsRemoteControlWeb(enabled=$enabled, port=$port, deviceName=$deviceName, token=***)"
+
     companion object {
         /** A 128-bit random access token. */
         fun generateToken(): String = ByteArray(16).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
@@ -96,6 +101,8 @@ data class SettingsRemoteControl(
         generatedSerializer(),
         renamedKeys = mapOf("assistant" to "client", "streamer" to "server"),
     )
+
+    override fun toString(): String = "SettingsRemoteControl(assistant=$assistant, streamer=$streamer, web=$web, password=***)"
 
     companion object {
         private const val ALPHABET = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"

@@ -45,6 +45,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -54,7 +55,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
@@ -67,7 +67,6 @@ import io.github.mesmerize08.nexusirl.moblink.MoblinkStreamerController
 import io.github.mesmerize08.nexusirl.obs.ObsController
 import io.github.mesmerize08.nexusirl.remote.RemoteControlAssistantController
 import io.github.mesmerize08.nexusirl.remote.RemoteControlController
-import io.github.mesmerize08.nexusirl.settings.MoblinSettingsUrl
 import io.github.mesmerize08.nexusirl.settings.QuickButtonType
 import io.github.mesmerize08.nexusirl.stream.Microphones
 import io.github.mesmerize08.nexusirl.stream.StreamConfig
@@ -80,6 +79,8 @@ import io.github.mesmerize08.nexusirl.ui.ChatOverlay
 import io.github.mesmerize08.nexusirl.ui.ChatSettingsScreen
 import io.github.mesmerize08.nexusirl.ui.ConnectionPrioritiesScreen
 import io.github.mesmerize08.nexusirl.ui.ImportExportScreen
+import io.github.mesmerize08.nexusirl.ui.LinkConfirmResult
+import io.github.mesmerize08.nexusirl.ui.LinkOfferResult
 import io.github.mesmerize08.nexusirl.ui.LiveStatusBar
 import io.github.mesmerize08.nexusirl.ui.LocationScreen
 import io.github.mesmerize08.nexusirl.ui.LutsScreen
@@ -95,6 +96,7 @@ import io.github.mesmerize08.nexusirl.ui.ScenePicker
 import io.github.mesmerize08.nexusirl.ui.ScenesScreen
 import io.github.mesmerize08.nexusirl.ui.SensitiveClipboard
 import io.github.mesmerize08.nexusirl.ui.SettingsLinkDialog
+import io.github.mesmerize08.nexusirl.ui.SettingsLinkSession
 import io.github.mesmerize08.nexusirl.ui.StreamEditorScreen
 import io.github.mesmerize08.nexusirl.ui.StreamsScreen
 import io.github.mesmerize08.nexusirl.ui.TwitchBannersView
@@ -102,7 +104,6 @@ import io.github.mesmerize08.nexusirl.ui.WidgetEditorScreen
 import io.github.mesmerize08.nexusirl.ui.WidgetsScreen
 import io.github.mesmerize08.nexusirl.ui.summary
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -110,8 +111,8 @@ import kotlinx.coroutines.withContext
 import java.util.UUID
 
 class MainActivity : ComponentActivity() {
-    /** A `moblin://` link waiting for confirmation. */
-    private val pendingLink = MutableStateFlow<String?>(null)
+    /** Holds at most one validated `moblin://` link waiting for confirmation. */
+    private val linkSession = SettingsLinkSession()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -140,7 +141,7 @@ class MainActivity : ComponentActivity() {
                 // cutout and the keyboard (landscape puts the navigation bar on the side).
                 Surface(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
                     Box(modifier = Modifier.fillMaxSize()) {
-                        App(pendingLink)
+                        App(linkSession)
                         AlertToastHost(Modifier.align(Alignment.TopCenter).padding(top = 8.dp))
                     }
                 }
@@ -197,8 +198,22 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleLinkIntent(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_VIEW && intent.data?.scheme.equals("moblin", ignoreCase = true)) {
-            pendingLink.value = intent.dataString
+        if (intent?.action != Intent.ACTION_VIEW || !intent.data?.scheme.equals("moblin", ignoreCase = true)) {
+            return
+        }
+        val raw = intent.dataString ?: return
+        when (
+            val result = linkSession.offer(
+                rawLink = raw,
+                live = StreamController.status.value.active,
+                recording = StreamController.recording.value != null,
+            )
+        ) {
+            is LinkOfferResult.Accepted -> Unit
+            LinkOfferResult.RefusedActive -> Toast.makeText(this, R.string.link_not_while_live, Toast.LENGTH_LONG).show()
+            LinkOfferResult.RefusedBusy -> Toast.makeText(this, R.string.link_busy, Toast.LENGTH_SHORT).show()
+            is LinkOfferResult.Invalid ->
+                Toast.makeText(this, getString(R.string.link_failed) + ": " + result.message, Toast.LENGTH_LONG).show()
         }
     }
 
@@ -316,41 +331,43 @@ private sealed interface Screen {
 }
 
 @Composable
-private fun App(pendingLink: MutableStateFlow<String?>) {
+private fun App(linkSession: SettingsLinkSession) {
     val context = LocalContext.current
-    val resources = LocalResources.current
     val store = remember { StreamController.settings(context) }
     val status by StreamController.status.collectAsState()
+    val recording by StreamController.recording.collectAsState()
     val database by store.database.collectAsState()
-    val link by pendingLink.collectAsState()
-    // Upstream handleSettingsUrls: links are rejected while live and validated before anything else.
-    var parsedLink by remember { mutableStateOf<MoblinSettingsUrl?>(null) }
-    LaunchedEffect(link) {
-        parsedLink = null
-        val text = link ?: return@LaunchedEffect
-        if (status.active) {
+    val pendingLink by linkSession.pending.collectAsState()
+    // Upstream handleSettingsUrls: links are rejected while live or recording, including an open dialog.
+    LaunchedEffect(status.active, recording != null) {
+        if (linkSession.cancelIfActive(live = status.active, recording = recording != null)) {
             Toast.makeText(context, R.string.link_not_while_live, Toast.LENGTH_LONG).show()
-            pendingLink.value = null
-            return@LaunchedEffect
-        }
-        try {
-            parsedLink = MoblinSettingsUrl.parse(text)
-        } catch (e: MoblinSettingsUrl.InvalidSettingsUrlException) {
-            Toast.makeText(context, resources.getString(R.string.link_failed) + ": " + e.message, Toast.LENGTH_LONG).show()
-            pendingLink.value = null
         }
     }
-    parsedLink?.let { settingsLink ->
-        SettingsLinkDialog(
-            link = settingsLink,
-            database = database,
-            onApply = { replaceCollisions ->
-                store.update { settingsLink.apply(it, replaceCollisions) }
-                pendingLink.value = null
-                Toast.makeText(context, R.string.link_imported, Toast.LENGTH_SHORT).show()
-            },
-            onDismiss = { pendingLink.value = null },
-        )
+    pendingLink?.let { request ->
+        key(request.id) {
+            SettingsLinkDialog(
+                pending = request,
+                database = database,
+                onApply = { replaceCollisions, allowRemoteControl ->
+                    val outcome = linkSession.confirm(
+                        requestId = request.id,
+                        store = store,
+                        replaceCollisions = replaceCollisions,
+                        allowRemoteControl = allowRemoteControl,
+                        live = StreamController.status.value.active,
+                        recording = StreamController.recording.value != null,
+                    )
+                    when (outcome) {
+                        LinkConfirmResult.APPLIED -> Toast.makeText(context, R.string.link_imported, Toast.LENGTH_SHORT).show()
+                        LinkConfirmResult.REFUSED_ACTIVE ->
+                            Toast.makeText(context, R.string.link_not_while_live, Toast.LENGTH_LONG).show()
+                        LinkConfirmResult.STALE -> Unit
+                    }
+                },
+                onDismiss = { linkSession.dismiss(request.id) },
+            )
+        }
     }
     // An assistant's settings import, when allowed in the remote control settings.
     RemoteControlController.pendingImport.collectAsState().value?.let { pending ->

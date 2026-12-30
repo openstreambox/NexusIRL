@@ -152,4 +152,28 @@ class CleartextPolicyTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun localNetworkClientDoesNotFollowRedirects() {
+        val target = MockWebServer()
+        val redirector = MockWebServer()
+        target.enqueue(MockResponse().setBody("redirected"))
+        target.start()
+        try {
+            val targetUrl = target.url("/hijacked").newBuilder().host("127.0.0.1").build()
+            redirector.enqueue(MockResponse().setResponseCode(302).addHeader("Location", targetUrl.toString()))
+            redirector.start()
+            try {
+                val url = redirector.url("/moblin").newBuilder().host("127.0.0.1").build()
+                ReconnectingWebSocket.LOCAL_NETWORK_CLIENT.newCall(Request.Builder().url(url).build()).execute().use { response ->
+                    assertEquals(302, response.code)
+                }
+                assertEquals(0, target.requestCount, "redirect target must never be contacted")
+            } finally {
+                redirector.shutdown()
+            }
+        } finally {
+            target.shutdown()
+        }
+    }
 }

@@ -75,6 +75,24 @@ internal fun remoteControlSrtSettings(stream: SettingsStream?): RemoteControlSet
     )
 }
 
+/** Tracks the active remote-control connection epoch so every reload invalidates older queued callbacks. */
+internal class ConnectionEpoch {
+    private var current = 0
+
+    fun isCurrent(owner: Int): Boolean = owner == current
+
+    /**
+     * Advances the epoch unconditionally before deciding whether to start a new connection, so
+     * turning remote control off immediately invalidates every queued callback from the old one.
+     */
+    fun <T> reload(canStart: Boolean, onStop: () -> Unit, onStart: (owner: Int) -> T): T? {
+        current += 1
+        val owner = current
+        onStop()
+        return if (canStart) onStart(owner) else null
+    }
+}
+
 /** How the streamer's connection to the assistant is doing, for the settings screen. */
 enum class RemoteControlConnection { OFF, CONNECTING, CONNECTED, WRONG_PASSWORD }
 
@@ -104,8 +122,8 @@ object RemoteControlController {
     private var ticking = false
     private var previewTicking = false
 
-    /** Increases per connection; callbacks from a replaced connection are ignored. */
-    private var generation = 0
+    /** Increases on every reload; callbacks from a stopped or replaced connection are ignored. */
+    private val epoch = ConnectionEpoch()
 
     private val mutableConnection = MutableStateFlow(RemoteControlConnection.OFF)
     val connection: StateFlow<RemoteControlConnection> = mutableConnection
@@ -235,21 +253,26 @@ object RemoteControlController {
     }
 
     private fun reload(config: Config) {
-        rejectImport()
-        streamer?.stop()
-        streamer = null
-        streamerStatusMillis = 0
-        streamerPreview = false
         val password = store?.remoteControlPassword().orEmpty()
         val url = store?.remoteControlUrl().orEmpty().trim()
-        if (!config.enabled || url.isEmpty() || password.isEmpty()) {
-            mutableConnection.value = RemoteControlConnection.OFF
-            return
-        }
-        mutableConnection.value = RemoteControlConnection.CONNECTING
-        generation += 1
-        val owner = generation
-        streamer = RemoteControlStreamer(url, password, streamerId(), Delegate { owner == generation }).also { it.start() }
+        val canStart = config.enabled && url.isNotEmpty() && password.isNotEmpty()
+        streamer = epoch.reload(
+            canStart = canStart,
+            onStop = {
+                rejectImport()
+                streamer?.stop()
+                streamer = null
+                streamerStatusMillis = 0
+                streamerPreview = false
+                if (!canStart) {
+                    mutableConnection.value = RemoteControlConnection.OFF
+                }
+            },
+            onStart = { owner ->
+                mutableConnection.value = RemoteControlConnection.CONNECTING
+                RemoteControlStreamer(url, password, streamerId(), Delegate { epoch.isCurrent(owner) }).also { it.start() }
+            },
+        )
     }
 
     /** Increases per web server; callbacks from a stopped one are ignored. */

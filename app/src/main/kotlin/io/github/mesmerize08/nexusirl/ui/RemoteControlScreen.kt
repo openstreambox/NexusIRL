@@ -5,17 +5,15 @@ package io.github.mesmerize08.nexusirl.ui
 import android.os.Build
 import android.widget.Toast
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -23,7 +21,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import io.github.mesmerize08.nexusirl.R
 import io.github.mesmerize08.nexusirl.remote.RemoteControlAssistantController
@@ -34,6 +31,8 @@ import io.github.mesmerize08.nexusirl.settings.SettingsRemoteControl
 import io.github.mesmerize08.nexusirl.settings.SettingsRemoteControlStreamer
 import io.github.mesmerize08.nexusirl.settings.SettingsRemoteControlWeb
 import io.github.mesmerize08.nexusirl.settings.SettingsStore
+import io.github.mesmerize08.nexusirl.settings.StreamUrlSecrets
+import io.github.mesmerize08.nexusirl.settings.StreamUrls
 import io.github.mesmerize08.nexusirl.settings.WebSocketUrlProblem
 import io.github.mesmerize08.nexusirl.settings.webSocketUrlProblem
 
@@ -45,10 +44,16 @@ fun RemoteControlScreen(store: SettingsStore, onBack: () -> Unit) {
     val database by store.database.collectAsState()
     val connection by RemoteControlController.connection.collectAsState()
     val streamer = database.remoteControl.streamer
-    // The password lives in the secret store; it is read only while this screen is open.
-    var password by remember { mutableStateOf(store.remoteControlPassword()) }
-    // So is a relay URL's path (the bridge ID); the file keeps only scheme://host.
-    var url by remember { mutableStateOf(store.remoteControlUrl()) }
+    // The password and any relay path/query live in the secret store and refresh whenever stored
+    // references change (such as after a link import while this screen is open).
+    val passwordRef = database.remoteControl.password
+    val urlRef = streamer.url
+    val savedUrl = remember(urlRef) { store.remoteControlUrl() }
+    val savedPublicHost = remember(savedUrl) {
+        savedUrl.takeIf { StreamUrls.validateWebSocket(StreamUrls.cleanWebSocket(it)) == null }?.let(StreamUrlSecrets::display)
+    }
+    var password by remember(passwordRef) { mutableStateOf(store.remoteControlPassword()) }
+    var url by remember(urlRef) { mutableStateOf(savedUrl) }
     fun update(transform: (SettingsRemoteControlStreamer) -> SettingsRemoteControlStreamer) =
         store.update { it.copy(remoteControl = it.remoteControl.copy(streamer = transform(it.remoteControl.streamer))) }
     Page(title = stringResource(R.string.remote_control), onBack = onBack) {
@@ -69,18 +74,24 @@ fun RemoteControlScreen(store: SettingsStore, onBack: () -> Unit) {
                 MaterialTheme.colorScheme.onSurface
             },
         )
-        OutlinedTextField(
-            value = url,
-            onValueChange = { value ->
-                url = value.trim()
-                update { it.copy(url = url) }
-            },
-            label = { Text(stringResource(R.string.assistant_url)) },
-            supportingText = { Text(stringResource(R.string.assistant_url_help)) },
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
+        savedPublicHost?.let { host ->
+            Text(
+                stringResource(R.string.assistant_server_public, host),
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+        key(urlRef) {
+            SecretTextField(
+                label = stringResource(R.string.assistant_url),
+                value = url,
+                onValueChange = { url = it.trim() },
+                supportingText = stringResource(R.string.assistant_url_help),
+            )
+        }
+        OutlinedButton(
+            enabled = url != savedUrl,
+            onClick = { update { it.copy(url = url) } },
+        ) { Text(stringResource(R.string.save_assistant_url)) }
         if (webSocketUrlProblem(url) == WebSocketUrlProblem.NOT_LOCAL_CLEARTEXT) {
             // docs/PORT_PLAN.md §9.6: the password hash can be sniffed and brute forced over plain ws://.
             Text(
@@ -89,12 +100,14 @@ fun RemoteControlScreen(store: SettingsStore, onBack: () -> Unit) {
                 style = MaterialTheme.typography.bodySmall,
             )
         }
-        SecretTextField(
-            label = stringResource(R.string.password),
-            value = password,
-            onValueChange = { password = it.trim() },
-            supportingText = stringResource(R.string.remote_control_password_help),
-        )
+        key(passwordRef) {
+            SecretTextField(
+                label = stringResource(R.string.password),
+                value = password,
+                onValueChange = { password = it.trim() },
+                supportingText = stringResource(R.string.remote_control_password_help),
+            )
+        }
         OutlinedButton(
             enabled = password.isNotEmpty() && password != store.remoteControlPassword(),
             onClick = { store.update { it.copy(remoteControl = it.remoteControl.copy(password = password)) } },

@@ -173,10 +173,16 @@ class ReconnectingWebSocket(
                 .build()
         }
 
-        /** Like [SHARED_CLIENT] but also allows ws:// to the local network (remote control on Wi-Fi or Tailscale). */
+        /**
+         * Like [SHARED_CLIENT] but also allows ws:// to the local network (remote control on Wi-Fi
+         * or Tailscale) and never follows HTTP redirects, so an approved endpoint cannot redirect
+         * remote control to a different host or downgrade wss:// to ws://.
+         */
         val LOCAL_NETWORK_CLIENT: OkHttpClient by lazy {
             SHARED_CLIENT.newBuilder().apply {
                 interceptors().clear()
+                followRedirects(false)
+                followSslRedirects(false)
                 addInterceptor(CleartextPolicy.Guard(allowLocalNetwork = true))
             }.build()
         }
