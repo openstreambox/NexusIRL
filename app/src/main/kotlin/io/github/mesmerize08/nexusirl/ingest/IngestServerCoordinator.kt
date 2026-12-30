@@ -8,10 +8,26 @@ import java.io.IOException
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
 /** Server specification desired by [IngestController]. */
 internal data class IngestServerSpec(val port: Int, val streams: List<RtmpServerStream>, val outputChannels: Int)
+
+/**
+ * Background threads of the RTMP server. Starting and stopping it may take a while, so closing one
+ * publisher's connection has its own thread and never waits behind that.
+ */
+internal class IngestExecutors {
+    private val controlExecutor = singleThread("ingest-control")
+    private val disconnectExecutor = singleThread("ingest-disconnect")
+
+    fun control(task: () -> Unit) = controlExecutor.execute(task)
+
+    fun disconnect(task: () -> Unit) = disconnectExecutor.execute(task)
+
+    private fun singleThread(name: String) = Executors.newSingleThreadExecutor { Thread(it, name).apply { isDaemon = true } }
+}
 
 /** Minimal server interface so [IngestServerCoordinator] can be unit-tested without sockets. */
 internal interface ManagedRtmpServer {
@@ -69,11 +85,13 @@ internal class ToastRateLimiter(private val windowNanos: Long = DEFAULT_WINDOW_N
 
 /**
  * Coordinates RTMP server lifecycle, generation guards, busy-port 3 s retries, serialized off->on
- * stops, exact-session disconnect on decoder failure, and rate-limited failure toasts.
+ * stops, exact-session disconnect on decoder failure, and rate-limited toasts.
  */
 internal class IngestServerCoordinator<S : ManagedIngestSource>(
     private val clock: HostClock = HostClock.system,
     private val executeControl: (() -> Unit) -> Unit,
+    /** Closes publisher connections: not the main thread, and never held up by [executeControl]. */
+    private val executeDisconnect: (() -> Unit) -> Unit,
     private val postMain: (() -> Unit) -> Unit,
     private val postMainDelayed: (Long, Runnable) -> Unit,
     private val removeMainCallback: (Runnable) -> Unit,
@@ -252,22 +270,30 @@ internal class IngestServerCoordinator<S : ManagedIngestSource>(
                 }
             }
         }
-        val server = createServer(spec, listener)
-        session = Session(gen, spec, server, sources, bytesReceived)
+        var created: ManagedRtmpServer? = null
         try {
+            val server = createServer(spec, listener)
+            created = server
+            session = Session(gen, spec, server, sources, bytesReceived)
             server.start()
         } catch (e: IOException) {
+            shutDown(created, sources)
             val message = "Could not listen on port ${spec.port}: ${e.message ?: e.javaClass.simpleName}"
             onLogWarning(message)
             postMain { onBindFailed(gen, spec, message) }
             return
+        } catch (e: Throwable) {
+            // Not a busy port, such as no thread left: waiting does not help, so no retry. The
+            // next settings change, or off and on, tries again.
+            shutDown(created, sources)
+            val message = "Could not start: ${e.message ?: e.javaClass.simpleName}"
+            onLogWarning(message)
+            postMain { onServerStopped(gen, error = message) }
+            return
         }
         if (generation.get() != gen) {
             // Superseded while binding: shut down immediately without exposing it.
-            server.stop()
-            for (key in sources.keys.toList()) {
-                sources.remove(key)?.source?.close()
-            }
+            shutDown(created, sources)
             return
         }
         activeSession = session
@@ -277,9 +303,27 @@ internal class IngestServerCoordinator<S : ManagedIngestSource>(
     private fun stopActiveServer() {
         val current = activeSession ?: return
         activeSession = null
-        current.server.stop()
-        for (key in current.sources.keys.toList()) {
-            current.sources.remove(key)?.source?.close()
+        shutDown(current.server, current.sources)
+    }
+
+    private fun shutDown(server: ManagedRtmpServer?, sources: ConcurrentHashMap<UUID, ActiveEntry<S>>) {
+        try {
+            server?.stop()
+        } catch (e: Exception) {
+            onLogWarning("Stopping the RTMP server failed: $e")
+        }
+        for (key in sources.keys.toList()) {
+            sources.remove(key)?.source?.close()
+        }
+    }
+
+    // Disconnect thread.
+
+    private fun disconnect(session: Session<S>, streamId: UUID, sessionId: Long, reason: String) {
+        try {
+            session.server.disconnectPublisher(streamId, sessionId, reason)
+        } catch (e: Exception) {
+            onLogWarning("Disconnecting an RTMP publisher failed: $e")
         }
     }
 
@@ -331,7 +375,10 @@ internal class IngestServerCoordinator<S : ManagedIngestSource>(
         if (session.generation != generation.get() || activeSession !== session || session.sources[entry.streamId] !== entry) {
             return
         }
-        onToast("${entry.cameraName} connected")
+        // A camera that fails and reconnects every few seconds says so once, not each time.
+        if (toastLimiter.allow("connected" to entry.streamId)) {
+            onToast("${entry.cameraName} connected")
+        }
         onState(true, session.server.port, connectedIdsOf(session), null)
         onNotify()
     }
@@ -362,7 +409,7 @@ internal class IngestServerCoordinator<S : ManagedIngestSource>(
         session.sources.remove(streamId, current)
         session.endedSessionIds.add(sessionId)
         // Disconnect this exact publisher session so the camera reconnects automatically.
-        session.server.disconnectPublisher(streamId, sessionId, reason)
+        executeDisconnect { disconnect(session, streamId, sessionId, reason) }
         if (toastLimiter.allow(Triple("ended", streamId, reason))) {
             onToast("$cameraName: $reason")
         }

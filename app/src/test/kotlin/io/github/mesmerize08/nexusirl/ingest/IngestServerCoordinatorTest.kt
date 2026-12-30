@@ -6,6 +6,10 @@ import io.github.mesmerize08.nexusirl.transport.rtmp.server.RtmpServerListener
 import io.github.mesmerize08.nexusirl.transport.rtmp.server.RtmpServerStream
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -41,16 +45,19 @@ class IngestServerCoordinatorTest {
         }
     }
 
-    private class FakeServer(override val port: Int, val listener: RtmpServerListener, private val failStart: () -> Boolean = { false }) :
-        ManagedRtmpServer {
+    private class FakeServer(
+        override val port: Int,
+        val listener: RtmpServerListener,
+        private val startFailure: () -> Throwable? = {
+            null
+        },
+    ) : ManagedRtmpServer {
         var started = false
         var stopped = false
         val disconnects = mutableListOf<Triple<UUID, Long, String>>()
 
         override fun start() {
-            if (failStart()) {
-                throw IOException("Address already in use")
-            }
+            startFailure()?.let { throw it }
             started = true
         }
 
@@ -63,9 +70,10 @@ class IngestServerCoordinatorTest {
         }
     }
 
-    private class Harness(private val failStart: () -> Boolean = { false }) {
+    private class Harness(private val createFailure: () -> Throwable? = { null }, private val startFailure: () -> Throwable? = { null }) {
         val nowNanos = AtomicLong(1_000_000_000L)
         val controlQueue = ArrayDeque<() -> Unit>()
+        val disconnectQueue = ArrayDeque<() -> Unit>()
         val mainQueue = ArrayDeque<() -> Unit>()
         val delayed = mutableListOf<Pair<Long, Runnable>>()
         val servers = mutableListOf<FakeServer>()
@@ -79,10 +87,14 @@ class IngestServerCoordinatorTest {
         val coordinator = IngestServerCoordinator(
             clock = HostClock { nowNanos.get() },
             executeControl = { controlQueue.addLast(it) },
+            executeDisconnect = { disconnectQueue.addLast(it) },
             postMain = { mainQueue.addLast(it) },
             postMainDelayed = { delayMs, r -> delayed += delayMs to r },
             removeMainCallback = { r -> delayed.removeAll { it.second === r } },
-            createServer = { s, listener -> FakeServer(s.port, listener, failStart).also { servers += it } },
+            createServer = { s, listener ->
+                createFailure()?.let { throw it }
+                FakeServer(s.port, listener, startFailure).also { servers += it }
+            },
             createSource = { _, _, onEnded -> FakeSource(onEnded).also { sources += it } },
             onState = { running, _, connected, error ->
                 lastRunning = running
@@ -94,7 +106,8 @@ class IngestServerCoordinatorTest {
         )
 
         fun drainAll() {
-            while (controlQueue.isNotEmpty() || mainQueue.isNotEmpty()) {
+            while (controlQueue.isNotEmpty() || mainQueue.isNotEmpty() || disconnectQueue.isNotEmpty()) {
+                while (disconnectQueue.isNotEmpty()) disconnectQueue.removeFirst().invoke()
                 while (controlQueue.isNotEmpty()) controlQueue.removeFirst().invoke()
                 while (mainQueue.isNotEmpty()) mainQueue.removeFirst().invoke()
             }
@@ -104,7 +117,7 @@ class IngestServerCoordinatorTest {
     @Test
     fun busyPortRetriesEveryThreeSecondsWithOneToastUntilFree() {
         var failCount = 2
-        val h = Harness(failStart = { failCount-- > 0 })
+        val h = Harness(startFailure = { if (failCount-- > 0) IOException("Address already in use") else null })
         h.coordinator.updateDesired(spec)
         h.drainAll()
 
@@ -198,5 +211,145 @@ class IngestServerCoordinatorTest {
         h.sources.last().simulateFailureForTest("Video decoder failed")
         h.drainAll()
         assertEquals(listOf("ActionCam (RTMP): Video decoder failed"), h.toasts)
+    }
+
+    @Test
+    fun cameraThatKeepsFailingShowsOneMessagePerKindInThirtySeconds() {
+        val h = Harness()
+        h.coordinator.updateDesired(spec)
+        h.drainAll()
+        val server = h.servers.single()
+        fun failingSession(sessionId: Long) {
+            server.listener.onPublishStart(streamId, sessionId)
+            h.drainAll()
+            h.sources.last().simulateFailureForTest("Video decoder failed")
+            h.drainAll()
+            server.listener.onPublishStop(streamId, sessionId, "Video decoder failed")
+            h.drainAll()
+        }
+
+        // Fails and reconnects every 3 s for 27 s.
+        for (sessionId in 1L..10L) {
+            failingSession(sessionId)
+            h.nowNanos.addAndGet(3_000_000_000L)
+        }
+        assertEquals(listOf("ActionCam (RTMP) connected", "ActionCam (RTMP): Video decoder failed"), h.toasts)
+
+        // 30 s after the first ones, both may show again.
+        failingSession(11L)
+        assertEquals(4, h.toasts.size, h.toasts.toString())
+    }
+
+    @Test
+    fun cameraConnectingAfterAPauseShowsAtOnce() {
+        val h = Harness()
+        h.coordinator.updateDesired(spec)
+        h.drainAll()
+        val server = h.servers.single()
+        server.listener.onPublishStart(streamId, 1L)
+        h.drainAll()
+        assertEquals(listOf("ActionCam (RTMP) connected"), h.toasts)
+        h.nowNanos.addAndGet(60_000_000_000L)
+        server.listener.onPublishStop(streamId, 1L, "Connection closed")
+        h.drainAll()
+        h.nowNanos.addAndGet(2_000_000_000L)
+        h.toasts.clear()
+        server.listener.onPublishStart(streamId, 2L)
+        h.drainAll()
+        assertEquals(listOf("ActionCam (RTMP) connected"), h.toasts)
+    }
+
+    @Test
+    fun publisherIsDisconnectedOnItsOwnThreadWhileTheServerThreadIsBusy() {
+        val executors = IngestExecutors()
+        val main = Executors.newSingleThreadExecutor { Thread(it, "main-stand-in").apply { isDaemon = true } }
+        val disconnectedOn = LinkedBlockingQueue<Pair<Long, String>>()
+        val listeners = LinkedBlockingQueue<RtmpServerListener>()
+        val running = CountDownLatch(1)
+        val sources = LinkedBlockingQueue<FakeSource>()
+        val coordinator = IngestServerCoordinator(
+            executeControl = executors::control,
+            executeDisconnect = executors::disconnect,
+            postMain = { main.execute(it) },
+            postMainDelayed = { _, _ -> },
+            removeMainCallback = {},
+            createServer = { s, listener ->
+                listeners += listener
+                object : ManagedRtmpServer {
+                    override val port = s.port
+
+                    override fun start() = Unit
+
+                    override fun stop() = Unit
+
+                    override fun disconnectPublisher(streamId: UUID, sessionId: Long, reason: String) {
+                        disconnectedOn += sessionId to Thread.currentThread().name
+                    }
+                }
+            },
+            createSource = { _, _, onEnded -> FakeSource(onEnded).also { sources += it } },
+            onState = { isRunning, _, _, _ -> if (isRunning) running.countDown() },
+            onToast = {},
+            onNotify = {},
+        )
+        val busy = CountDownLatch(1)
+        try {
+            main.execute { coordinator.updateDesired(spec) }
+            assertTrue(running.await(5, TimeUnit.SECONDS))
+            listeners.take().onPublishStart(streamId, 7L)
+            executors.control { busy.await() }
+            sources.take().simulateFailureForTest("Video decoder failed")
+            assertEquals(7L to "ingest-disconnect", disconnectedOn.poll(5, TimeUnit.SECONDS))
+        } finally {
+            busy.countDown()
+            main.shutdownNow()
+        }
+    }
+
+    @Test
+    fun startFailingForAnotherReasonLeavesNothingRunningAndTriesAgainOnlyOnAChange() {
+        var failure: Throwable? = OutOfMemoryError("unable to create new native thread")
+        val h = Harness(startFailure = { failure })
+        h.coordinator.updateDesired(spec)
+        h.drainAll()
+        assertTrue(h.servers.single().stopped, "a half started server must be stopped")
+        assertFalse(h.lastRunning)
+        assertTrue(h.lastError!!.contains("unable to create new native thread"))
+        assertEquals(1, h.toasts.size, h.toasts.toString())
+        assertTrue(h.delayed.isEmpty(), "only a busy port is retried on its own")
+        assertEquals(null, h.coordinator.activeSession)
+
+        // Another setting tries again, and so does off and on.
+        failure = IllegalStateException("still broken")
+        h.coordinator.updateDesired(spec.copy(outputChannels = 1))
+        h.drainAll()
+        assertEquals(2, h.servers.size)
+        assertEquals(2, h.toasts.size, h.toasts.toString())
+        failure = null
+        h.coordinator.updateDesired(null)
+        h.coordinator.updateDesired(spec.copy(outputChannels = 1))
+        h.drainAll()
+        assertTrue(h.lastRunning)
+        assertEquals(null, h.lastError)
+        assertEquals(2, h.toasts.size, h.toasts.toString())
+    }
+
+    @Test
+    fun serverThatCannotEvenBeCreatedShowsOneMessage() {
+        val h = Harness(createFailure = { IllegalArgumentException("bad stream") })
+        h.coordinator.updateDesired(spec)
+        h.drainAll()
+        assertFalse(h.lastRunning)
+        assertEquals(listOf("RTMP server: Could not start: bad stream"), h.toasts)
+        assertTrue(h.delayed.isEmpty())
+    }
+
+    @Test
+    fun serverOnABusyPortIsStoppedBeforeTheRetry() {
+        val h = Harness(startFailure = { IOException("Address already in use") })
+        h.coordinator.updateDesired(spec)
+        h.drainAll()
+        assertTrue(h.servers.single().stopped)
+        assertEquals(1, h.delayed.size)
     }
 }

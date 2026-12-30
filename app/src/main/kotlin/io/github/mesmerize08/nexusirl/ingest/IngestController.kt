@@ -28,7 +28,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import io.github.mesmerize08.nexusirl.media.pipeline.ingest.IngestVideoCodec as PipelineVideoCodec
 import io.github.mesmerize08.nexusirl.transport.rtmp.server.IngestVideoCodec as ServerVideoCodec
@@ -56,7 +55,8 @@ data class PublishUrlEntry(val maskedUrl: String, val fullUrl: String)
  * live or recording. Starting and stopping [RtmpServer] happens on a dedicated serial thread so
  * stopping never blocks the main thread. Each publish session owns one [IngestSource], closed when
  * publishing stops or the server stops. [IngestSource.onEnded] is always posted to the main thread
- * and never waits on the GL thread; it disconnects that exact publisher so the camera reconnects.
+ * and never waits on the GL thread; it disconnects that exact publisher, off the main thread, so
+ * the camera reconnects.
  */
 object IngestController {
     private const val TAG = "IngestController"
@@ -64,7 +64,7 @@ object IngestController {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
-    private val controlExecutor = Executors.newSingleThreadExecutor { Thread(it, "ingest-control").apply { isDaemon = true } }
+    private val executors = IngestExecutors()
     private val statsFormatter = IngestStatsFormatter()
 
     private val mutableState = MutableStateFlow(IngestServerState())
@@ -122,7 +122,8 @@ object IngestController {
 
     private val coordinator: IngestServerCoordinator<RealIngestSource> by lazy {
         IngestServerCoordinator(
-            executeControl = { task -> controlExecutor.execute(task) },
+            executeControl = executors::control,
+            executeDisconnect = executors::disconnect,
             postMain = { task -> mainHandler.post(task) },
             postMainDelayed = { delayMs, runnable -> mainHandler.postDelayed(runnable, delayMs) },
             removeMainCallback = { runnable -> mainHandler.removeCallbacks(runnable) },
@@ -252,7 +253,7 @@ object IngestController {
     /** Active, non-ended [IngestSource] for [streamId], for the video and audio pipelines. */
     fun activeSource(streamId: UUID): IngestSource? = coordinator.activeSource(streamId)?.raw
 
-    /** Currently connected RTMP streams as network mics, in configured stream order. */
+    /** Currently connected RTMP streams as network mics, in the order the streams were added. */
     fun networkMics(): List<NetworkMic> = coordinator.networkMics()
 
     /** Status text for remote control `topRight.rtmpServer`, or null when the server is off. */
@@ -292,7 +293,7 @@ object IngestController {
     internal fun stopForTest() {
         coordinator.stopSynchronously { task ->
             val done = CountDownLatch(1)
-            controlExecutor.execute {
+            executors.control {
                 try {
                     task()
                 } finally {
