@@ -125,6 +125,7 @@ fun QuickButtonBar(
                                     RecordingResult.CUT_SHORT -> R.string.recording_cut_short
                                     RecordingResult.NOTHING_RECORDED -> R.string.recording_failed
                                     RecordingResult.FAILED -> R.string.recording_not_finished
+                                    RecordingResult.STILL_SAVING -> R.string.recording_still_saving
                                 }
                                 Toast.makeText(appContext, message, Toast.LENGTH_LONG).show()
                             }

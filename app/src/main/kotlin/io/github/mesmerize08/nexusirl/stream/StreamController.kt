@@ -2,12 +2,9 @@ package io.github.mesmerize08.nexusirl.stream
 
 import android.annotation.SuppressLint
 import android.content.ContentUris
-import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
-import android.net.Uri
-import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.view.Surface
@@ -96,8 +93,11 @@ enum class RecordingResult {
     CUT_SHORT,
     NOTHING_RECORDED,
 
-    /** Writing or finishing the file failed; it could not be played, so it was deleted. */
+    /** Writing or finishing the file failed; what may still hold footage is repaired at the next start. */
     FAILED,
+
+    /** Storage is stuck and still writing; the file is published once that is done, or repaired at the next start. */
+    STILL_SAVING,
 }
 
 /**
@@ -585,8 +585,8 @@ object StreamController {
     // Recording (upstream ModelRecording.swift)
 
     private class RecordingFile(
-        val uri: Uri,
-        val descriptor: ParcelFileDescriptor,
+        val files: RecordingFiles,
+        val id: Long,
         val recorder: Mp4Recorder,
         val video: VideoPipeline,
         val encoder: VideoEncoder,
@@ -599,23 +599,18 @@ object StreamController {
     }
 
     private var activeRecording: ActiveRecording? = null
-    private var activeRecordingUri: Uri? = null
-    private var pendingRecordingsRecovered = false
+
+    /** Made on first use; tests put one with slow storage here. Main thread. */
+    internal var recordingFiles: RecordingFiles? = null
+
+    private fun recordingFiles(context: Context): RecordingFiles =
+        recordingFiles ?: RecordingFiles.inMediaStore(context).also { recordingFiles = it }
+
     private val mutableRecording = MutableStateFlow<RecordingState?>(null)
     val recording: StateFlow<RecordingState?> = mutableRecording
 
-    /** Finishes leftover `IS_PENDING` recordings from an earlier crash, serialized on [captureControl]. */
-    fun recoverPendingRecordings(context: Context) {
-        if (pendingRecordingsRecovered) {
-            return
-        }
-        pendingRecordingsRecovered = true
-        val appContext = context.applicationContext
-        captureControl.post {
-            val activeId = activeRecordingUri?.let { runCatching { ContentUris.parseId(it) }.getOrNull() }
-            RecordingRecovery.recoverMediaStore(appContext, activeRecordingId = activeId)
-        }
-    }
+    /** Finishes recordings left unfinished by a crash, on a thread of its own: capture never waits for it. */
+    fun recoverPendingRecordings(context: Context) = recordingFiles(context).repairLeftovers()
 
     /**
      * Starts recording the camera and microphone to an MP4 in `Movies/NexusIRL` (shared storage,
@@ -650,24 +645,17 @@ object StreamController {
         mutableRecording.value = RecordingState(name, SystemClock.elapsedRealtime())
         updateForegroundService(context)
         val appContext = context.applicationContext
+        val files = recordingFiles(context)
         val onWriteFailure = {
             mainHandler.post {
                 if (activeRecording === active) {
-                    stopRecording(appContext) { result ->
-                        val message = when (result) {
-                            RecordingResult.CUT_SHORT -> R.string.recording_cut_short
-                            RecordingResult.FAILED -> R.string.recording_not_finished
-                            RecordingResult.NOTHING_RECORDED -> R.string.recording_failed
-                            RecordingResult.SAVED -> return@stopRecording
-                        }
-                        ChatController.showToast(appContext.getString(message))
-                    }
+                    stopRecording(appContext) { result -> showRecordingResult(appContext, result) }
                 }
             }
             Unit
         }
         captureControl.run({
-            active.file = openRecording(appContext, name, video, encoderSettings, audio, audioBitrate, onWriteFailure)
+            active.file = openRecording(appContext, files, name, video, encoderSettings, audio, audioBitrate, onWriteFailure)
             active.file != null
         }) { started ->
             if (!started) {
@@ -685,6 +673,7 @@ object StreamController {
     /** Creates the file and attaches an encoder and the audio to it; null when that failed. Capture-control thread. */
     private fun openRecording(
         context: Context,
+        files: RecordingFiles,
         name: String,
         video: VideoPipeline,
         encoderSettings: VideoEncoderSettings,
@@ -692,23 +681,15 @@ object StreamController {
         audioBitrate: Int,
         onWriteFailure: () -> Unit,
     ): RecordingFile? {
-        val resolver = context.contentResolver
-        val values = ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, name)
-            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-            put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/NexusIRL")
-            put(MediaStore.Video.Media.IS_PENDING, 1)
-        }
-        val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
-        activeRecordingUri = uri
+        val id = files.create(name) ?: return null
         val descriptor = try {
-            resolver.openFileDescriptor(uri, "w")
+            val uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
+            context.contentResolver.openFileDescriptor(uri, "w")
         } catch (e: Exception) {
             null
         }
         if (descriptor == null) {
-            activeRecordingUri = null
-            resolver.delete(uri, null, null)
+            files.deleteIfEmpty(id)
             return null
         }
         var encoderRef: VideoEncoder? = null
@@ -719,26 +700,26 @@ object StreamController {
             reorderedVideo = encoderSettings.bFrames,
             onWriteFailure = onWriteFailure,
             onRequestKeyFrame = { encoderRef?.requestKeyFrame() },
+            onVideoMissing = { ChatController.showToast(context.getString(R.string.recording_sound_only)) },
             onClose = { runCatching { descriptor.close() } },
         )
         val encoder = video.startEncoder(encoderSettings, recorder)
         encoderRef = encoder
         if (encoder == null) {
             recorder.stop()
-            activeRecordingUri = null
-            resolver.delete(uri, null, null)
+            files.deleteIfEmpty(id)
             return null
         }
         if (audio.add(recorder, bitrate = audioBitrate) == null) {
             recorder.setNoAudio()
         }
-        return RecordingFile(uri, descriptor, recorder, video, encoder, audio)
+        return RecordingFile(files, id, recorder, video, encoder, audio)
     }
 
     /**
-     * Stops recording and publishes the file. A file that failed to write or finish is deleted
-     * rather than published, as it is likely unplayable. Shows as stopped at once; [onResult]
-     * runs on the main thread once the file is finished.
+     * Stops recording and publishes the file. Shows as stopped at once; [onResult] runs on the
+     * main thread once the file is finished, or after a few seconds with
+     * [RecordingResult.STILL_SAVING] if storage is stuck; a message then tells how it ended.
      */
     fun stopRecording(context: Context, onResult: (RecordingResult) -> Unit = {}) {
         val active = activeRecording ?: return onResult(RecordingResult.NOTHING_RECORDED)
@@ -761,24 +742,19 @@ object StreamController {
         // Encoder first (its release waits for the last frame), then audio, then finalise the file.
         file.video.stopEncoder(file.encoder)
         file.audio.remove(file.recorder)
-        val playable = file.recorder.stop()
-        val resolver = context.contentResolver
-        val result = RecordingRecovery.finalizeRecordingEntry(
-            playable = playable,
-            hasPlayableOutput = file.recorder.hasPlayableOutput,
-            stopTimedOut = file.recorder.stopTimedOut,
-            failed = file.recorder.failed,
-            publish = {
-                resolver.update(file.uri, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null) > 0
-            },
-            deletePlaceholder = {
-                resolver.delete(file.uri, null, null)
-            },
-        )
-        if (activeRecordingUri == file.uri) {
-            activeRecordingUri = null
+        return file.files.finish(file.id, file.recorder) { result -> showRecordingResult(context, result) }
+    }
+
+    /** For results that no button press is waiting for. Any thread. */
+    private fun showRecordingResult(context: Context, result: RecordingResult) {
+        val message = when (result) {
+            RecordingResult.SAVED -> R.string.recording_saved
+            RecordingResult.CUT_SHORT -> R.string.recording_cut_short
+            RecordingResult.NOTHING_RECORDED -> R.string.recording_failed
+            RecordingResult.FAILED -> R.string.recording_not_finished
+            RecordingResult.STILL_SAVING -> R.string.recording_still_saving
         }
-        return result
+        ChatController.showToast(context.getString(message))
     }
 
     /**

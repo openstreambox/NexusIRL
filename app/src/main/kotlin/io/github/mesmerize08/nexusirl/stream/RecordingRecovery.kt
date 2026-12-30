@@ -18,6 +18,9 @@ internal data class PendingRecordingEntry(val id: Long, val ownerPackage: String
 
 /** Minimal storage abstraction so crash-recovery rules can be tested on the JVM. */
 internal interface PendingRecordingStore {
+    /** Creates the pending entry of a new recording and returns its id; null when that failed. */
+    fun create(displayName: String): Long?
+
     fun queryPending(): List<PendingRecordingEntry>
 
     /**
@@ -26,6 +29,9 @@ internal interface PendingRecordingStore {
      * the file could not be inspected.
      */
     fun trimAndInspectSize(id: Long): Long?
+
+    /** The byte size on disk without changing the file: 0 only after a real EOF read, null if unreadable. */
+    fun confirmedSize(id: Long): Long?
 
     /** Clears `IS_PENDING` so the recording appears in the gallery. */
     fun publish(id: Long): Boolean
@@ -38,39 +44,34 @@ internal interface PendingRecordingStore {
  * Finishes leftover `IS_PENDING` recordings created by this app in `Movies/NexusIRL` after a
  * crash, power loss, or hard kill.
  *
- * Only entries owned by this app are touched; an active recording is skipped; a file with any
- * content (or whose size cannot be confirmed empty via a real EOF read) is never deleted.
+ * Only entries owned by this app are touched, and [RecordingFiles] keeps those of the running
+ * process out; a file with any content (or whose size cannot be confirmed empty via a real EOF read) is never deleted.
  */
 object RecordingRecovery {
     private const val TAG = "RecordingRecovery"
     internal const val RELATIVE_PATH = "Movies/NexusIRL"
 
-    fun recoverMediaStore(context: Context, activeRecordingId: Long? = null): Int {
-        val appContext = context.applicationContext
-        val store = MediaStorePendingRecordingStore(appContext)
-        return recover(store, appContext.packageName, activeRecordingId)
+    /** Ids of the pending recordings of this app, whoever created them: this process or an earlier one. */
+    internal fun leftovers(store: PendingRecordingStore, ownPackageName: String): List<Long> = try {
+        store.queryPending().filter { isOwnRecording(it, ownPackageName) }.map { it.id }
+    } catch (e: Exception) {
+        emptyList()
     }
 
-    internal fun recover(store: PendingRecordingStore, ownPackageName: String, activeRecordingId: Long? = null): Int {
+    /** Repairs and publishes exactly the entries [ids]. Returns how many it published. */
+    internal fun repair(store: PendingRecordingStore, ids: List<Long>): Int {
         var recovered = 0
-        val entries = try {
-            store.queryPending()
-        } catch (e: Exception) {
-            return 0
-        }
-        for (entry in entries) {
-            if (!isOwnRecording(entry, ownPackageName)) continue
-            if (activeRecordingId != null && entry.id == activeRecordingId) continue
+        for (id in ids) {
             val size = try {
-                store.trimAndInspectSize(entry.id)
+                store.trimAndInspectSize(id)
             } catch (e: Exception) {
                 null
             }
             if (size == 0L) {
-                runCatching { store.deleteEmpty(entry.id) }
+                runCatching { store.deleteEmpty(id) }
             } else {
                 // Never delete a file with content (or one whose size could not be confirmed empty).
-                if (runCatching { store.publish(entry.id) }.getOrDefault(false)) {
+                if (runCatching { store.publish(id) }.getOrDefault(false)) {
                     recovered++
                 }
             }
@@ -101,41 +102,6 @@ object RecordingRecovery {
         }
     }
 
-    /**
-     * Publishes a finished recording, leaving playable or timed-out footage pending for retry on
-     * next app start if publication fails (e.g. ENOSPC) and deleting only confirmed unplayable
-     * placeholders.
-     */
-    internal fun finalizeRecordingEntry(
-        playable: Boolean,
-        hasPlayableOutput: Boolean,
-        stopTimedOut: Boolean,
-        failed: Boolean,
-        publish: () -> Boolean,
-        deletePlaceholder: () -> Unit,
-    ): RecordingResult {
-        val keepPendingOnFailure = playable || hasPlayableOutput || stopTimedOut
-        val published = playable &&
-            try {
-                publish()
-            } catch (e: Exception) {
-                false
-            }
-        if (!published && !keepPendingOnFailure) {
-            try {
-                deletePlaceholder()
-            } catch (e: Exception) {
-                // Best-effort cleanup of empty placeholder.
-            }
-        }
-        return when {
-            published && failed -> RecordingResult.CUT_SHORT
-            published -> RecordingResult.SAVED
-            failed || keepPendingOnFailure -> RecordingResult.FAILED
-            else -> RecordingResult.NOTHING_RECORDED
-        }
-    }
-
     private fun isOwnRecording(entry: PendingRecordingEntry, ownPackageName: String): Boolean {
         if (entry.ownerPackage != ownPackageName) return false
         val path = entry.relativePath ?: return false
@@ -145,9 +111,19 @@ object RecordingRecovery {
     }
 }
 
-private class MediaStorePendingRecordingStore(context: Context) : PendingRecordingStore {
+internal class MediaStorePendingRecordingStore(context: Context) : PendingRecordingStore {
     private val resolver: ContentResolver = context.contentResolver
     private val packageName: String = context.packageName
+
+    override fun create(displayName: String): Long? {
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.RELATIVE_PATH, RecordingRecovery.RELATIVE_PATH)
+            put(MediaStore.Video.Media.IS_PENDING, 1)
+        }
+        return resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)?.let(ContentUris::parseId)
+    }
 
     override fun queryPending(): List<PendingRecordingEntry> {
         val projection = arrayOf(
@@ -248,6 +224,11 @@ private class MediaStorePendingRecordingStore(context: Context) : PendingRecordi
                 actualSize
             }
         }
+        return confirmedSize(id)
+    }
+
+    override fun confirmedSize(id: Long): Long? {
+        val uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
         return try {
             resolver.openFileDescriptor(uri, "r")?.use { pfd ->
                 val fd = pfd.fileDescriptor

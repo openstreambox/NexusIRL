@@ -685,6 +685,7 @@ object RemoteControlController {
                     when (result) {
                         RecordingResult.FAILED -> ChatController.showToast(context.getString(R.string.recording_not_finished))
                         RecordingResult.CUT_SHORT -> ChatController.showToast(context.getString(R.string.recording_cut_short))
+                        RecordingResult.STILL_SAVING -> ChatController.showToast(context.getString(R.string.recording_still_saving))
                         else -> {}
                     }
                 }

@@ -1,16 +1,10 @@
 package io.github.mesmerize08.nexusirl.stream
 
 import java.io.IOException
-import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class RecordingRecoveryTest {
@@ -21,7 +15,11 @@ class RecordingRecoveryTest {
 
         override fun queryPending(): List<PendingRecordingEntry> = entries
 
+        override fun create(displayName: String): Long? = null
+
         override fun trimAndInspectSize(id: Long): Long? = sizes[id]
+
+        override fun confirmedSize(id: Long): Long? = sizes[id]
 
         override fun publish(id: Long): Boolean {
             published.add(id)
@@ -55,7 +53,7 @@ class RecordingRecoveryTest {
             ),
         )
 
-        val count = RecordingRecovery.recover(store, ownPkg, activeRecordingId = null)
+        val count = RecordingRecovery.repair(store, RecordingRecovery.leftovers(store, ownPkg))
 
         assertEquals(3, count)
         assertEquals(listOf(1L, 2L, 3L), store.published)
@@ -63,14 +61,13 @@ class RecordingRecoveryTest {
     }
 
     @Test
-    fun ignoresOtherAppsOtherFoldersNonMp4AndActiveRecording() {
+    fun ignoresOtherAppsOtherFoldersAndNonMp4() {
         val store = FakeStore(
             entries = listOf(
                 PendingRecordingEntry(10L, "com.other.camera", "Movies/NexusIRL/", "other.mp4"),
                 PendingRecordingEntry(11L, null, "Movies/NexusIRL/", "unknown_owner.mp4"),
                 PendingRecordingEntry(12L, ownPkg, "Movies/Other/", "NexusIRL_a.mp4"),
                 PendingRecordingEntry(13L, ownPkg, "Movies/NexusIRL/", "notes.txt"),
-                PendingRecordingEntry(14L, ownPkg, "Movies/NexusIRL/", "NexusIRL_active.mp4"),
                 PendingRecordingEntry(15L, ownPkg, "Movies/NexusIRL/", "NexusIRL_crashed.mp4"),
             ),
             sizes = mapOf(
@@ -78,134 +75,15 @@ class RecordingRecoveryTest {
                 11L to 1000L,
                 12L to 1000L,
                 13L to 1000L,
-                14L to 5000L,
                 15L to 9000L,
             ),
         )
 
-        val count = RecordingRecovery.recover(store, ownPkg, activeRecordingId = 14L)
+        val count = RecordingRecovery.repair(store, RecordingRecovery.leftovers(store, ownPkg))
 
         assertEquals(1, count)
         assertEquals(listOf(15L), store.published)
         assertEquals(emptyList(), store.deleted)
-    }
-
-    @Test
-    fun recordingStartingDuringRecoveryIsSerializedOnCaptureControl() {
-        val executor = Executors.newSingleThreadExecutor()
-        try {
-            val control = CaptureControl(executor = executor, main = { it.run() })
-            val events = CopyOnWriteArrayList<String>()
-            val inRecovery = CountDownLatch(1)
-            val allowRecoveryFinish = CountDownLatch(1)
-            val allDone = CountDownLatch(2)
-            val openRanDuringRecovery = AtomicBoolean(false)
-            val recoveryActive = AtomicBoolean(false)
-            var activeId: Long? = null
-
-            val liveEntries = CopyOnWriteArrayList<PendingRecordingEntry>().apply {
-                add(PendingRecordingEntry(1L, ownPkg, "Movies/NexusIRL/", "leftover.mp4"))
-            }
-            val deletedIds = CopyOnWriteArrayList<Long>()
-            val publishedIds = CopyOnWriteArrayList<Long>()
-            val store = object : PendingRecordingStore {
-                override fun queryPending() = liveEntries.toList()
-                override fun trimAndInspectSize(id: Long) = if (id == 1L) 4096L else 0L
-                override fun publish(id: Long): Boolean {
-                    publishedIds.add(id)
-                    return true
-                }
-                override fun deleteEmpty(id: Long): Boolean {
-                    deletedIds.add(id)
-                    return true
-                }
-            }
-
-            // 1. Recovery starts on captureControl; while it runs, startRecording queues openRecording.
-            control.post {
-                recoveryActive.set(true)
-                events.add("recover-start")
-                inRecovery.countDown()
-                allowRecoveryFinish.await(3, TimeUnit.SECONDS)
-                RecordingRecovery.recover(store, ownPkg, activeRecordingId = activeId)
-                events.add("recover-end")
-                recoveryActive.set(false)
-                allDone.countDown()
-            }
-            assertTrue(inRecovery.await(2, TimeUnit.SECONDS))
-
-            // Queue openRecording while recovery is still mid-flight.
-            control.run({
-                if (recoveryActive.get()) openRanDuringRecovery.set(true)
-                events.add("open")
-                activeId = 2L
-                liveEntries.add(PendingRecordingEntry(2L, ownPkg, "Movies/NexusIRL/", "brand_new_empty.mp4"))
-                true
-            }) {
-                allDone.countDown()
-            }
-
-            allowRecoveryFinish.countDown()
-            assertTrue(allDone.await(3, TimeUnit.SECONDS))
-
-            assertFalse(openRanDuringRecovery.get(), "openRecording must wait for recovery on captureControl")
-            assertEquals(listOf("recover-start", "recover-end", "open"), events)
-            assertEquals(listOf(1L), publishedIds)
-            assertEquals(emptyList(), deletedIds, "New recording #2 must never be deleted by recovery")
-
-            // 2. If recovery runs AFTER openRecording (while recording #2 is active), activeId skips #2.
-            val afterOpenDone = CountDownLatch(1)
-            control.post {
-                RecordingRecovery.recover(store, ownPkg, activeRecordingId = activeId)
-                afterOpenDone.countDown()
-            }
-            assertTrue(afterOpenDone.await(2, TimeUnit.SECONDS))
-            assertEquals(emptyList(), deletedIds, "Active recording #2 must be skipped even while 0 bytes")
-        } finally {
-            executor.shutdownNow()
-        }
-    }
-
-    @Test
-    fun publishFailureUnderEnospcLeavesPlayableFootagePendingAndDeletesOnlyEmpty() {
-        // 1. Playable file fails publish (ENOSPC) -> MUST NOT delete; stays pending for retry.
-        var deletedPlayable = false
-        val enospcResult = RecordingRecovery.finalizeRecordingEntry(
-            playable = true,
-            hasPlayableOutput = true,
-            stopTimedOut = false,
-            failed = false,
-            publish = { throw IOException("No space left on device") },
-            deletePlaceholder = { deletedPlayable = true },
-        )
-        assertFalse(deletedPlayable, "Playable footage must NEVER be deleted when IS_PENDING=0 fails")
-        assertEquals(RecordingResult.FAILED, enospcResult)
-
-        // 2. Timed-out stop on hung storage -> MUST NOT delete; stays pending.
-        var deletedTimedOut = false
-        val timedOutResult = RecordingRecovery.finalizeRecordingEntry(
-            playable = false,
-            hasPlayableOutput = false,
-            stopTimedOut = true,
-            failed = true,
-            publish = { false },
-            deletePlaceholder = { deletedTimedOut = true },
-        )
-        assertFalse(deletedTimedOut, "Timed-out recording must stay pending, never deleted")
-        assertEquals(RecordingResult.FAILED, timedOutResult)
-
-        // 3. Confirmed empty recording (nothing recorded) -> empty placeholder IS deleted.
-        var deletedEmpty = false
-        val emptyResult = RecordingRecovery.finalizeRecordingEntry(
-            playable = false,
-            hasPlayableOutput = false,
-            stopTimedOut = false,
-            failed = false,
-            publish = { false },
-            deletePlaceholder = { deletedEmpty = true },
-        )
-        assertTrue(deletedEmpty, "Empty placeholder with no footage should be cleaned up")
-        assertEquals(RecordingResult.NOTHING_RECORDED, emptyResult)
     }
 
     @Test
