@@ -13,6 +13,9 @@ and versions follow [Semantic Versioning](https://semver.org) (0.x: anything may
   the server runs and status in remote control (`topRight.rtmpServer`), and copy Wi-Fi publish
   URLs. Off by default and never enabled by settings imports; keys stay in encrypted storage and
   are never logged.
+  Cameras are never let in over mobile data, and its address is never shown. With several network
+  microphones, the order of an imported Moblin microphone list decides; otherwise the newest stream
+  comes first. A phone microphone that is busy after a network one is tried again every 3 seconds.
 - The desktop SRTLA receiver accepts `--bind ADDRESS`. Use `--bind 127.0.0.1` for local tests.
 - `moblin://` setup links can also set up remote control, after a separate confirmation.
 
