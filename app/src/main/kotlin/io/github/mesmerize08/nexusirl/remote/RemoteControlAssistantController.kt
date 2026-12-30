@@ -182,6 +182,16 @@ object RemoteControlAssistantController {
         assistant?.request(request)
     }
 
+    /**
+     * Fetches the streamer's settings again, so scenes and auto scene switchers added, renamed or
+     * deleted there since it connected show up here. Does nothing while no streamer is connected.
+     */
+    fun refreshSettings() {
+        if (mutableView.value?.connected == true) {
+            activeDelegate?.fetchSettings()
+        }
+    }
+
     private class Delegate : RemoteControlAssistantDelegate {
         lateinit var owner: RemoteControlAssistant
         private var requestedUnknownSwitcherId: UUID? = null
@@ -194,7 +204,7 @@ object RemoteControlAssistantController {
             }
         }
 
-        private fun fetchSettings() {
+        fun fetchSettings() {
             owner.request(RemoteControlRequest.GetSettings) { _, data ->
                 (data as? RemoteControlResponse.GetSettings)?.let { settings ->
                     update { view ->
