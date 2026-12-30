@@ -108,7 +108,7 @@ class SrtStream(
         fun onMoblinkDestinationAddress(host: String, port: Int) {}
 
         /** SRTLA: one Moblink relay's path failed, ask it for a new tunnel (upstream `moblinkStreamerRestartTunnel`). */
-        fun onMoblinkRestartTunnel(relayId: UUID) {}
+        fun onMoblinkRestartTunnel(relayId: UUID, failedHost: String, failedPort: Int) {}
     }
 
     private val url = SrtUrl.parse(config.url)
@@ -287,7 +287,8 @@ class SrtStream(
 
         override fun onMoblinkDestinationAddress(address: String, port: Int) = listener.onMoblinkDestinationAddress(address, port)
 
-        override fun onMoblinkRestartTunnel(relayId: UUID) = listener.onMoblinkRestartTunnel(relayId)
+        override fun onMoblinkRestartTunnel(relayId: UUID, failedHost: String, failedPort: Int) =
+            listener.onMoblinkRestartTunnel(relayId, failedHost, failedPort)
     }
 
     private val senderListener = object : SrtSender.Listener {

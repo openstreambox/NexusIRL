@@ -78,6 +78,9 @@ class MoblinkStreamer(
         var tunnelRequestId: Int? = null
         var tunnelTimeout: Cancellable? = null
         var tunnelRetry: Cancellable? = null
+
+        /** Which retry is current: a cancelled one may already be waiting for the lock. */
+        var tunnelRetryAttempt = 0L
         var nextTunnelRetryDelayNanos: Long = RETRY_INITIAL_DELAY_NANOS
         var nextId = 0
         val requests = HashMap<Int, (MoblinkResult, MoblinkResponse?) -> Unit>()
@@ -102,6 +105,7 @@ class MoblinkStreamer(
             tunnelTimeout = null
             tunnelRetry?.cancel()
             tunnelRetry = null
+            tunnelRetryAttempt += 1
         }
 
         fun clearTunnel(resetBackoff: Boolean = true) {
@@ -184,12 +188,16 @@ class MoblinkStreamer(
         }
     }
 
-    /** Upstream `restartTunnel`: a relay's SRTLA path failed, ask it for a new tunnel. */
-    fun restartTunnel(relayId: UUID, generation: Long) {
+    /**
+     * Upstream `restartTunnel`: a relay's SRTLA path failed, ask it for a new tunnel. Does nothing
+     * if the relay has another tunnel than the failed one by now (it reconnected meanwhile).
+     */
+    fun restartTunnel(relayId: UUID, generation: Long, failedHost: String, failedPort: Int) {
         synchronized(lock) {
             val target = destination ?: return
             if (target.generation != generation) return
             val relay = relays.values.firstOrNull { it.identified && it.relayId == relayId } ?: return
+            if (relay.tunnel?.let { it.host != failedHost || it.port != failedPort } == true) return
             listener.log("Relay ${relay.name}: restarting tunnel")
             startTunnel(relay, target)
         }
@@ -268,11 +276,14 @@ class MoblinkStreamer(
 
     private fun scheduleTunnelRetry(relay: Relay, target: Destination) {
         if (destination !== target || relays[relay.socket] !== relay) return
-        relay.tunnelRetry?.cancel()
+        relay.cancelTunnelTimers()
+        val attempt = relay.tunnelRetryAttempt
         val delay = relay.nextTunnelRetryDelayNanos
         relay.tunnelRetry = activeScheduler()?.schedule(delay) {
             synchronized(lock) {
-                if (destination !== target || relays[relay.socket] !== relay) return@synchronized
+                if (destination !== target || relays[relay.socket] !== relay || relay.tunnelRetryAttempt != attempt) {
+                    return@synchronized
+                }
                 relay.tunnelRetry = null
                 relay.nextTunnelRetryDelayNanos = (delay * 2).coerceAtMost(RETRY_MAX_DELAY_NANOS)
                 startTunnel(relay, target, resetBackoff = false)

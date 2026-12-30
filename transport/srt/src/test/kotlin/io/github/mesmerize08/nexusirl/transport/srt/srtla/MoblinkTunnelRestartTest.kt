@@ -108,6 +108,7 @@ class MoblinkTunnelRestartTest {
         var ready = 0
         val errors = ArrayList<String>()
         val restarts = ArrayList<UUID>()
+        val failedEndpoints = ArrayList<String>()
         val destinations = ArrayList<String>()
 
         override fun onReady() {
@@ -124,8 +125,9 @@ class MoblinkTunnelRestartTest {
             destinations.add("$address:$port")
         }
 
-        override fun onMoblinkRestartTunnel(relayId: UUID) {
+        override fun onMoblinkRestartTunnel(relayId: UUID, failedHost: String, failedPort: Int) {
             restarts.add(relayId)
+            failedEndpoints.add("$failedHost:$failedPort")
         }
     }
 
@@ -181,6 +183,7 @@ class MoblinkTunnelRestartTest {
 
         executor.advanceMillis(500)
         assertEquals(listOf(relay1), events.restarts.toList())
+        assertEquals(listOf("192.168.1.10:40001"), events.failedEndpoints.toList())
         // Waiting for the relay to answer does not trigger repeated requests.
         executor.advanceMillis(5_000)
         assertEquals(listOf(relay1), events.restarts.toList())
@@ -395,7 +398,7 @@ class MoblinkTunnelRestartTest {
 
                 override fun onDisconnected(message: String) = Unit
 
-                override fun onMoblinkRestartTunnel(relayId: UUID) {
+                override fun onMoblinkRestartTunnel(relayId: UUID, failedHost: String, failedPort: Int) {
                     restarted.add(relayId)
                 }
             },

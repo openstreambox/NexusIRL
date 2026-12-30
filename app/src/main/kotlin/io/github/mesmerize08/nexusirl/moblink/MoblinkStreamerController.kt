@@ -181,13 +181,17 @@ object MoblinkStreamerController {
         Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)?.takeIf { it.isNotBlank() }
             ?: "${Build.MANUFACTURER} ${Build.MODEL}"
 
+    /**
+     * Reserves the number for the next [startTunnels]. Reserve first and then check that the stream
+     * is not ending: a [stopTunnels] in between has a higher number, so the start is ignored.
+     */
+    fun reserveTunnelSession(): Long = nextTunnelSession.incrementAndGet()
+
     /** Upstream `startTunnels`: an SRTLA stream knows its server. Any thread. */
-    fun startTunnels(host: String, port: Int): Long {
-        val session = nextTunnelSession.incrementAndGet()
+    fun startTunnels(host: String, port: Int, session: Long) {
         streamer?.let { current ->
             Thread({ current.startTunnels(host, port, session) }, "moblink-tunnels").apply { isDaemon = true }.start()
         }
-        return session
     }
 
     /** Upstream `stopTunnels`: the stream ended. Any thread. */
@@ -196,10 +200,10 @@ object MoblinkStreamerController {
         streamer?.stopTunnels(stopGeneration)
     }
 
-    /** Upstream `restartTunnel`: a relay path failed, ask it for a new tunnel. Any thread. */
-    fun restartTunnel(relayId: UUID, session: Long) {
+    /** Upstream `restartTunnel`: the path to this tunnel failed, ask the relay for a new one. Any thread. */
+    fun restartTunnel(relayId: UUID, session: Long, failedHost: String, failedPort: Int) {
         streamer?.let { current ->
-            Thread({ current.restartTunnel(relayId, session) }, "moblink-restart").apply { isDaemon = true }.start()
+            Thread({ current.restartTunnel(relayId, session, failedHost, failedPort) }, "moblink-restart").apply { isDaemon = true }.start()
         }
     }
 

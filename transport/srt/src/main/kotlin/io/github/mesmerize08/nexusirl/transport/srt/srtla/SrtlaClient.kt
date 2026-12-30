@@ -30,7 +30,8 @@ interface SrtlaClientListener {
 
     fun onMoblinkDestinationAddress(address: String, port: Int) {}
 
-    fun onMoblinkRestartTunnel(relayId: UUID) {}
+    /** The path to [relayId]'s tunnel at [failedHost]:[failedPort] failed; it needs a new one. */
+    fun onMoblinkRestartTunnel(relayId: UUID, failedHost: String, failedPort: Int) {}
 }
 
 /**
@@ -382,7 +383,10 @@ class SrtlaClient(
         }
 
         override fun onMoblinkReconnect(connection: RemoteConnection) {
-            connection.relayId?.let { moblinkRestart.onPathFailed(it, connection.isEnabled()) }
+            val relayId = connection.relayId ?: return
+            val host = connection.destinationHost ?: return
+            val port = connection.destinationPort ?: return
+            moblinkRestart.onPathFailed(relayId, host, port, connection.isEnabled())
         }
     }
 

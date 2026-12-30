@@ -359,15 +359,18 @@ class StreamSession(
 
                 // Upstream moblinkStreamerDestinationAddress: relays tunnel to the SRTLA server.
                 override fun onMoblinkDestinationAddress(host: String, port: Int) {
+                    // Before looking at ending: a stop from here on is newer than this start.
+                    val session = MoblinkStreamerController.reserveTunnelSession()
                     if (!ending && eventGeneration == generation && !stopped) {
-                        moblinkSession = MoblinkStreamerController.startTunnels(host, port)
+                        moblinkSession = session
+                        MoblinkStreamerController.startTunnels(host, port, session)
                     }
                 }
 
                 // Upstream moblinkStreamerRestartTunnel: a relay path failed, ask it for a new tunnel.
-                override fun onMoblinkRestartTunnel(relayId: UUID) {
+                override fun onMoblinkRestartTunnel(relayId: UUID, failedHost: String, failedPort: Int) {
                     if (!ending && eventGeneration == generation && !stopped && moblinkSession != 0L) {
-                        MoblinkStreamerController.restartTunnel(relayId, moblinkSession)
+                        MoblinkStreamerController.restartTunnel(relayId, moblinkSession, failedHost, failedPort)
                     }
                 }
             },

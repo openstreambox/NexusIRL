@@ -12,12 +12,16 @@ import java.util.UUID
  */
 internal class MoblinkTunnelRestart(
     private val executor: SerialExecutor,
-    private val onRestart: (UUID) -> Unit,
+    private val onRestart: (relayId: UUID, failedHost: String, failedPort: Int) -> Unit,
     private val initialDelayNanos: Long = INITIAL_DELAY_NANOS,
     private val maxDelayNanos: Long = MAX_DELAY_NANOS,
 ) {
     private class Entry(var nextDelayNanos: Long) {
         var timer: Cancellable? = null
+
+        /** Where the failed tunnel was, so a restart cannot hit a newer one. */
+        var failedHost = ""
+        var failedPort = 0
 
         /** Failed while switched off in connection priorities; restart if enabled again. */
         var deferredWhileDisabled = false
@@ -26,8 +30,10 @@ internal class MoblinkTunnelRestart(
     private val entries = HashMap<UUID, Entry>()
 
     /** A relay's path failed; schedule a tunnel restart unless it is switched off. */
-    fun onPathFailed(relayId: UUID, enabled: Boolean) {
+    fun onPathFailed(relayId: UUID, host: String, port: Int, enabled: Boolean) {
         val entry = entries.getOrPut(relayId) { Entry(initialDelayNanos) }
+        entry.failedHost = host
+        entry.failedPort = port
         entry.timer?.cancel()
         entry.timer = null
         if (!enabled) {
@@ -92,7 +98,7 @@ internal class MoblinkTunnelRestart(
         entry.timer = executor.schedule(delay) {
             entry.timer = null
             entry.nextDelayNanos = (delay * 2).coerceAtMost(maxDelayNanos)
-            onRestart(relayId)
+            onRestart(relayId, entry.failedHost, entry.failedPort)
         }
     }
 
