@@ -1,6 +1,7 @@
 package io.github.mesmerize08.nexusirl.stream
 
 import android.annotation.SuppressLint
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -10,6 +11,7 @@ import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.view.Surface
+import io.github.mesmerize08.nexusirl.R
 import io.github.mesmerize08.nexusirl.chat.ChatController
 import io.github.mesmerize08.nexusirl.core.secrets.KeystoreSecretStore
 import io.github.mesmerize08.nexusirl.core.secrets.MissingSecretException
@@ -598,8 +600,25 @@ object StreamController {
     }
 
     private var activeRecording: ActiveRecording? = null
+
+    @Volatile
+    private var activeRecordingUri: Uri? = null
+    private var pendingRecordingsRecovered = false
     private val mutableRecording = MutableStateFlow<RecordingState?>(null)
     val recording: StateFlow<RecordingState?> = mutableRecording
+
+    /** Finishes leftover `IS_PENDING` recordings from an earlier crash, once per app launch. */
+    fun recoverPendingRecordings(context: Context) {
+        if (pendingRecordingsRecovered) {
+            return
+        }
+        pendingRecordingsRecovered = true
+        val appContext = context.applicationContext
+        Thread({
+            val activeId = activeRecordingUri?.let { runCatching { ContentUris.parseId(it) }.getOrNull() }
+            RecordingRecovery.recoverMediaStore(appContext, activeRecordingId = activeId)
+        }, "recording-recovery").start()
+    }
 
     /**
      * Starts recording the camera and microphone to an MP4 in `Movies/NexusIRL` (shared storage,
@@ -634,8 +653,24 @@ object StreamController {
         mutableRecording.value = RecordingState(name, SystemClock.elapsedRealtime())
         updateForegroundService(context)
         val appContext = context.applicationContext
+        val onWriteFailure = {
+            mainHandler.post {
+                if (activeRecording === active) {
+                    stopRecording(appContext) { result ->
+                        val message = when (result) {
+                            RecordingResult.CUT_SHORT -> R.string.recording_cut_short
+                            RecordingResult.FAILED -> R.string.recording_not_finished
+                            RecordingResult.NOTHING_RECORDED -> R.string.recording_failed
+                            RecordingResult.SAVED -> return@stopRecording
+                        }
+                        ChatController.showToast(appContext.getString(message))
+                    }
+                }
+            }
+            Unit
+        }
         captureControl.run({
-            active.file = openRecording(appContext, name, video, encoderSettings, audio, audioBitrate)
+            active.file = openRecording(appContext, name, video, encoderSettings, audio, audioBitrate, onWriteFailure)
             active.file != null
         }) { started ->
             if (!started) {
@@ -658,6 +693,7 @@ object StreamController {
         encoderSettings: VideoEncoderSettings,
         audio: SharedAudio,
         audioBitrate: Int,
+        onWriteFailure: () -> Unit,
     ): RecordingFile? {
         val resolver = context.contentResolver
         val values = ContentValues().apply {
@@ -667,25 +703,32 @@ object StreamController {
             put(MediaStore.Video.Media.IS_PENDING, 1)
         }
         val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+        activeRecordingUri = uri
         val descriptor = try {
             resolver.openFileDescriptor(uri, "w")
         } catch (e: Exception) {
             null
         }
         if (descriptor == null) {
+            activeRecordingUri = null
             resolver.delete(uri, null, null)
             return null
         }
+        var encoderRef: VideoEncoder? = null
         val recorder = Mp4Recorder(
             descriptor.fileDescriptor,
             encoderSettings.width,
             encoderSettings.height,
             reorderedVideo = encoderSettings.bFrames,
+            onWriteFailure = onWriteFailure,
+            onRequestKeyFrame = { encoderRef?.requestKeyFrame() },
         )
         val encoder = video.startEncoder(encoderSettings, recorder)
+        encoderRef = encoder
         if (encoder == null) {
             recorder.stop()
             descriptor.close()
+            activeRecordingUri = null
             resolver.delete(uri, null, null)
             return null
         }
@@ -741,6 +784,9 @@ object StreamController {
             } catch (e: Exception) {
                 // Left pending: MediaStore removes pending items after a while.
             }
+        }
+        if (activeRecordingUri == file.uri) {
+            activeRecordingUri = null
         }
         return when {
             published && file.recorder.failed -> RecordingResult.CUT_SHORT

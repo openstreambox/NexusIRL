@@ -108,4 +108,88 @@ class Mp4RecorderTest {
         assertFalse(recorder.stop())
         assertTrue(muxer.released)
     }
+
+    @Test
+    fun writeFailureNotifiesCallbackOnceAndKeepsPlayableFragments() {
+        var notifications = 0
+        val muxer = object : Mp4Muxer {
+            var writes = 0
+            override val hasPlayableOutput: Boolean get() = writes >= 2
+            override fun addAudioTrack(sampleRate: Int, channels: Int, audioSpecificConfig: ByteArray) = 1
+            override fun addVideoTrack(mime: String, width: Int, height: Int, codecSpecificData: List<ByteArray>) = 0
+            override fun start() = Unit
+            override fun writeSample(track: Int, data: ByteArray, presentationUs: Long, isKeyFrame: Boolean) {
+                writes++
+                if (writes >= 3) throw java.io.IOException("No space left on device")
+            }
+            override fun stop() = throw java.io.IOException("No space left on device")
+            override fun release() = Unit
+        }
+        val recorder = Mp4Recorder(muxer, 1280, 720, onWriteFailure = { notifications++ }).apply {
+            setAudioConfig(MpegTsAudioConfig.aacLc(48000, 2), 48000)
+            setVideoConfig(MpegTsVideoConfig.Avc(sps, pps))
+        }
+        recorder.video(0 until 10)
+        assertEquals(1, notifications)
+        assertTrue(recorder.failed)
+        // Even though stop() also failed with ENOSPC, earlier flushed fragments remain playable.
+        assertTrue(recorder.stop())
+    }
+
+    @Test
+    fun opusAudioConfigFallsBackToVideoOnly() {
+        val muxer = FakeMuxer()
+        val recorder = Mp4Recorder(muxer, 1280, 720).apply {
+            setAudioConfig(MpegTsAudioConfig.opus(48000, 2), 48000)
+            setVideoConfig(MpegTsVideoConfig.Avc(sps, pps))
+        }
+        recorder.video(0 until 5)
+        assertTrue(recorder.stop())
+        assertEquals(5, recorder.videoFrames)
+    }
+
+    @Test
+    fun largeUptimeTimestampsDoNotOverflowMicroseconds() {
+        val seenPts = ArrayList<Long>()
+        val muxer = object : Mp4Muxer {
+            override fun addAudioTrack(sampleRate: Int, channels: Int, audioSpecificConfig: ByteArray) = 1
+            override fun addVideoTrack(mime: String, width: Int, height: Int, codecSpecificData: List<ByteArray>) = 0
+            override fun start() = Unit
+            override fun writeSample(track: Int, data: ByteArray, presentationUs: Long, isKeyFrame: Boolean) {
+                seenPts.add(presentationUs)
+            }
+            override fun stop() = Unit
+            override fun release() = Unit
+        }
+        val recorder = Mp4Recorder(muxer, 1280, 720).apply {
+            setAudioConfig(MpegTsAudioConfig.aacLc(48000, 2), 48000)
+            setVideoConfig(MpegTsVideoConfig.Avc(sps, pps))
+        }
+        val baseUs = 11_000_000_000_000L // > 127 days uptime
+        recorder.writeVideo(ByteArray(10), MediaTime(baseUs, 1_000_000), null, true)
+        recorder.writeVideo(ByteArray(10), MediaTime(baseUs + 33_333L, 1_000_000), null, false)
+        assertTrue(recorder.stop())
+        assertEquals(listOf(baseUs, baseUs + 33_333L), seenPts)
+    }
+
+    @Test
+    fun requestsKeyFrameWhenGopExceedsTwoSeconds() {
+        var requests = 0
+        val muxer = FakeMuxer()
+        val recorder = Mp4Recorder(muxer, 1280, 720, onRequestKeyFrame = { requests++ }).apply {
+            setAudioConfig(MpegTsAudioConfig.aacLc(48000, 2), 48000)
+            setVideoConfig(MpegTsVideoConfig.Avc(sps, pps))
+        }
+        // Keyframe at t=0, then low-fps non-sync frames up to 2.2s.
+        recorder.writeVideo(ByteArray(10), MediaTime(0L, 1_000_000), null, true)
+        recorder.writeVideo(ByteArray(10), MediaTime(1_000_000L, 1_000_000), null, false)
+        recorder.writeVideo(ByteArray(10), MediaTime(2_000_000L, 1_000_000), null, false)
+        assertEquals(0, requests)
+        recorder.writeVideo(ByteArray(10), MediaTime(2_100_000L, 1_000_000), null, false)
+        assertEquals(1, requests)
+        // Throttled within 500ms cooldown.
+        recorder.writeVideo(ByteArray(10), MediaTime(2_200_000L, 1_000_000), null, false)
+        assertEquals(1, requests)
+        assertTrue(recorder.stop())
+    }
 }

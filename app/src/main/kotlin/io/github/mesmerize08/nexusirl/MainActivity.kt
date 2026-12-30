@@ -135,6 +135,7 @@ class MainActivity : ComponentActivity() {
         MoblinkStreamerController.start(this)
         ObsController.start(this)
         Microphones.start(this)
+        StreamController.recoverPendingRecordings(this)
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 // Android 15+ draws edge to edge: keep content clear of the system bars, the camera
@@ -147,11 +148,14 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        // Debug builds only: allow automated tests to start a stream via an intent extra.
+        // Debug builds only: allow automated tests to start a stream or recording via an intent extra.
         if (BuildConfig.DEBUG) {
             intent.getStringExtra(EXTRA_DEBUG_URL)?.let {
                 val video = DEFAULT_SETTINGS.copy(hevc = intent.getBooleanExtra(EXTRA_DEBUG_HEVC, false))
                 StreamController.goLive(this, StreamConfig(url = it, video = video, srtLatency = 2000))
+            }
+            if (intent.getBooleanExtra(EXTRA_DEBUG_RECORD, false)) {
+                StreamController.startRecording(this)
             }
         }
     }
@@ -288,6 +292,7 @@ class MainActivity : ComponentActivity() {
     companion object {
         const val EXTRA_DEBUG_URL = "debug_url"
         const val EXTRA_DEBUG_HEVC = "debug_hevc"
+        const val EXTRA_DEBUG_RECORD = "debug_record"
         const val EXTRA_DEBUG_NO_SECURE = "debug_no_secure"
         val DEFAULT_SETTINGS = VideoEncoderSettings(width = 1280, height = 720, fps = 30, bitrate = 3_000_000)
     }

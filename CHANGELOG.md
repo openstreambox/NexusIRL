@@ -8,6 +8,10 @@ and versions follow [Semantic Versioning](https://semver.org) (0.x: anything may
 ### Added
 - The desktop SRTLA receiver accepts `--bind ADDRESS`. Use `--bind 127.0.0.1` for local tests.
 - `moblin://` setup links can also set up remote control, after a separate confirmation.
+- Recordings now write fragmented MP4 (~2 s keyframe-aligned fragments) directly to storage so a
+  crash, power loss or full disk keeps everything up to the last fragment playable. Leftover
+  pending recordings are finished automatically on the next launch, and a full disk stops
+  recording with a notice while a live stream keeps running.
 
 ### Fixed
 - The picture no longer falls behind the sound on a phone that misses frames.

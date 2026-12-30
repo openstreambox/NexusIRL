@@ -1,22 +1,20 @@
 // Recording to MP4 (upstream Moblin/Media/HaishinKit/Media/Recorder.swift on AVAssetWriter).
 package io.github.mesmerize08.nexusirl.media.pipeline
 
-import android.media.MediaCodec
 import android.media.MediaFormat
-import android.media.MediaMuxer
 import io.github.mesmerize08.nexusirl.core.clock.MediaTime
 import io.github.mesmerize08.nexusirl.media.mux.ts.MpegTsAudioConfig
 import io.github.mesmerize08.nexusirl.media.mux.ts.MpegTsVideoConfig
 import java.io.FileDescriptor
-import java.nio.ByteBuffer
 
 /**
- * A [MediaSink] that writes an MP4 file with [MediaMuxer].
+ * A [MediaSink] that writes a crash-safe fragmented MP4 file.
  *
- * The muxer starts once both track formats are known; samples before that are dropped, and video
- * starts at the first key frame (audio from then on), so the file always begins decodable.
- * Encoder output is Annex-B, which MediaMuxer's MP4 writer accepts for H.264 and H.265.
- * Called from the audio and video encoder threads.
+ * The muxer starts once both track formats are known (or video-only if an unsupported audio codec
+ * arrives); samples before that are dropped, and video starts at the first key frame (audio from
+ * then on), so the file always begins decodable. Encoder output is Annex-B, which the muxer
+ * converts to length-prefixed MP4 samples for H.264 and H.265. Called from the audio and video
+ * encoder threads.
  */
 class Mp4Recorder internal constructor(
     private val muxer: Mp4Muxer,
@@ -24,23 +22,37 @@ class Mp4Recorder internal constructor(
     private val height: Int,
     /** Video from an encoder with B-frames: in decode order, so presentation times go back and forth. */
     private val reorderedVideo: Boolean = false,
+    /** Called once (off the lock) if a write fails mid-recording (e.g. storage full). */
+    private val onWriteFailure: (() -> Unit)? = null,
+    /** Called (off the lock) when >2 s elapses without a keyframe (e.g. low-fps capture). */
+    private val onRequestKeyFrame: (() -> Unit)? = null,
 ) : MediaSink {
-    constructor(fileDescriptor: FileDescriptor, width: Int, height: Int, reorderedVideo: Boolean = false) :
-        this(MediaMuxerMp4(fileDescriptor), width, height, reorderedVideo)
+    constructor(
+        fileDescriptor: FileDescriptor,
+        width: Int,
+        height: Int,
+        reorderedVideo: Boolean = false,
+        onWriteFailure: (() -> Unit)? = null,
+        onRequestKeyFrame: (() -> Unit)? = null,
+    ) : this(FragmentedMp4Muxer(fileDescriptor), width, height, reorderedVideo, onWriteFailure, onRequestKeyFrame)
 
     private val lock = Any()
 
     /** Adds the track to the muxer, once both are known. */
     private var audioFormat: (() -> Int)? = null
+    private var audioSkipped = false
     private var videoFormat: (() -> Int)? = null
     private var audioTrack = -1
     private var videoTrack = -1
     private var started = false
     private var stopped = false
+    private var notifiedFailure = false
 
     private var gotKeyFrame = false
     private var firstVideoUs = Long.MAX_VALUE
     private var lastVideoUs = Long.MIN_VALUE
+    private var lastKeyFrameUs = Long.MIN_VALUE
+    private var lastKeyFrameRequestUs = Long.MIN_VALUE
     private var lastAudioUs = Long.MIN_VALUE
 
     /** A write or finalising failed (e.g. storage full): the file ends early, or cannot be played. */
@@ -57,12 +69,18 @@ class Mp4Recorder internal constructor(
         if (config.isOpus) {
             // Recordings get their own AAC encoder, even next to an Opus stream (SharedAudio);
             // should Opus arrive anyway, keep a video-only file rather than fail.
+            synchronized(lock) {
+                if (audioFormat == null && !audioSkipped) {
+                    audioSkipped = true
+                    maybeStart()
+                }
+            }
             return
         }
         val audioSpecificConfig = config.encode()
         val format = { muxer.addAudioTrack(sampleRate, config.channels, audioSpecificConfig) }
         synchronized(lock) {
-            if (audioFormat == null) {
+            if (audioFormat == null && !audioSkipped) {
                 audioFormat = format
                 maybeStart()
             }
@@ -95,31 +113,41 @@ class Mp4Recorder internal constructor(
     private fun maybeStart() {
         val audio = audioFormat
         val video = videoFormat ?: return
-        if (started || stopped || audio == null) {
+        if (started || stopped || (audio == null && !audioSkipped)) {
             return
         }
         videoTrack = video()
-        audioTrack = audio()
+        if (audio != null) {
+            audioTrack = audio()
+        }
         muxer.start()
         started = true
     }
 
     override fun writeAudio(frame: ByteArray, presentationTimeStamp: MediaTime) {
         val us = presentationTimeStamp.toMicroseconds()
+        var notify = false
         synchronized(lock) {
             // Audio starts with the first video key frame so both tracks begin together. Audio
             // captured just before it can arrive after it: drop that too, or the file starts with
             // audio and the video a few milliseconds in.
-            if (!started || stopped || !gotKeyFrame || us < firstVideoUs || us <= lastAudioUs) {
+            if (!started || stopped || audioTrack < 0 || !gotKeyFrame || us < firstVideoUs || us <= lastAudioUs) {
                 return
             }
             lastAudioUs = us
-            write(audioTrack, frame, us, false)
+            if (!write(audioTrack, frame, us, false)) {
+                notify = takeFailureNotification()
+            }
+        }
+        if (notify) {
+            onWriteFailure?.invoke()
         }
     }
 
     override fun writeVideo(accessUnit: ByteArray, presentationTimeStamp: MediaTime, decodeTimeStamp: MediaTime?, isSync: Boolean) {
         val us = presentationTimeStamp.toMicroseconds()
+        var notify = false
+        var requestKey = false
         synchronized(lock) {
             if (!started || stopped || (!reorderedVideo && us <= lastVideoUs) || (gotKeyFrame && us < firstVideoUs)) {
                 return
@@ -131,18 +159,42 @@ class Mp4Recorder internal constructor(
                 gotKeyFrame = true
                 firstVideoUs = us
             }
+            if (isSync) {
+                lastKeyFrameUs = us
+                lastKeyFrameRequestUs = us
+            } else if (onRequestKeyFrame != null &&
+                us - lastKeyFrameUs >= KEY_FRAME_REQUEST_INTERVAL_US &&
+                us - lastKeyFrameRequestUs >= KEY_FRAME_REQUEST_COOLDOWN_US
+            ) {
+                lastKeyFrameRequestUs = us
+                requestKey = true
+            }
             lastVideoUs = us
             if (write(videoTrack, accessUnit, us, isSync)) {
                 videoFrames++
+            } else {
+                notify = takeFailureNotification()
             }
         }
+        if (requestKey && !notify) {
+            onRequestKeyFrame?.invoke()
+        }
+        if (notify) {
+            onWriteFailure?.invoke()
+        }
+    }
+
+    private fun takeFailureNotification(): Boolean {
+        if (notifiedFailure || onWriteFailure == null) return false
+        notifiedFailure = true
+        return true
     }
 
     private fun write(track: Int, data: ByteArray, presentationUs: Long, isKeyFrame: Boolean): Boolean = try {
         muxer.writeSample(track, data, presentationUs, isKeyFrame)
         true
-    } catch (e: RuntimeException) {
-        // Muxer failed (e.g. storage full: MPEG4Writer has stopped); stop writing.
+    } catch (e: Exception) {
+        // Muxer failed (e.g. storage full); stop writing.
         stopped = true
         failed = true
         false
@@ -150,8 +202,8 @@ class Mp4Recorder internal constructor(
 
     /**
      * Finalises the file and releases the muxer. Returns true when it holds playable video: also
-     * after a failed write ([failed]), as long as finalising worked, so the video up to the failure
-     * is kept (upstream keeps what was written too). Without finalising, an MP4 cannot be played.
+     * after a failed write ([failed]), as long as finalising worked or complete fragments were
+     * already flushed, so the video up to the failure is kept.
      */
     fun stop(): Boolean = synchronized(lock) {
         stopped = true
@@ -160,29 +212,46 @@ class Mp4Recorder internal constructor(
             if (started) {
                 muxer.stop()
             }
-        } catch (e: RuntimeException) {
+        } catch (e: Exception) {
             finished = false
             failed = true
         } finally {
             muxer.release()
         }
-        finished && videoFrames > 0
+        (finished || muxer.hasPlayableOutput) && videoFrames > 0
     }
 
-    private fun MediaTime.toMicroseconds(): Long = value * 1_000_000 / timescale
+    private fun MediaTime.toMicroseconds(): Long = if (timescale == 1_000_000) {
+        value
+    } else {
+        val seconds = value / timescale
+        val remainder = value % timescale
+        seconds * 1_000_000L + remainder * 1_000_000L / timescale
+    }
 
     private companion object {
         val START_CODE = byteArrayOf(0, 0, 0, 1)
+
+        /** Slightly over 2 s so natural 2 s GOPs at full fps are untouched; keeps fragments ~2 s at low fps. */
+        const val KEY_FRAME_REQUEST_INTERVAL_US = 2_050_000L
+        const val KEY_FRAME_REQUEST_COOLDOWN_US = 500_000L
     }
 }
 
-/** What [Mp4Recorder] needs of [MediaMuxer], so its bookkeeping can be tested on the JVM. */
+/** What [Mp4Recorder] needs of an MP4 muxer, so its bookkeeping can be tested on the JVM. */
 interface Mp4Muxer {
     /** Returns the track index. */
     fun addAudioTrack(sampleRate: Int, channels: Int, audioSpecificConfig: ByteArray): Int
 
     /** Returns the track index. [codecSpecificData] are Annex-B csd-0, csd-1. */
     fun addVideoTrack(mime: String, width: Int, height: Int, codecSpecificData: List<ByteArray>): Int
+
+    /** Sets clockwise display rotation in degrees (0, 90, 180, 270) before [start]. */
+    fun setOrientationHint(degrees: Int) = Unit
+
+    /** True once at least one complete playable fragment is already safely on storage. */
+    val hasPlayableOutput: Boolean
+        get() = false
 
     fun start()
 
@@ -191,33 +260,4 @@ interface Mp4Muxer {
     fun stop()
 
     fun release()
-}
-
-private class MediaMuxerMp4(fileDescriptor: FileDescriptor) : Mp4Muxer {
-    private val muxer = MediaMuxer(fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-
-    override fun addAudioTrack(sampleRate: Int, channels: Int, audioSpecificConfig: ByteArray): Int = muxer.addTrack(
-        MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channels).apply {
-            setByteBuffer("csd-0", ByteBuffer.wrap(audioSpecificConfig))
-        },
-    )
-
-    override fun addVideoTrack(mime: String, width: Int, height: Int, codecSpecificData: List<ByteArray>): Int = muxer.addTrack(
-        MediaFormat.createVideoFormat(mime, width, height).apply {
-            codecSpecificData.forEachIndexed { index, data -> setByteBuffer("csd-$index", ByteBuffer.wrap(data)) }
-        },
-    )
-
-    override fun start() = muxer.start()
-
-    override fun writeSample(track: Int, data: ByteArray, presentationUs: Long, isKeyFrame: Boolean) {
-        val info = MediaCodec.BufferInfo().apply {
-            set(0, data.size, presentationUs, if (isKeyFrame) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
-        }
-        muxer.writeSampleData(track, ByteBuffer.wrap(data), info)
-    }
-
-    override fun stop() = muxer.stop()
-
-    override fun release() = muxer.release()
 }
