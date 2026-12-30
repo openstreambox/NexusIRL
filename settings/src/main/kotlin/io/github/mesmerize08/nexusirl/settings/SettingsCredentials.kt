@@ -13,6 +13,13 @@ enum class CredentialKind {
 
     /** A URL whose path, query or user info is secret; `scheme://host[:port]` is not (see [StreamUrlSecrets]). */
     URL,
+
+    /**
+     * A DJI RTMP URL: protected as [URL] when it parses as a valid `rtmp://`/`rtmps://` address,
+     * and stored [WHOLE] in the secret store otherwise so malformed imports never remain in plain
+     * text on disk, in without-secrets exports or in logs.
+     */
+    URL_OR_WHOLE,
 }
 
 /**
@@ -49,6 +56,8 @@ object SettingsCredentials {
             key in publicUrlKeys -> null
             // The Moblink streamer's address on the local network, used as is.
             key == "url" && parents.takeLast(2) == listOf("moblink", "client") -> null
+            // DJI camera RTMP URLs: parse as URL when valid, otherwise store whole as a secret.
+            (key == "customRtmpUrl" || key == "serverRtmpUrl") && "djiDevices" in parents -> CredentialKind.URL_OR_WHOLE
             key == "url" || key.endsWith("Url") -> CredentialKind.URL
             else -> null
         }

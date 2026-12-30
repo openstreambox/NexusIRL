@@ -289,6 +289,7 @@ object StreamController {
         setTorch(false)
         IngestController.onSettingsChanged(context)
         AutoSceneSwitcherController.onSettingsImported(context)
+        io.github.mesmerize08.nexusirl.dji.DjiController.onSettingsImported(context)
         refreshScene(context)
         // Imported LUT files may reuse ids.
         LutLoader.clearCache()

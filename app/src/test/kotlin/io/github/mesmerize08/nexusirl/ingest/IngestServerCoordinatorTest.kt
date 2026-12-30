@@ -84,6 +84,7 @@ class IngestServerCoordinatorTest {
         var lastRunning = false
         var lastError: String? = null
         var lastConnected: Set<UUID> = emptySet()
+        val listeningEvents = mutableListOf<Set<UUID>>()
 
         val coordinator = IngestServerCoordinator(
             clock = HostClock { nowNanos.get() },
@@ -104,6 +105,7 @@ class IngestServerCoordinatorTest {
             },
             onToast = { toasts += it },
             onNotify = { notifyCount += 1 },
+            onServerListening = { listeningEvents += it },
         )
 
         fun drainAll() {
@@ -352,5 +354,23 @@ class IngestServerCoordinatorTest {
         h.drainAll()
         assertTrue(h.servers.single().stopped)
         assertEquals(1, h.delayed.size)
+    }
+
+    @Test
+    fun onServerListeningFiresWhenServerResumesAfterStop() {
+        val h = Harness()
+        h.coordinator.updateDesired(spec)
+        h.drainAll()
+        assertEquals(listOf(emptySet<UUID>()), h.listeningEvents)
+
+        // Stopping ingest (e.g. backgrounding when neither live nor recording) must not fire listening.
+        h.coordinator.updateDesired(null)
+        h.drainAll()
+        assertEquals(1, h.listeningEvents.size)
+
+        // Returning to foreground resumes listening and notifies observers so DJI cameras can recover.
+        h.coordinator.updateDesired(spec)
+        h.drainAll()
+        assertEquals(listOf(emptySet<UUID>(), emptySet<UUID>()), h.listeningEvents)
     }
 }

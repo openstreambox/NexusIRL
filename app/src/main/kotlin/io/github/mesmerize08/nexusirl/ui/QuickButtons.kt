@@ -64,6 +64,7 @@ val SUPPORTED_QUICK_BUTTONS = setOf(
     QuickButtonType.LUTS,
     QuickButtonType.PORTRAIT,
     QuickButtonType.OBS,
+    QuickButtonType.DJI_DEVICES,
     QuickButtonType.CONNECTION_PRIORITIES,
     QuickButtonType.AUTO_SCENE_SWITCHER,
     QuickButtonType.PAUSE_TTS,
@@ -78,6 +79,7 @@ fun QuickButtonBar(
     onWidgets: () -> Unit,
     onLuts: () -> Unit,
     onObs: () -> Unit,
+    onDjiDevices: () -> Unit,
     onConnectionPriorities: () -> Unit,
     onAutoSceneSwitchers: () -> Unit,
     onEdit: () -> Unit,
@@ -100,6 +102,11 @@ fun QuickButtonBar(
             onOpenSettings = onAutoSceneSwitchers,
             onDismiss = { picker = null },
         )
+        QuickButtonType.DJI_DEVICES -> DjiDevicesQuickDialog(
+            store = store,
+            onOpenSettings = onDjiDevices,
+            onDismiss = { picker = null },
+        )
         else -> Unit
     }
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -114,6 +121,7 @@ fun QuickButtonBar(
                 -> false
                 QuickButtonType.PORTRAIT -> database.portrait
                 QuickButtonType.AUTO_SCENE_SWITCHER -> currentAutoSwitcherId != null || picker == QuickButtonType.AUTO_SCENE_SWITCHER
+                QuickButtonType.DJI_DEVICES -> database.djiDevices.devices.any { it.isStarted } || picker == QuickButtonType.DJI_DEVICES
                 else -> button.isOn
             }
             FilterChip(
@@ -151,7 +159,8 @@ fun QuickButtonBar(
                                 Toast.LENGTH_SHORT,
                             ).show()
                         }
-                        QuickButtonType.MIC, QuickButtonType.BITRATE, QuickButtonType.AUTO_SCENE_SWITCHER -> picker = button.type
+                        QuickButtonType.MIC, QuickButtonType.BITRATE, QuickButtonType.AUTO_SCENE_SWITCHER, QuickButtonType.DJI_DEVICES ->
+                            picker = button.type
                         QuickButtonType.WIDGETS -> onWidgets()
                         QuickButtonType.LUTS -> onLuts()
                         QuickButtonType.OBS -> onObs()

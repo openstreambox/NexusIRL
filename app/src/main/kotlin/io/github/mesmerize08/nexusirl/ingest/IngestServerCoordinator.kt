@@ -102,6 +102,9 @@ internal class IngestServerCoordinator<S : ManagedIngestSource>(
     private val onToast: (String) -> Unit,
     private val onNotify: () -> Unit,
     private val onLogWarning: (String) -> Unit = {},
+    private val onServerListening: (Set<UUID>) -> Unit = {},
+    private val onPublishStarted: (UUID) -> Unit = {},
+    private val onPublishStopped: (UUID, String) -> Unit = { _, _ -> },
 ) {
     internal class ActiveEntry<S : ManagedIngestSource>(
         val streamId: UUID,
@@ -342,7 +345,9 @@ internal class IngestServerCoordinator<S : ManagedIngestSource>(
         }
         cancelRetry()
         bindErrorShownForGen = -1L
-        onState(true, session.server.port, connectedIdsOf(session), null)
+        val connected = connectedIdsOf(session)
+        onState(true, session.server.port, connected, null)
+        onServerListening(connected)
         onNotify()
     }
 
@@ -387,6 +392,7 @@ internal class IngestServerCoordinator<S : ManagedIngestSource>(
             onToast("${entry.cameraName} connected")
         }
         onState(true, session.server.port, connectedIdsOf(session), null)
+        onPublishStarted(entry.streamId)
         onNotify()
     }
 
@@ -402,6 +408,7 @@ internal class IngestServerCoordinator<S : ManagedIngestSource>(
             }
         }
         onState(true, session.server.port, connectedIdsOf(session), null)
+        onPublishStopped(streamId, reason)
         onNotify()
     }
 

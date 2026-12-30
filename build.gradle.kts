@@ -29,7 +29,7 @@ subprojects {
 // left out.
 val androidMinSdk = 29
 val phoneJvmModules = listOf(
-    ":chat", ":core:clock", ":core:codable", ":core:websocket", ":effects", ":media:mux", ":moblink",
+    ":chat", ":core:clock", ":core:codable", ":core:websocket", ":dji", ":effects", ":media:mux", ":moblink",
     ":obs", ":remotecontrol", ":settings", ":transport:abr", ":transport:rtmp", ":transport:srt",
 )
 

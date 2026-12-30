@@ -27,6 +27,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import io.github.mesmerize08.nexusirl.R
+import io.github.mesmerize08.nexusirl.dji.DjiController
 import io.github.mesmerize08.nexusirl.ingest.IngestController
 import io.github.mesmerize08.nexusirl.scene.AutoSceneSwitcherController
 import io.github.mesmerize08.nexusirl.stream.StreamController
@@ -73,6 +74,7 @@ private fun Badge(text: String, color: Color) {
 fun LiveStatusBar(status: StreamStatus) {
     val recording by StreamController.recording.collectAsState()
     val ingest by IngestController.state.collectAsState()
+    val djiStatus by DjiController.statusSummary.collectAsState()
     val activeAutoSwitcherName by AutoSceneSwitcherController.activeSwitcherName.collectAsState()
     var recordingSeconds by remember { mutableLongStateOf(0L) }
     LaunchedEffect(recording) {
@@ -96,6 +98,9 @@ fun LiveStatusBar(status: StreamStatus) {
                     stringResource(R.string.status_rtmp_server, count),
                     if (count > 0) GOOD_GREEN else INGEST_BLUE,
                 )
+            }
+            if (djiStatus.text.isNotEmpty()) {
+                Badge(djiStatus.text, if (djiStatus.ok) GOOD_GREEN else LIVE_RED)
             }
             activeAutoSwitcherName?.let { name ->
                 Badge(stringResource(R.string.status_auto_scene_switcher, name), INGEST_BLUE)

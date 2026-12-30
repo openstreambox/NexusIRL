@@ -43,6 +43,7 @@ data class SettingsChat(
     val badges: Boolean = true,
     val botEnabled: Boolean = false,
     val botCommandPermissions: SettingsChatBotPermissions = SettingsChatBotPermissions(),
+    val botSendLowBatteryWarning: Boolean = false,
     val aliases: List<SettingsChatBotAlias> = emptyList(),
     val botCommandSnapshot: SettingsChatBotCommandSnapshot = SettingsChatBotCommandSnapshot(),
     val textToSpeechEnabled: Boolean = false,

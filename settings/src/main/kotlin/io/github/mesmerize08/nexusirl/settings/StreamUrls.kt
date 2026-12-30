@@ -180,6 +180,36 @@ object StreamUrls {
         }
     }
 
+    /**
+     * Strict RTMP/RTMPS check: requires `rtmp://` or `rtmps://`, a non-empty host, optional valid
+     * port, a non-empty stream key path component, and no whitespace, control characters or secret
+     * placeholders. Returns null when valid, otherwise a message for the user.
+     */
+    fun validateRtmp(url: String): String? {
+        if (url.isEmpty() || StreamUrlSecrets.containsPlaceholder(url)) {
+            return "Malformed URL"
+        }
+        if (url.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }) {
+            return "Malformed URL"
+        }
+        val uri = try {
+            URI(url)
+        } catch (_: Exception) {
+            return "Malformed URL"
+        }
+        val scheme = uri.scheme?.lowercase() ?: return "Scheme missing"
+        if (scheme != "rtmp" && scheme != "rtmps") {
+            return "Unsupported scheme $scheme"
+        }
+        if (uri.host.isNullOrEmpty()) {
+            return "Host missing"
+        }
+        if (uri.port != -1 && uri.port !in 1..65535) {
+            return "Bad port"
+        }
+        return validateRtmp(uri)
+    }
+
     /** Upstream `isValidRtmpUrl`: the last path component is the stream key and must be present. */
     private fun validateRtmp(uri: URI): String? {
         val streamKey = uri.rawPath.orEmpty().split('/').lastOrNull { it.isNotEmpty() }
