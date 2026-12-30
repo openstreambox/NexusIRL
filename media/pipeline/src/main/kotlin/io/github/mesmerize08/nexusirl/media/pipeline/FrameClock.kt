@@ -10,6 +10,10 @@ import kotlin.math.abs
  * When the grid is more than [driftLimitNanos] from the clock, it moves by one frame (upstream's
  * one-frame nudge), so it follows the clock without jumps. [onAdjust] gets the grid time before the
  * nudge and the clock time, which upstream logs.
+ *
+ * Unlike upstream, a grid that is further behind catches up at once, by as many whole frames as were
+ * missed. Moving one frame at a time never caught up on a phone that kept missing frames, so the
+ * picture ended up seconds away from its sound.
  */
 class FrameClock(
     private val intervalNanos: Long,
@@ -31,7 +35,7 @@ class FrameClock(
         val delta = time - clockNanos
         if (abs(delta) > driftLimitNanos) {
             onAdjust(time, clockNanos)
-            counter += if (delta > 0) -1 else 1
+            counter += if (delta > 0) -1 else (-delta / intervalNanos).coerceAtLeast(1)
             time = start + counter * intervalNanos
         }
         return time

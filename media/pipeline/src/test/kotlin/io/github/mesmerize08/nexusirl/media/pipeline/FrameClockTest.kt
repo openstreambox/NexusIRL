@@ -59,6 +59,22 @@ class FrameClockTest {
     }
 
     @Test
+    fun catchesUpAtOnceAfterMissedFrames() {
+        val clock = FrameClock(interval)
+        clock.next(0)
+        // Two of three ticks are missed for a minute. One frame per tick is not enough to keep up.
+        var now = 0L
+        val lags = (0 until 1200).map {
+            now += 3 * interval
+            now - clock.next(now)
+        }
+        assertTrue(lags.all { abs(it) <= FrameClock.DRIFT_LIMIT_NANOS + interval }, "worst lag ${lags.max()} ns")
+        // One long stall is made up on the next tick.
+        now += 5_000_000_000L
+        assertTrue(abs(now - clock.next(now)) <= FrameClock.DRIFT_LIMIT_NANOS + interval)
+    }
+
+    @Test
     fun startsAtTheFirstClockTime() {
         val clock = FrameClock(interval)
         assertEquals(1234L, clock.next(1234L))

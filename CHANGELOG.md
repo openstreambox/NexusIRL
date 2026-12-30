@@ -7,7 +7,10 @@ and versions follow [Semantic Versioning](https://semver.org) (0.x: anything may
 
 ### Added
 - The desktop SRTLA receiver accepts `--bind ADDRESS`. Use `--bind 127.0.0.1` for local tests.
+- `moblin://` setup links can also set up remote control, after a separate confirmation.
+
 ### Fixed
+- The picture no longer falls behind the sound on a phone that misses frames.
 - Stopping the remote control assistant no longer hangs when its streamer is closing the connection.
 - Ignore replies for old Moblink tunnels after switching or stopping a stream.
 
