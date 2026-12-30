@@ -10,6 +10,7 @@ import io.github.mesmerize08.nexusirl.chat.ChatController
 import io.github.mesmerize08.nexusirl.core.secrets.MissingSecretException
 import io.github.mesmerize08.nexusirl.dji.DjiController
 import io.github.mesmerize08.nexusirl.media.pipeline.VideoPipeline
+import io.github.mesmerize08.nexusirl.media.pipeline.VideoSourceWidgetSpec
 import io.github.mesmerize08.nexusirl.media.pipeline.ingest.IngestSource
 import io.github.mesmerize08.nexusirl.settings.Database
 import io.github.mesmerize08.nexusirl.settings.SceneCamera
@@ -283,16 +284,34 @@ object IngestController {
     }
 
     /**
-     * Applies [scene]'s video source to a running [pipeline]: shows the RTMP stream (or black with
-     * the built-in camera released when disconnected or for None), or returns to [fallbackCameraId]
-     * for a camera scene.
+     * Applies [scene]'s video source (and optional [videoSourceWidgets] inset camera specs) to a
+     * running [pipeline] in one GL-thread turn: shows the RTMP stream (or black with the built-in
+     * camera released when disconnected or for None), or returns to [fallbackCameraId] for a
+     * camera scene.
      */
-    fun applySceneToPipeline(pipeline: VideoPipeline?, scene: SettingsScene?, fallbackCameraId: String?) {
+    fun applySceneToPipeline(
+        pipeline: VideoPipeline?,
+        scene: SettingsScene?,
+        fallbackCameraId: String?,
+        videoSourceWidgets: List<VideoSourceWidgetSpec> = emptyList(),
+    ) {
         val video = pipeline ?: return
         when (scene?.camera) {
-            SceneCamera.RTMP -> video.showIngestSource(activeSource(scene.rtmpCameraId), keepCameraReleased = true)
-            SceneCamera.NONE -> video.showIngestSource(null, keepCameraReleased = true)
-            SceneCamera.BACK, SceneCamera.FRONT, null -> video.showIngestSource(null, cameraIdWhenNull = fallbackCameraId)
+            SceneCamera.RTMP -> video.updateSceneSources(
+                activeSource(scene.rtmpCameraId),
+                keepCameraReleased = true,
+                videoSourceWidgets = videoSourceWidgets,
+            )
+            SceneCamera.NONE -> video.updateSceneSources(
+                null,
+                keepCameraReleased = true,
+                videoSourceWidgets = videoSourceWidgets,
+            )
+            SceneCamera.BACK, SceneCamera.FRONT, null -> video.updateSceneSources(
+                null,
+                cameraIdWhenNull = fallbackCameraId,
+                videoSourceWidgets = videoSourceWidgets,
+            )
         }
     }
 

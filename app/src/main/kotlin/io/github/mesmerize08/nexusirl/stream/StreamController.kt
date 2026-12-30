@@ -39,6 +39,7 @@ import io.github.mesmerize08.nexusirl.scene.BrowserWidgets
 import io.github.mesmerize08.nexusirl.scene.LutLoader
 import io.github.mesmerize08.nexusirl.scene.MapWidgets
 import io.github.mesmerize08.nexusirl.scene.SceneEngine
+import io.github.mesmerize08.nexusirl.scene.VideoSourceWidgets
 import io.github.mesmerize08.nexusirl.settings.Database
 import io.github.mesmerize08.nexusirl.settings.QuickButtonType
 import io.github.mesmerize08.nexusirl.settings.SceneCamera
@@ -406,7 +407,8 @@ object StreamController {
             SceneCamera.BACK -> mutableCamera.value.cameras.firstOrNull { !it.isFront }?.id ?: cameraId
             else -> cameraId
         }
-        IngestController.applySceneToPipeline(pipeline, scene, wantedCamera)
+        val videoSourceSpecs = VideoSourceWidgets.resolveSpecs(scene, database.widgets, mutableCamera.value.cameras)
+        IngestController.applySceneToPipeline(pipeline, scene, wantedCamera, videoSourceSpecs)
         scenes(context).setScene(scene, database.widgets)
         val browserWidgetIds = scene?.widgets.orEmpty().map { it.widgetId }.toSet()
         browsers(
@@ -933,6 +935,8 @@ object StreamController {
     private var cameraId: String? = null
     private val mutableCamera = MutableStateFlow(CameraUiState())
     val camera: StateFlow<CameraUiState> = mutableCamera
+    private val mutableSecondCameraNote = MutableStateFlow<String?>(null)
+    val secondCameraNote: StateFlow<String?> = mutableSecondCameraNote
 
     /**
      * Display rotation (0/90/180/270) so camera content stays upright as the phone is held. With a
@@ -990,6 +994,15 @@ object StreamController {
             releasePipeline()
         }
         android.util.Log.d(TAG, "Starting camera pipeline ${canvas.width}x${canvas.height}@${canvas.fps}")
+        if (mutableCamera.value.cameras.isEmpty()) {
+            val probe = CameraSource(context.applicationContext)
+            val cameras = try {
+                probe.cameras()
+            } finally {
+                probe.release()
+            }
+            mutableCamera.value = CameraUiState(cameras = cameras)
+        }
         val created = VideoPipeline(
             context.applicationContext,
             canvas,
@@ -1001,13 +1014,24 @@ object StreamController {
                 // A camera works again: an old camera error no longer applies.
                 mutableStatus.update { if (it.detail.startsWith(CAMERA_ERROR_PREFIX)) it.copy(detail = "") else it }
             },
+            onInsetStatus = { note ->
+                mutableSecondCameraNote.value = note
+                if (note != null) {
+                    session?.note(note)
+                }
+            },
         )
         created.displayRotationDegrees = displayRotationDegrees
         created.stabilization = settings(context).current.videoStabilizationMode != VideoStabilizationMode.OFF
         created.torchLevel = TorchStrength.clamp(settings(context).current.torchLevel)
         // Spec §11: attach RTMP/None before start() so the built-in camera is never opened.
-        val currentScene = effectiveScene(settings(context).current)
+        val database = settings(context).current
+        val currentScene = effectiveScene(database)
         IngestController.attachToNewPipeline(created, currentScene)
+        val initialVideoSources = VideoSourceWidgets.resolveSpecs(currentScene, database.widgets, mutableCamera.value.cameras)
+        if (initialVideoSources.isNotEmpty()) {
+            created.setVideoSourceWidgets(initialVideoSources)
+        }
         created.start(cameraId)
         previewSurface?.let { created.setPreviewSurface(it) }
         pipeline = created
@@ -1016,15 +1040,6 @@ object StreamController {
         sharedAudio?.refreshIngest()
         applyEffects(context)
         refreshLuts(context)
-        if (mutableCamera.value.cameras.isEmpty()) {
-            val probe = CameraSource(context.applicationContext)
-            val cameras = try {
-                probe.cameras()
-            } finally {
-                probe.release()
-            }
-            mutableCamera.value = CameraUiState(cameras = cameras)
-        }
         val cameras = mutableCamera.value.cameras
         mutableCamera.value = mutableCamera.value.withAutoControls().copy(
             current = cameras.firstOrNull { it.id == cameraId } ?: cameras.firstOrNull(),
@@ -1040,6 +1055,7 @@ object StreamController {
         android.util.Log.d(TAG, "Releasing camera pipeline ${pipeline != null}")
         sceneEngine?.setPipeline(null)
         browserWidgets?.update(null, emptyList())
+        mutableSecondCameraNote.value = null
         pipeline?.stop()
         pipeline = null
     }

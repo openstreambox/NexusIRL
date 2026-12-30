@@ -80,7 +80,7 @@ data class CameraInfo(
  *
  * All camera calls run on the camera thread.
  */
-class CameraSource(private val context: Context) {
+class CameraSource(private val context: Context, private val threadName: String = "camera") {
     interface Listener {
         fun onError(message: String)
 
@@ -90,10 +90,18 @@ class CameraSource(private val context: Context) {
          * owner reopens the camera when it is free again.
          */
         fun onLost(cameraId: String) {}
+
+        /** The capture session configured and started its repeating request. */
+        fun onConfigured() {}
+
+        /** The capture session configuration failed after the device opened. */
+        fun onConfigureFailed(message: String) {
+            onError(message)
+        }
     }
 
     private val manager = context.getSystemService(CameraManager::class.java)
-    private val thread = HandlerThread("camera").apply { start() }
+    private val thread = HandlerThread(threadName).apply { start() }
     private val handler = Handler(thread.looper)
     private val executor = Executor { task -> post { task.run() } }
 
@@ -114,6 +122,7 @@ class CameraSource(private val context: Context) {
     private var request: CaptureRequest.Builder? = null
     private var characteristics: CameraCharacteristics? = null
     private var outputSize: Size? = null
+    private var deferredListener: Listener? = null
 
     /** Current camera, or null before [open]. */
     @Volatile
@@ -241,26 +250,68 @@ class CameraSource(private val context: Context) {
 
     @SuppressLint("MissingPermission")
     fun open(cameraId: String, surfaceTexture: SurfaceTexture, size: Size, fps: Int, listener: Listener) {
-        outputSize = size
-        val characteristics = manager.getCameraCharacteristics(cameraId)
+        openInternal(
+            cameraId = cameraId,
+            listener = listener,
+            onOpenedCallback = { camera ->
+                prepareAndConfigureSession(camera, surfaceTexture, size, fps, listener)
+            },
+            onOpenFailed = { message -> listener.onError(message) },
+        )
+    }
+
+    /**
+     * Phase 1 of concurrent Camera2 startup: opens [cameraId] without configuring a capture
+     * session yet, invoking [onDeviceOpened] on the camera thread once opened. Call
+     * [configureDeferredSession] after all concurrent devices have opened.
+     */
+    @SuppressLint("MissingPermission")
+    fun openDevice(cameraId: String, listener: Listener, onDeviceOpened: () -> Unit, onOpenFailed: (String) -> Unit) {
+        deferredListener = listener
+        openInternal(
+            cameraId = cameraId,
+            listener = listener,
+            onOpenedCallback = { onDeviceOpened() },
+            onOpenFailed = onOpenFailed,
+        )
+    }
+
+    /** Phase 2 of concurrent Camera2 startup: configures the capture session on the opened device. */
+    fun configureDeferredSession(surfaceTexture: SurfaceTexture, size: Size, fps: Int) {
+        post {
+            if (pendingRelease != null || released) {
+                return@post
+            }
+            val camera = device ?: return@post
+            val listener = deferredListener ?: return@post
+            prepareAndConfigureSession(camera, surfaceTexture, size, fps, listener)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openInternal(
+        cameraId: String,
+        listener: Listener,
+        onOpenedCallback: (CameraDevice) -> Unit,
+        onOpenFailed: (String) -> Unit,
+    ) {
+        val characteristics = try {
+            manager.getCameraCharacteristics(cameraId)
+        } catch (e: Exception) {
+            onOpenFailed("Camera unavailable")
+            return
+        }
         this.characteristics = characteristics
         current = describe(cameraId)
         zoom = 1f.coerceIn(current!!.minZoom, current!!.maxZoom)
         torch = false
         manualExposure = false
-        frameDurationNs = 1_000_000_000L / fps
         timestampsAreRealtime = characteristics.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
             CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
-        val fpsRange = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-            ?.filter { it.upper >= fps }
-            ?.minByOrNull { abs(it.upper - fps) * 100 + abs(it.lower - fps) }
-            ?: Range(fps, fps)
-        surfaceTexture.setDefaultBufferSize(size.width, size.height)
-        val surface = Surface(surfaceTexture)
-        this.surface = surface
         // No permission yet (first start, before the user answers), another app holds the camera, or
         // a device policy disables it: report it instead of crashing; the caller may retry later.
         opening = true
+        var openedOnce = false
         try {
             manager.openCamera(
                 cameraId,
@@ -268,62 +319,14 @@ class CameraSource(private val context: Context) {
                 object : CameraDevice.StateCallback() {
                     override fun onOpened(camera: CameraDevice) {
                         opening = false
+                        openedOnce = true
                         if (pendingRelease != null || abandoned) {
                             // Released while opening: close it; onClosed finishes the release.
                             camera.close()
                             return
                         }
                         device = camera
-                        try {
-                            configureSession(camera)
-                        } catch (e: Exception) {
-                            // The output surface was released while the camera opened (the
-                            // pipeline restarted, e.g. on a quick scene switch): close quietly.
-                            android.util.Log.w("CameraSource", "Camera session not started: ${e.message}")
-                            camera.close()
-                            if (device === camera) {
-                                device = null
-                            }
-                        }
-                    }
-
-                    private fun configureSession(camera: CameraDevice) {
-                        val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
-                            addTarget(surface)
-                            set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
-                            set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
-                            set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-                        }
-                        request = builder
-                        applyZoom(builder)
-                        applyStabilization(builder, stabilization)
-                        val configuration = SessionConfiguration(
-                            SessionConfiguration.SESSION_REGULAR,
-                            listOf(OutputConfiguration(surface)),
-                            executor,
-                            object : CameraCaptureSession.StateCallback() {
-                                override fun onConfigured(captureSession: CameraCaptureSession) {
-                                    if (pendingRelease != null || device !== camera) {
-                                        // Released while the session was being set up: not an error.
-                                        captureSession.close()
-                                        return
-                                    }
-                                    session = captureSession
-                                    try {
-                                        captureSession.setRepeatingRequest(builder.build(), captureCallback, handler)
-                                    } catch (e: Exception) {
-                                        listener.onError("Camera request failed: ${e.message}")
-                                    }
-                                }
-
-                                override fun onConfigureFailed(captureSession: CameraCaptureSession) {
-                                    if (pendingRelease == null && device === camera) {
-                                        listener.onError("Camera session configuration failed")
-                                    }
-                                }
-                            },
-                        )
-                        camera.createCaptureSession(configuration)
+                        onOpenedCallback(camera)
                     }
 
                     override fun onDisconnected(camera: CameraDevice) {
@@ -331,8 +334,12 @@ class CameraSource(private val context: Context) {
                         camera.close()
                         device = null
                         if (pendingRelease == null) {
-                            listener.onError("Camera disconnected")
-                            listener.onLost(cameraId)
+                            if (!openedOnce) {
+                                onOpenFailed("Camera disconnected")
+                            } else {
+                                listener.onError("Camera disconnected")
+                                listener.onLost(cameraId)
+                            }
                         }
                     }
 
@@ -341,8 +348,12 @@ class CameraSource(private val context: Context) {
                         camera.close()
                         device = null
                         if (pendingRelease == null) {
-                            listener.onError("Camera error $error")
-                            listener.onLost(cameraId)
+                            if (!openedOnce) {
+                                onOpenFailed("Camera error $error")
+                            } else {
+                                listener.onError("Camera error $error")
+                                listener.onLost(cameraId)
+                            }
                         }
                     }
 
@@ -358,10 +369,79 @@ class CameraSource(private val context: Context) {
             )
         } catch (e: SecurityException) {
             opening = false
-            listener.onError("No camera permission")
+            onOpenFailed("No camera permission")
         } catch (e: CameraAccessException) {
             opening = false
-            listener.onError("Camera unavailable (${e.reason})")
+            onOpenFailed("Camera unavailable (${e.reason})")
+        }
+    }
+
+    private fun prepareAndConfigureSession(
+        camera: CameraDevice,
+        surfaceTexture: SurfaceTexture,
+        size: Size,
+        fps: Int,
+        listener: Listener,
+    ) {
+        outputSize = size
+        frameDurationNs = 1_000_000_000L / fps
+        val fpsRange = characteristics?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            ?.filter { it.upper >= fps }
+            ?.minByOrNull { abs(it.upper - fps) * 100 + abs(it.lower - fps) }
+            ?: Range(fps, fps)
+        surfaceTexture.setDefaultBufferSize(size.width, size.height)
+        val newSurface = Surface(surfaceTexture)
+        surface?.release()
+        surface = newSurface
+        try {
+            val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                addTarget(newSurface)
+                set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+                set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+                set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+            }
+            request = builder
+            applyZoom(builder)
+            applyStabilization(builder, stabilization)
+            val configuration = SessionConfiguration(
+                SessionConfiguration.SESSION_REGULAR,
+                listOf(OutputConfiguration(newSurface)),
+                executor,
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(captureSession: CameraCaptureSession) {
+                        if (pendingRelease != null || device !== camera) {
+                            // Released while the session was being set up: not an error.
+                            captureSession.close()
+                            return
+                        }
+                        session = captureSession
+                        try {
+                            captureSession.setRepeatingRequest(builder.build(), captureCallback, handler)
+                            listener.onConfigured()
+                        } catch (e: Exception) {
+                            listener.onConfigureFailed("Camera request failed: ${e.message}")
+                        }
+                    }
+
+                    override fun onConfigureFailed(captureSession: CameraCaptureSession) {
+                        if (pendingRelease == null && device === camera) {
+                            listener.onConfigureFailed("Camera session configuration failed")
+                        }
+                    }
+                },
+            )
+            camera.createCaptureSession(configuration)
+        } catch (e: Exception) {
+            // The output surface was released while the camera opened (the
+            // pipeline restarted, e.g. on a quick scene switch): close quietly.
+            android.util.Log.w("CameraSource", "Camera session not started: ${e.message}")
+            camera.close()
+            if (device === camera) {
+                device = null
+            }
+            if (pendingRelease == null) {
+                listener.onConfigureFailed("Camera session not started")
+            }
         }
     }
 

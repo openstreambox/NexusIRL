@@ -580,4 +580,21 @@
     <string name="dji_start_live_stream">Start live stream</string>
     <string name="dji_stop_live_stream">Stop live stream</string>
     <string name="unknown">Unknown</string>
+    <string name="video_source_camera">Video source</string>
+    <string name="video_source_none">None</string>
+    <string name="video_source_pair_not_available_suffix">not available</string>
+    <string name="video_source_pair_not_available_detail">Cannot run together with the camera in %1$s on this phone.</string>
+    <string name="video_source_no_concurrent_pairs">This phone cannot run two phone cameras at once. Works over an RTMP or None scene.</string>
+    <string name="video_source_network_unsupported">Network streams as an inset are not supported yet. The setting is kept.</string>
+    <string name="video_source_other_unsupported">This video source is not supported on Android yet. The setting is kept.</string>
+    <string name="video_source_rotation">Rotation</string>
+    <string name="video_source_mirror">Mirror</string>
+    <string name="video_source_crop">Crop</string>
+    <string name="video_source_crop_x">Crop X</string>
+    <string name="video_source_crop_y">Crop Y</string>
+    <string name="video_source_crop_width">Crop width</string>
+    <string name="video_source_crop_height">Crop height</string>
+    <string name="video_source_corner_radius">Corner radius</string>
+    <string name="video_source_border_width">Border width</string>
+    <string name="video_source_border_color">Border color</string>
 </resources>

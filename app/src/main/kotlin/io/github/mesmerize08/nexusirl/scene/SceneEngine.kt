@@ -190,6 +190,12 @@ class SceneEngine(context: Context) {
                     )
                     continue
                 }
+                // Video source widgets draw directly from a camera OES texture on the GL thread;
+                // keep their exact position in drawOrder here.
+                WidgetType.VIDEO_SOURCE -> {
+                    overlays += Overlay(VideoSourceWidgets.overlayId(sceneWidget.id), null, 0f, 0f, 0f, 0f)
+                    continue
+                }
                 // Other widget types arrive in later phases; they are kept in settings but not drawn.
                 else -> continue
             }

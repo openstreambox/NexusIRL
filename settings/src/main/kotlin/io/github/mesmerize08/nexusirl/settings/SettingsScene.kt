@@ -212,6 +212,7 @@ data class SettingsWidget(
     val browser: SettingsWidgetBrowser = SettingsWidgetBrowser(),
     val chat: SettingsWidgetChat = SettingsWidgetChat(),
     val map: SettingsWidgetMap = SettingsWidgetMap(),
+    val videoSource: SettingsWidgetVideoSource = SettingsWidgetVideoSource(),
     val enabled: Boolean = true,
     val effects: List<SettingsVideoEffect> = emptyList(),
     @Transient override var extra: JsonObject = EMPTY,
@@ -246,6 +247,8 @@ data class SettingsSceneWidget(
         fun defaultFor(widget: SettingsWidget): SettingsSceneWidget = when (widget.type) {
             WidgetType.IMAGE, WidgetType.SLIDESHOW -> SettingsSceneWidget(widgetId = widget.id, size = 30.0)
             WidgetType.MAP, WidgetType.QR_CODE -> SettingsSceneWidget(widgetId = widget.id, size = 23.0)
+            WidgetType.VIDEO_SOURCE, WidgetType.VTUBER, WidgetType.PNGTUBER ->
+                SettingsSceneWidget(widgetId = widget.id, size = 28.0, alignment = WidgetAlignment.BOTTOM_RIGHT)
             WidgetType.CHAT -> SettingsSceneWidget(widgetId = widget.id, alignment = WidgetAlignment.BOTTOM_LEFT)
             else -> SettingsSceneWidget(widgetId = widget.id)
         }

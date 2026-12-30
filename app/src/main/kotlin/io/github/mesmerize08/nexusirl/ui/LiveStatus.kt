@@ -76,6 +76,7 @@ fun LiveStatusBar(status: StreamStatus) {
     val ingest by IngestController.state.collectAsState()
     val djiStatus by DjiController.statusSummary.collectAsState()
     val activeAutoSwitcherName by AutoSceneSwitcherController.activeSwitcherName.collectAsState()
+    val secondCameraNote by StreamController.secondCameraNote.collectAsState()
     var recordingSeconds by remember { mutableLongStateOf(0L) }
     LaunchedEffect(recording) {
         while (recording != null) {
@@ -111,6 +112,9 @@ fun LiveStatusBar(status: StreamStatus) {
                     if (status.thermal == ThermalState.FAIR) WAITING_AMBER else LIVE_RED,
                 )
             }
+        }
+        secondCameraNote?.let { note ->
+            Text(note, style = MaterialTheme.typography.bodySmall)
         }
         if (status.active) {
             val resolutionPrefix = if (status.videoResolution.isNotEmpty()) "${status.videoResolution} · " else ""

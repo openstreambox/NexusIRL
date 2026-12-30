@@ -60,8 +60,15 @@ import java.util.UUID
 import kotlin.math.roundToInt
 
 /** Widget types Android can show today. */
-private val SUPPORTED_WIDGET_TYPES =
-    listOf(WidgetType.TEXT, WidgetType.IMAGE, WidgetType.QR_CODE, WidgetType.BROWSER, WidgetType.CHAT, WidgetType.MAP)
+private val SUPPORTED_WIDGET_TYPES = listOf(
+    WidgetType.TEXT,
+    WidgetType.IMAGE,
+    WidgetType.QR_CODE,
+    WidgetType.BROWSER,
+    WidgetType.CHAT,
+    WidgetType.MAP,
+    WidgetType.VIDEO_SOURCE,
+)
 
 private val CAMERAS = listOf("Back", "Front", "None")
 
@@ -559,6 +566,9 @@ fun WidgetEditorScreen(store: SettingsStore, widgetId: UUID, onBack: () -> Unit)
             }
             WidgetType.CHAT -> ChatWidgetEditor(widget.chat) { chat -> update { it.copy(chat = chat) } }
             WidgetType.MAP -> MapWidgetEditor(widget.map, store::resolveOrPublicPart) { map -> update { it.copy(map = map) } }
+            WidgetType.VIDEO_SOURCE -> VideoSourceWidgetEditor(widget.videoSource, widget.id, database.scenes) { vs ->
+                update { it.copy(videoSource = vs) }
+            }
             else -> Text(stringResource(R.string.not_shown_on_android))
         }
     }
