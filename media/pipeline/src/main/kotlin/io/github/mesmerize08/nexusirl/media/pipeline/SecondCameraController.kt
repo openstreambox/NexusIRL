@@ -9,10 +9,8 @@ import android.os.Handler
 import android.util.Log
 import android.util.Size
 import io.github.mesmerize08.nexusirl.media.pipeline.gl.VideoSourceRectRenderer
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 
 /**
  * Manages the second camera ("Video source" widget) for [VideoPipeline]:
@@ -51,7 +49,6 @@ internal class SecondCameraController(
     }
 
     private var probeExecutor: ExecutorService? = null
-    private var probeGeneration = 0L
     private var stopped = false
 
     private var specs: List<VideoSourceWidgetSpec> = emptyList()
@@ -234,9 +231,10 @@ internal class SecondCameraController(
                     }
                 },
                 onOpenFailed = { reason, recoverable ->
-                    glHandler.post {
-                        source.release { glHandler.post { liveSources.remove(source) } }
-                        if (!closed) {
+                    // A failed device can still hold the camera: report it once it is gone.
+                    source.release {
+                        glHandler.post {
+                            liveSources.remove(source)
                             callbacks.onOpenFailed(reason, recoverable)
                         }
                     }
@@ -265,6 +263,27 @@ internal class SecondCameraController(
             insetLatched = false
             insetFrameAvailable = false
             activeInsetCameraGauge = 0
+        },
+        schedule = { delayMillis, action -> glHandler.postDelayed(action, delayMillis) },
+    )
+
+    /** Asks for unknown camera pairs on a thread of its own, away from the GL thread. */
+    private val submitter = CameraTargetSubmitter(
+        cachedPlan = capabilities::cachedPlan,
+        computePlan = capabilities::computeAndCachePlan,
+        runProbe = { probe ->
+            val executor = probeExecutor ?: Executors.newSingleThreadExecutor { Thread(it, "camera-probe") }.also {
+                probeExecutor = it
+            }
+            executor.execute(probe)
+        },
+        runOnOwner = { glHandler.post(it) },
+        apply = { target, plan, restart ->
+            if (restart) {
+                coordinator.restart(target, plan)
+            } else {
+                coordinator.setTarget(target, plan)
+            }
         },
     )
 
@@ -330,7 +349,12 @@ internal class SecondCameraController(
     }
 
     /** Updates widget specs and reconciles the main + inset camera targets. GL thread only. */
-    fun update(widgets: List<VideoSourceWidgetSpec>, mainCameraId: String?, forceMainReopen: Boolean = false) {
+    fun update(
+        widgets: List<VideoSourceWidgetSpec>,
+        mainCameraId: String?,
+        forceMainReopen: Boolean = false,
+        retryLostMain: Boolean = false,
+    ) {
         if (stopped) {
             return
         }
@@ -354,14 +378,15 @@ internal class SecondCameraController(
             insetCameraId = chosenInsetId,
             canvasSize = canvasSize,
             forceMainReopen = forceMainReopen,
+            retryLostMain = retryLostMain,
         )
-        submitTargetWithOffGlProbe(target, restart = false)
+        submitter.submit(target)
         publishCombinedNote()
     }
 
     /** Re-evaluates camera targets after a main camera change, ingest switch, or recovery. GL thread only. */
-    fun reconcile(mainCameraId: String?, forceMainReopen: Boolean = false) {
-        update(specs, mainCameraId, forceMainReopen)
+    fun reconcile(mainCameraId: String?, forceMainReopen: Boolean = false, retryLostMain: Boolean = false) {
+        update(specs, mainCameraId, forceMainReopen, retryLostMain)
     }
 
     /** Clears capability caches and retries once (e.g. after camera permission granted). GL thread only. */
@@ -377,51 +402,7 @@ internal class SecondCameraController(
             canvasSize = PixelSize(settings.width, settings.height),
             forceMainReopen = true,
         )
-        submitTargetWithOffGlProbe(target, restart = true)
-    }
-
-    /**
-     * Avoids running `isConcurrentSessionConfigurationSupported` binder IPCs on the GL thread:
-     * - No inset, Case A, SameCamera, or cache hit: applies immediately on GL.
-     * - Uncached Case B pair: probes on a dedicated background thread and posts the cached plan
-     *   back to GL guarded by [probeGeneration].
-     */
-    private fun submitTargetWithOffGlProbe(target: CameraTarget, restart: Boolean) {
-        val mainId = target.mainCameraId
-        val insetId = target.insetCameraId
-        val needsConcurrentProbe = mainId != null && insetId != null && mainId != insetId
-        if (!needsConcurrentProbe) {
-            probeGeneration++
-            applyTarget(target, plan = null, restart = restart)
-            return
-        }
-        val cached = capabilities.cachedPlan(mainId, insetId, target.canvasSize)
-        if (cached != null) {
-            probeGeneration++
-            applyTarget(target, plan = cached, restart = restart)
-            return
-        }
-        val gen = ++probeGeneration
-        val executor = probeExecutor ?: Executors.newSingleThreadExecutor { Thread(it, "camera-probe") }.also {
-            probeExecutor = it
-        }
-        executor.execute {
-            val plan = capabilities.computeAndCachePlan(mainId, insetId, target.canvasSize)
-            glHandler.post {
-                if (stopped || gen != probeGeneration) {
-                    return@post
-                }
-                applyTarget(target, plan = plan, restart = restart)
-            }
-        }
-    }
-
-    private fun applyTarget(target: CameraTarget, plan: ConcurrentPairPlan?, restart: Boolean) {
-        if (restart) {
-            coordinator.restart(target, plan)
-        } else {
-            coordinator.setTarget(target, plan)
-        }
+        submitter.submit(target, restart = true)
     }
 
     /** Bumps main-camera arrival counter for debug FPS logging. GL thread only. */
@@ -568,27 +549,32 @@ internal class SecondCameraController(
     }
 
     /**
-     * Closes all coordinator-owned cameras (plus any optional [extraSource]) in parallel with one
-     * bounded wait ([STOP_WAIT_MILLIS]) and releases all GL resources. Runs only during
-     * [VideoPipeline.stop] after output has already stopped. GL thread only.
+     * Closes all coordinator-owned cameras (plus the pipeline's own [extraSources]) in parallel, then
+     * releases all GL resources and calls [onDone] on the GL thread. A camera that is still opening
+     * or being set up keeps its output until it is gone; [CameraSource.release] bounds that wait.
+     * The GL thread stays free meanwhile, since the cameras need it to finish. GL thread only.
      */
-    fun stop(extraSource: CameraSource? = null) {
+    fun stop(extraSources: List<CameraSource>, onDone: () -> Unit) {
         stopped = true
-        probeGeneration++
+        submitter.cancel()
         probeExecutor?.shutdownNow()
         probeExecutor = null
-        coordinator.release()
         val remaining = LinkedHashSet(liveSources)
-        if (extraSource != null) {
-            remaining += extraSource
-        }
-        liveSources.clear()
+        remaining += extraSources
+        coordinator.release()
         configureListeners.clear()
-        if (remaining.isNotEmpty()) {
-            val closed = CountDownLatch(remaining.size)
-            remaining.forEach { it.release { closed.countDown() } }
-            closed.await(STOP_WAIT_MILLIS, TimeUnit.MILLISECONDS)
-        }
+        releaseAllThen(
+            items = remaining,
+            release = { source, onReleased -> source.release { glHandler.post(onReleased) } },
+            onDone = {
+                releaseGl()
+                onDone()
+            },
+        )
+    }
+
+    private fun releaseGl() {
+        liveSources.clear()
         activeInsetSurface = null
         insetFrameAvailable = false
         insetLatched = false
@@ -696,8 +682,5 @@ internal class SecondCameraController(
     private companion object {
         const val TAG = "SecondCamera"
         const val FPS_LOG_INTERVAL_NANOS = 2_000_000_000L
-
-        /** Single bounded close wait during pipeline shutdown (well below VideoPipeline's 3 s latch). */
-        const val STOP_WAIT_MILLIS = 1_000L
     }
 }

@@ -52,12 +52,38 @@ class ConcurrentCameraCoordinatorTest {
         val failMainInConcurrentIds = HashSet<String>()
         val violations = mutableListOf<String>()
 
+        /** Opens of these cameras get no answer until [answerLate], and do not hold the camera. */
+        val silentIds = HashSet<String>()
+        private val silentOpens = ArrayList<() -> Unit>()
+        private val timers = ArrayList<() -> Unit>()
+
+        /** For the coordinator's `schedule`; [passTime] runs what is due. */
+        fun schedule(@Suppress("UNUSED_PARAMETER") delayMillis: Long, action: () -> Unit) {
+            timers += action
+        }
+
+        fun passTime() {
+            val due = timers.toList()
+            timers.clear()
+            due.forEach { it() }
+        }
+
+        fun answerLate() {
+            val late = silentOpens.toList()
+            silentOpens.clear()
+            late.forEach { it() }
+        }
+
         private val pendingActions = ArrayList<PendingAction>()
 
         class PendingAction(val label: String, val run: () -> Unit)
 
-        inner class FakeHandle(override val cameraId: String, override val slot: CameraSlot, val callbacks: CameraBackend.OpenCallbacks) :
-            CameraBackend.DeviceHandle {
+        inner class FakeHandle(
+            override val cameraId: String,
+            override val slot: CameraSlot,
+            val callbacks: CameraBackend.OpenCallbacks,
+            private val holdsCamera: Boolean = true,
+        ) : CameraBackend.DeviceHandle {
             var closed = false
             var configuredSize: PixelSize? = null
 
@@ -83,7 +109,9 @@ class ConcurrentCameraCoordinatorTest {
                     if (!closed) {
                         closed = true
                         openHandles.remove(this)
-                        busyCameraIds.remove(cameraId)
+                        if (holdsCamera) {
+                            busyCameraIds.remove(cameraId)
+                        }
                         events += "closed:${slot.name}:$cameraId"
                     }
                     onClosed()
@@ -99,6 +127,14 @@ class ConcurrentCameraCoordinatorTest {
         override fun openDevice(slot: CameraSlot, cameraId: String, callbacks: CameraBackend.OpenCallbacks) {
             events += "open:${slot.name}:$cameraId"
             openAttemptsByCamera[cameraId] = (openAttemptsByCamera[cameraId] ?: 0) + 1
+            if (cameraId in silentIds) {
+                silentOpens += {
+                    val handle = FakeHandle(cameraId, slot, callbacks, holdsCamera = false)
+                    openHandles += handle
+                    callbacks.onOpened(handle)
+                }
+                return
+            }
             // Contention check 1: same physical camera cannot have two unfinished opens at once.
             if (cameraId in busyCameraIds) {
                 val msg = "DOUBLE_OPEN:$cameraId (busy=$busyCameraIds)"
@@ -129,9 +165,12 @@ class ConcurrentCameraCoordinatorTest {
                 val failConcurrentMain = slot == CameraSlot.MAIN && concurrentWithAnother && cameraId in failMainInConcurrentIds
                 if (cameraId in failOpenIds || cameraId in failOpenRecoverableIds || failConcurrentMain) {
                     val recoverable = cameraId in failOpenRecoverableIds
-                    busyCameraIds.remove(cameraId)
-                    events += "openFailed:${slot.name}:$cameraId"
-                    callbacks.onOpenFailed(if (recoverable) "Camera disconnected" else "Open failed for $cameraId", recoverable)
+                    // The failed device still holds the camera until it has closed.
+                    enqueue("failedClosed:${slot.name}:$cameraId") {
+                        busyCameraIds.remove(cameraId)
+                        events += "openFailed:${slot.name}:$cameraId"
+                        callbacks.onOpenFailed(if (recoverable) "Camera disconnected" else "Open failed for $cameraId", recoverable)
+                    }
                 } else {
                     val handle = FakeHandle(cameraId, slot, callbacks)
                     openHandles += handle
@@ -538,7 +577,195 @@ class ConcurrentCameraCoordinatorTest {
         assertEquals(ConcurrentCameraPlanner.REASON_PAIR_UNSUPPORTED, statuses.lastOrNull())
     }
 
-    // 5. Multi-seed randomized stress test with realistic contention & arbitrary callback order
+    // 5. Late, missing and refused answers
+
+    private val backFrontCaps = FakeCapabilities(
+        pairs = setOf(setOf("0", "1")),
+        sizes = defaultSizes,
+        mandatory = defaultMandatory,
+    )
+
+    @Test
+    fun lateAnswerForAnUnselectedCameraNeverPutsItLive() {
+        val backend = RealisticFakeBackend()
+        val coordinator = ConcurrentCameraCoordinator(backFrontCaps, backend)
+        val probes = ArrayDeque<() -> Unit>()
+        val submitter = CameraTargetSubmitter(
+            cachedPlan = { _, _, _ -> null },
+            computePlan = { main, inset, canvas -> ConcurrentCameraPlanner.plan(main, inset, canvas, backFrontCaps) },
+            runProbe = { probes += it },
+            runOnOwner = { it() },
+            apply = { target, plan, restart ->
+                if (restart) coordinator.restart(target, plan) else coordinator.setTarget(target, plan)
+            },
+        )
+        val selection = CameraSelection()
+
+        fun pick(id: String) {
+            if (selection.pick(id, force = false, lostId = null)) {
+                submitter.submit(CameraTarget(id, "0", canvas720p, retryLostMain = true))
+            }
+        }
+        selection.want("0")
+        submitter.submit(CameraTarget("0", "0", canvas720p))
+        assertEquals("0", coordinator.activeMainId)
+
+        pick("1")
+        pick("0")
+        probes.forEach { it() }
+
+        assertEquals("0", coordinator.activeMainId)
+        assertNull(backend.openAttemptsByCamera["1"])
+        assertEquals(1, backend.openAttemptsByCamera["0"])
+    }
+
+    @Test
+    fun pickedCameraSurvivesTheFirstWidgetDuringItsSwitch() {
+        val selection = CameraSelection()
+        selection.want("0")
+        // Front is picked; while Back still closes, the first widget hands both cameras over.
+        assertTrue(selection.pick("1", force = false, lostId = null))
+        val backend = RealisticFakeBackend()
+        val coordinator = ConcurrentCameraCoordinator(backFrontCaps, backend)
+        coordinator.setTarget(CameraTarget(selection.wantedId, "0", canvas720p))
+
+        assertEquals("1", coordinator.activeMainId)
+        assertEquals("0", coordinator.activeInsetId)
+    }
+
+    @Test
+    fun lostMainPickedAgainByHandOpensOnceItIsFree() {
+        val backend = RealisticFakeBackend()
+        var recovery: CameraRecovery? = null
+        val coordinator = ConcurrentCameraCoordinator(backFrontCaps, backend, onMainLost = { recovery!!.lost(it) })
+        val target = CameraTarget("0", null, canvas720p)
+        val selection = CameraSelection().apply { want("0") }
+        var now = 0L
+        val later = ArrayList<() -> Unit>()
+        recovery = CameraRecovery(
+            nowNanos = { now },
+            postDelayed = { _, action -> later += action },
+            watch = {},
+            reopen = { coordinator.setTarget(target.copy(retryLostMain = true)) },
+        )
+        coordinator.setTarget(target)
+        backend.openHandles.single().simulateLost()
+        assertNull(coordinator.activeMainId)
+
+        // Another app still holds it when the user picks it again.
+        backend.failOpenRecoverableIds += "0"
+        assertTrue(selection.pick("0", force = false, lostId = recovery.lostId))
+        recovery.stop()
+        coordinator.setTarget(target.copy(retryLostMain = true))
+        assertNull(coordinator.activeMainId)
+        assertEquals("0", recovery.lostId)
+        assertEquals(2, backend.openAttemptsByCamera["0"])
+
+        backend.failOpenRecoverableIds.clear()
+        now = 60_000_000_000L
+        recovery.available("0")
+        assertEquals("0", coordinator.activeMainId)
+        assertEquals(3, backend.openAttemptsByCamera["0"])
+    }
+
+    @Test
+    fun retryLeavesARunningMainCameraAlone() {
+        val backend = RealisticFakeBackend()
+        val coordinator = ConcurrentCameraCoordinator(backFrontCaps, backend)
+        coordinator.setTarget(CameraTarget("0", null, canvas720p))
+        coordinator.setTarget(CameraTarget("0", null, canvas720p, retryLostMain = true))
+        assertEquals(1, backend.openAttemptsByCamera["0"])
+    }
+
+    @Test
+    fun openWithoutAnyAnswerDoesNotBlockLaterSwitches() {
+        val backend = RealisticFakeBackend()
+        val coordinator = ConcurrentCameraCoordinator(backFrontCaps, backend, schedule = backend::schedule)
+        backend.silentIds += "1"
+        coordinator.setTarget(CameraTarget("0", "1", canvas720p))
+        // The widget goes away and Front becomes the main camera; the silent open is still pending.
+        coordinator.setTarget(CameraTarget("0", null, canvas720p))
+        assertNull(coordinator.activeMainId)
+
+        backend.passTime()
+        assertEquals("0", coordinator.activeMainId)
+
+        backend.answerLate()
+        assertEquals(1, backend.openHandles.size, "the late camera was not closed")
+        assertEquals("0", coordinator.activeMainId)
+        assertEquals(1, coordinator.unfinishedDeviceCount)
+    }
+
+    @Test
+    fun mainCameraWithoutAnyAnswerCountsAsLost() {
+        val backend = RealisticFakeBackend()
+        val lost = mutableListOf<String>()
+        val coordinator = ConcurrentCameraCoordinator(backFrontCaps, backend, onMainLost = { lost += it }, schedule = backend::schedule)
+        backend.silentIds += "0"
+        coordinator.setTarget(CameraTarget("0", null, canvas720p))
+        backend.passTime()
+        assertEquals(listOf("0"), lost)
+
+        var releaseDone = false
+        coordinator.release { releaseDone = true }
+        assertTrue(releaseDone)
+    }
+
+    @Test
+    fun mainCameraThatCannotBeSetUpIsReportedForRecovery() {
+        val backend = RealisticFakeBackend()
+        val lost = mutableListOf<String>()
+        val coordinator = ConcurrentCameraCoordinator(backFrontCaps, backend, onMainLost = { lost += it })
+        backend.failConfigureIds += "0"
+        coordinator.setTarget(CameraTarget("0", null, canvas720p))
+        assertEquals(listOf("0"), lost)
+        assertEquals(1, backend.openAttemptsByCamera["0"])
+    }
+
+    @Test
+    fun forcedReopenSurvivesANewerTargetForTheSameCamera() {
+        val backend = RealisticFakeBackend(autoComplete = false)
+        val coordinator = ConcurrentCameraCoordinator(backFrontCaps, backend)
+        coordinator.setTarget(CameraTarget("0", "1", canvas720p))
+        backend.flushAll()
+        // Only the inset closes; the reopen has to wait for it, and a plain refresh comes in between.
+        coordinator.setTarget(CameraTarget("0", null, canvas720p))
+        coordinator.setTarget(CameraTarget("0", null, canvas720p, forceMainReopen = true))
+        coordinator.setTarget(CameraTarget("0", null, canvas720p))
+        backend.flushAll()
+        assertEquals(2, backend.openAttemptsByCamera["0"])
+        assertEquals("0", coordinator.activeMainId)
+    }
+
+    @Test
+    fun adoptedMainKeepsItsSizeWhenThePlannerWouldChooseAnother() {
+        val backend = RealisticFakeBackend()
+        val coordinator = ConcurrentCameraCoordinator(backFrontCaps, backend)
+        var closed = false
+        val adopted = object : CameraBackend.DeviceHandle {
+            override val cameraId = "0"
+            override val slot = CameraSlot.MAIN
+
+            override fun configureSession(size: PixelSize, onConfigured: () -> Unit, onConfigureFailed: (String) -> Unit) = Unit
+
+            override fun close(onClosed: () -> Unit) {
+                closed = true
+                onClosed()
+            }
+        }
+        // A portrait canvas: the single-camera path rates sizes differently from the planner.
+        val running = PixelSize(640, 480)
+        val portrait = PixelSize(1080, 1920)
+        assertTrue(ConcurrentCameraPlanner.chooseSingleSize(defaultSizes["0"]!!, portrait) != running)
+        coordinator.adoptRunningMain(adopted, running)
+        coordinator.setTarget(CameraTarget("0", "0", portrait))
+        coordinator.setTarget(CameraTarget("0", null, portrait))
+        assertFalse(closed)
+        assertEquals(running, coordinator.activeMainSize)
+        assertTrue(backend.events.isEmpty())
+    }
+
+    // 6. Multi-seed randomized stress test with realistic contention & arbitrary callback order
 
     @Test
     fun randomizedMultiSeedStressMaintainsAllStateMachineInvariants() {
@@ -570,13 +797,50 @@ class ConcurrentCameraCoordinatorTest {
         for (seed in 1L..50L) {
             val rng = Random(seed)
             val backend = RealisticFakeBackend(allowedConcurrentPairs = setOf(setOf("0", "1")), autoComplete = false)
-            val coordinator = ConcurrentCameraCoordinator(caps, backend)
+            var lostMain: String? = null
+            val coordinator = ConcurrentCameraCoordinator(
+                caps,
+                backend,
+                onMainLost = { lostMain = it },
+                schedule = backend::schedule,
+            )
             var lastTarget = targets[0]
+
+            // Four seconds later: every camera that answers at all has answered by then.
+            fun waitForSilentCameras() {
+                backend.flushRandom(rng)
+                backend.passTime()
+                if (rng.nextBoolean()) {
+                    backend.answerLate()
+                }
+            }
 
             repeat(30) {
                 // Inject random transient inset failures or disconnects on some steps.
                 if (rng.nextInt(10) == 0 && backend.openHandles.any { it.slot == CameraSlot.INSET }) {
                     backend.openHandles.first { it.slot == CameraSlot.INSET }.simulateLost("Camera disconnected")
+                }
+                if (rng.nextInt(10) == 0) {
+                    backend.openHandles.firstOrNull { it.slot == CameraSlot.MAIN }?.simulateLost("Camera disconnected")
+                }
+                // The lost main camera is free again, or picked again by hand.
+                if (lostMain != null && lostMain == lastTarget.mainCameraId && rng.nextInt(2) == 0) {
+                    lostMain = null
+                    coordinator.setTarget(lastTarget.copy(retryLostMain = true))
+                }
+                if (rng.nextInt(12) == 0) {
+                    coordinator.restart(lastTarget)
+                }
+                backend.silentIds.clear()
+                if (rng.nextInt(8) == 0) {
+                    backend.silentIds += listOf("0", "1", "2").random(rng)
+                }
+                backend.failOpenRecoverableIds.clear()
+                if (rng.nextInt(12) == 0) {
+                    backend.failOpenRecoverableIds += listOf("0", "1").random(rng)
+                }
+                if (rng.nextInt(6) == 0) {
+                    waitForSilentCameras()
                 }
                 if (rng.nextInt(12) == 0) {
                     backend.failConfigureIds.add("1")
@@ -595,9 +859,17 @@ class ConcurrentCameraCoordinatorTest {
 
             // Settle onto a final clean target with main available.
             backend.failOpenIds.clear()
+            backend.failOpenRecoverableIds.clear()
             backend.failConfigureIds.clear()
+            backend.silentIds.clear()
             val finalTarget = targets[rng.nextInt(targets.size)]
-            coordinator.setTarget(finalTarget)
+            if (finalTarget == lastTarget) {
+                // A refused inset stays off for the same pair until somebody restarts the cameras.
+                coordinator.restart(finalTarget)
+            } else {
+                coordinator.setTarget(finalTarget.copy(retryLostMain = true))
+            }
+            waitForSilentCameras()
             backend.flushRandom(rng)
 
             // Invariant 1: NEVER two unfinished opens of one physical device.
@@ -630,6 +902,7 @@ class ConcurrentCameraCoordinatorTest {
             // Invariant 4: No device left open or unfinished after release().
             var releaseDone = false
             coordinator.release { releaseDone = true }
+            backend.answerLate()
             backend.flushRandom(rng)
             assertTrue(releaseDone, "Seed $seed release did not complete")
             assertEquals(0, backend.openHandles.size, "Seed $seed leaked open handles")

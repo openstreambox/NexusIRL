@@ -108,14 +108,19 @@ class CameraSource(private val context: Context, private val threadName: String 
     @Volatile
     private var released = false
 
-    /** Between [open] and the open's outcome (camera thread only). */
-    private var opening = false
-
-    /** Set by [release] until the camera has fully closed (camera thread only). */
-    private var pendingRelease: (() -> Unit)? = null
-
-    /** The release timed out while the camera was still opening: close it when it opens. */
-    private var abandoned = false
+    /** When the camera is really gone and [release] may report it (camera thread only). */
+    private val gate = CameraReleaseGate(
+        // Never hang a camera switch on a callback that does not come.
+        startGuard = { handler.postDelayed(::releaseTimedOut, CLOSE_TIMEOUT_MILLIS) },
+        onGone = {
+            surface?.release()
+            surface = null
+        },
+        onIdle = {
+            released = true
+            thread.quitSafely()
+        },
+    )
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var surface: Surface? = null
@@ -124,9 +129,10 @@ class CameraSource(private val context: Context, private val threadName: String 
     private var outputSize: Size? = null
     private var deferredListener: Listener? = null
 
-    /** Active output size once opened/configured (null before session configuration). */
-    val currentSize: Size?
-        get() = outputSize
+    /** The size the running session delivers, or null before it is configured and after a loss. */
+    @Volatile
+    var currentSize: Size? = null
+        private set
 
     /** Current camera, or null before [open]. */
     @Volatile
@@ -293,7 +299,7 @@ class CameraSource(private val context: Context, private val threadName: String 
     /** Phase 2 of concurrent Camera2 startup: configures the capture session on the opened device. */
     fun configureDeferredSession(surfaceTexture: SurfaceTexture, size: Size, fps: Int) {
         post {
-            if (pendingRelease != null || released) {
+            if (gate.releasing) {
                 return@post
             }
             val camera = device ?: return@post
@@ -324,7 +330,7 @@ class CameraSource(private val context: Context, private val threadName: String 
             CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
         // No permission yet (first start, before the user answers), another app holds the camera, or
         // a device policy disables it: report it instead of crashing; the caller may retry later.
-        opening = true
+        gate.openRequested()
         var openedOnce = false
         try {
             manager.openCamera(
@@ -332,9 +338,8 @@ class CameraSource(private val context: Context, private val threadName: String 
                 executor,
                 object : CameraDevice.StateCallback() {
                     override fun onOpened(camera: CameraDevice) {
-                        opening = false
                         openedOnce = true
-                        if (pendingRelease != null || abandoned) {
+                        if (!gate.opened()) {
                             // Released while opening: close it; onClosed finishes the release.
                             camera.close()
                             return
@@ -344,10 +349,8 @@ class CameraSource(private val context: Context, private val threadName: String 
                     }
 
                     override fun onDisconnected(camera: CameraDevice) {
-                        opening = false
-                        camera.close()
-                        device = null
-                        if (pendingRelease == null) {
+                        closeDevice(camera)
+                        if (!gate.releasing) {
                             if (!openedOnce) {
                                 onOpenFailed("Camera disconnected", true)
                             } else {
@@ -358,10 +361,8 @@ class CameraSource(private val context: Context, private val threadName: String 
                     }
 
                     override fun onError(camera: CameraDevice, error: Int) {
-                        opening = false
-                        camera.close()
-                        device = null
-                        if (pendingRelease == null) {
+                        closeDevice(camera)
+                        if (!gate.releasing) {
                             if (!openedOnce) {
                                 onOpenFailed("Camera error $error", true)
                             } else {
@@ -372,22 +373,25 @@ class CameraSource(private val context: Context, private val threadName: String 
                     }
 
                     override fun onClosed(camera: CameraDevice) {
-                        finishRelease()
-                        if (abandoned) {
-                            abandoned = false
-                            released = true
-                            thread.quitSafely()
-                        }
+                        gate.closed()
                     }
                 },
             )
         } catch (e: SecurityException) {
-            opening = false
+            gate.openRefused()
             onOpenFailed("No camera permission", false)
         } catch (e: CameraAccessException) {
-            opening = false
-            onOpenFailed("Camera unavailable (${e.reason})", false)
+            gate.openRefused()
+            onOpenFailed("Camera unavailable (${e.reason})", isTemporaryCameraRefusal(e.reason))
         }
+    }
+
+    /** Closes [camera] after a loss or a failure; [release] still waits until it is closed. */
+    private fun closeDevice(camera: CameraDevice) {
+        gate.closeRequested()
+        camera.close()
+        device = null
+        currentSize = null
     }
 
     private fun prepareAndConfigureSession(
@@ -403,11 +407,12 @@ class CameraSource(private val context: Context, private val threadName: String 
             ?.filter { it.upper >= fps }
             ?.minByOrNull { abs(it.upper - fps) * 100 + abs(it.lower - fps) }
             ?: Range(fps, fps)
-        surfaceTexture.setDefaultBufferSize(size.width, size.height)
-        val newSurface = Surface(surfaceTexture)
-        surface?.release()
-        surface = newSurface
         try {
+            // The texture may be gone already, so this belongs inside the guard as well.
+            surfaceTexture.setDefaultBufferSize(size.width, size.height)
+            val newSurface = Surface(surfaceTexture)
+            surface?.release()
+            surface = newSurface
             val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                 addTarget(newSurface)
                 set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
@@ -423,7 +428,7 @@ class CameraSource(private val context: Context, private val threadName: String 
                 executor,
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(captureSession: CameraCaptureSession) {
-                        if (pendingRelease != null || device !== camera) {
+                        if (gate.releasing || device !== camera) {
                             // Released while the session was being set up: not an error.
                             captureSession.close()
                             return
@@ -431,6 +436,7 @@ class CameraSource(private val context: Context, private val threadName: String 
                         session = captureSession
                         try {
                             captureSession.setRepeatingRequest(builder.build(), captureCallback, handler)
+                            currentSize = size
                             listener.onConfigured()
                         } catch (e: Exception) {
                             listener.onConfigureFailed("Camera request failed: ${e.message}")
@@ -438,7 +444,7 @@ class CameraSource(private val context: Context, private val threadName: String 
                     }
 
                     override fun onConfigureFailed(captureSession: CameraCaptureSession) {
-                        if (pendingRelease == null && device === camera) {
+                        if (!gate.releasing && device === camera) {
                             listener.onConfigureFailed("Camera session configuration failed")
                         }
                     }
@@ -449,11 +455,8 @@ class CameraSource(private val context: Context, private val threadName: String 
             // The output surface was released while the camera opened (the
             // pipeline restarted, e.g. on a quick scene switch): close quietly.
             android.util.Log.w("CameraSource", "Camera session not started: ${e.message}")
-            camera.close()
-            if (device === camera) {
-                device = null
-            }
-            if (pendingRelease == null) {
+            closeDevice(camera)
+            if (!gate.releasing) {
                 listener.onConfigureFailed("Camera session not started")
             }
         }
@@ -743,45 +746,26 @@ class CameraSource(private val context: Context, private val threadName: String 
      * "Camera error 2" (too many cameras open). Seen on a Galaxy S26 Ultra switching Back/Front.
      */
     fun release(onReleased: () -> Unit = {}) {
-        post {
-            if (pendingRelease != null) {
-                val earlier = pendingRelease
-                pendingRelease = {
-                    earlier?.invoke()
-                    onReleased()
-                }
-                return@post
-            }
-            pendingRelease = onReleased
+        val close = Runnable {
             session?.close()
             session = null
             request = null
-            val open = device
-            device = null
-            if (open == null && !opening) {
-                finishRelease()
-                return@post
+            currentSize = null
+            device?.let { open ->
+                device = null
+                gate.closeRequested()
+                open.close()
             }
-            // onClosed finishes the release (when still opening, onOpened closes it first).
-            open?.close()
-            // Never hang a camera switch on a callback that does not come.
-            handler.postDelayed(::finishRelease, CLOSE_TIMEOUT_MILLIS)
+            gate.release(onReleased)
+        }
+        if (released || !handler.post(close)) {
+            // Gone already: whoever releases it a second time must not wait for nothing.
+            onReleased()
         }
     }
 
-    private fun finishRelease() {
-        val done = pendingRelease ?: return
-        pendingRelease = null
-        surface?.release()
-        surface = null
-        if (opening) {
-            // Timed out while opening: keep the thread for onOpened, which closes the camera.
-            abandoned = true
-        } else {
-            released = true
-            thread.quitSafely()
-        }
-        done()
+    private fun releaseTimedOut() {
+        gate.timedOut()
     }
 
     /**

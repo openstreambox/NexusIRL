@@ -23,9 +23,10 @@ interface CameraBackend {
         fun onOpened(handle: DeviceHandle)
 
         /**
-         * The device failed to open. [recoverable] is true for asynchronous Camera2 device
-         * disconnect/error callbacks before `onOpened` (so the main camera registers availability
-         * recovery, matching the single-camera path).
+         * The device failed to open and is gone: a failed device that still has to close is
+         * reported only after that. [recoverable] is true when the camera is likely to be free
+         * again later (so the main camera registers availability recovery, matching the
+         * single-camera path).
          */
         fun onOpenFailed(reason: String, recoverable: Boolean = false)
 
@@ -36,12 +37,17 @@ interface CameraBackend {
     fun openDevice(slot: CameraSlot, cameraId: String, callbacks: OpenCallbacks)
 }
 
-/** Snapshot of desired camera hardware targets (null means that slot does not need a phone camera). */
+/**
+ * Snapshot of desired camera hardware targets (null means that slot does not need a phone camera).
+ * [forceMainReopen] closes a running main camera and opens it again. [retryLostMain] only gives a
+ * lost main camera another try (somebody picked it again) and leaves a running one alone.
+ */
 data class CameraTarget(
     val mainCameraId: String?,
     val insetCameraId: String?,
     val canvasSize: PixelSize,
     val forceMainReopen: Boolean = false,
+    val retryLostMain: Boolean = false,
 )
 
 /**
@@ -67,6 +73,8 @@ class ConcurrentCameraCoordinator(
     private val onPairConfigured: (mainId: String?, mainSize: PixelSize?, insetId: String?, insetSize: PixelSize?) -> Unit =
         { _, _, _, _ -> },
     private val onInsetCleared: () -> Unit = {},
+    /** Runs an action later on the coordinator's thread; bounds an open that never answers. */
+    private val schedule: (delayMillis: Long, action: () -> Unit) -> Unit = { _, _ -> },
 ) {
     private enum class DevicePhase { OPENING, OPEN_UNCONFIGURED, CONFIGURING, ACTIVE, CLOSING }
 
@@ -76,6 +84,8 @@ class ConcurrentCameraCoordinator(
         val attemptId: Long,
         var plannedSize: PixelSize,
         var isConcurrentAttempt: Boolean,
+        /** Already ran before the coordinator existed, at a size it did not choose. */
+        val adopted: Boolean = false,
     ) {
         var phase: DevicePhase = DevicePhase.OPENING
         var handle: CameraBackend.DeviceHandle? = null
@@ -164,6 +174,7 @@ class ConcurrentCameraCoordinator(
             attemptId = ++attemptGeneration,
             plannedSize = size,
             isConcurrentAttempt = false,
+            adopted = true,
         ).apply {
             this.handle = handle
             this.phase = DevicePhase.ACTIVE
@@ -190,11 +201,13 @@ class ConcurrentCameraCoordinator(
         if (pairKey != suppressedFailure?.key) {
             suppressedFailure = null
         }
-        if (target.forceMainReopen || target.mainCameraId != lastLostMainId) {
+        if (target.forceMainReopen || target.retryLostMain || target.mainCameraId != lastLostMainId) {
             mainAwaitingExternalRecovery = false
             lastLostMainId = null
         }
-        desired = target
+        // A reopen that still waits for a close must survive a newer target for the same camera.
+        val reopenPending = desired?.forceMainReopen == true && desired?.mainCameraId == target.mainCameraId
+        desired = if (reopenPending) target.copy(forceMainReopen = true) else target
         precomputedPlan = if (pairKey != null && plan != null) pairKey to plan else null
         drain()
     }
@@ -248,8 +261,13 @@ class ConcurrentCameraCoordinator(
         }
     }
 
+    /**
+     * The size the main camera runs at when it is alone. An adopted camera keeps the size it
+     * already delivers: reopening it for another one would drop its zoom and torch for nothing.
+     */
     private fun resolveSingleMainSize(mainId: String, canvasSize: PixelSize): PixelSize =
-        ConcurrentCameraPlanner.chooseSingleSize(capabilities.outputSizes(mainId), canvasSize)
+        liveDevices.firstOrNull { it.adopted && it.cameraId == mainId && !it.abortRequested }?.plannedSize
+            ?: ConcurrentCameraPlanner.chooseSingleSize(capabilities.outputSizes(mainId), canvasSize)
 
     private fun computeWanted(target: CameraTarget?): WantedState {
         if (target == null) {
@@ -408,7 +426,20 @@ class ConcurrentCameraCoordinator(
         val gen = ++attemptGeneration
         val device = TrackedDevice(slot, cameraId, gen, size, isConcurrentAttempt = false)
         liveDevices += device
-        backend.openDevice(slot, cameraId, callbacksFor(device))
+        open(device)
+    }
+
+    /**
+     * Opens [device], but never waits for it without end: a callback that does not come counts as
+     * a refusal, so later switches go on. If the camera opens after all, [handleOpened] closes it.
+     */
+    private fun open(device: TrackedDevice) {
+        schedule(OPEN_TIMEOUT_MILLIS) {
+            if (device.phase == DevicePhase.OPENING) {
+                handleOpenFailed(device, "Camera did not open", recoverable = true)
+            }
+        }
+        backend.openDevice(device.slot, device.cameraId, callbacksFor(device))
     }
 
     /**
@@ -421,10 +452,10 @@ class ConcurrentCameraCoordinator(
         val insetDev = TrackedDevice(CameraSlot.INSET, wanted.insetId, gen, wanted.insetSize, isConcurrentAttempt = true)
         liveDevices += mainDev
         liveDevices += insetDev
-        backend.openDevice(CameraSlot.MAIN, wanted.mainId, callbacksFor(mainDev))
+        open(mainDev)
         // If main failed synchronously inside openDevice, inset was already aborted/removed.
         if (!insetDev.abortRequested && insetDev.attemptId == attemptGeneration) {
-            backend.openDevice(CameraSlot.INSET, wanted.insetId, callbacksFor(insetDev))
+            open(insetDev)
         } else {
             liveDevices.remove(insetDev)
             drain()
@@ -586,6 +617,7 @@ class ConcurrentCameraCoordinator(
                 mainAwaitingExternalRecovery = true
                 lastLostMainId = device.cameraId
                 onMainError(reason)
+                onMainLost(device.cameraId)
                 beginClose(device)
             },
         )
@@ -662,5 +694,10 @@ class ConcurrentCameraCoordinator(
         raw.contains("Session", ignoreCase = true) || raw.contains("config", ignoreCase = true) ->
             "Second camera could not start with this camera"
         else -> "Second camera unavailable"
+    }
+
+    internal companion object {
+        /** A camera opens in well under a second; this only guards against a lost callback. */
+        const val OPEN_TIMEOUT_MILLIS = 4_000L
     }
 }

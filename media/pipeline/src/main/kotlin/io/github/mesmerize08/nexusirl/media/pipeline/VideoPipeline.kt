@@ -134,8 +134,8 @@ class VideoPipeline(
     internal val isTransitionRunning: Boolean
         get() = transitionStartNanos != null
 
-    /** The camera to go back to when [showIngestSource] gets null without an id (GL thread only). */
-    private var lastCameraId: String? = null
+    /** The camera to show, also when [showIngestSource] gets null without an id (GL thread only). */
+    private val selection = CameraSelection()
 
     private class OverlayTexture(val textureId: Int, var x: Float, var y: Float, var width: Float, var height: Float)
 
@@ -207,6 +207,7 @@ class VideoPipeline(
     private var cameraLatencyNanos = 0L
     private var nextTickNanos = 0L
     private var running = false
+    private var stopping = false
 
     /** Frames rendered per second (output side), for the status line. */
     @Volatile
@@ -236,7 +237,6 @@ class VideoPipeline(
         const val ENCODER_CREATE_TIMEOUT_NANOS = 5_000_000_000L
         const val ENCODER_STOP_TIMEOUT_NANOS = 5_000_000_000L
         const val ENCODER_CLEANUP_WAIT_NANOS = 3_000_000_000L
-        const val CAMERA_RECOVERY_INTERVAL_NANOS = 2_000_000_000L
     }
 
     /** Camera in use, for the UI's camera controls. */
@@ -273,7 +273,7 @@ class VideoPipeline(
             surfaceTexture = texture
             texture.setOnFrameAvailableListener({ handleFrameAvailable() }, glHandler)
             running = true
-            lastCameraId = cameraId
+            selection.want(cameraId)
             // A source shown before start (or an ingest scene waiting for a publisher): the camera
             // is never opened (decision 6).
             val ingest = ingestSource
@@ -284,7 +284,7 @@ class VideoPipeline(
                 camerasManagedBySecondCamera = true
                 ensureSecondCamera().update(pendingVideoSourceWidgets, desiredMainCameraId())
             } else if (ingest == null && !cameraHeldOff) {
-                startCamera(texture, cameraId)
+                startCamera(texture)
             }
             nextTickNanos = System.nanoTime()
             scheduleFrameTimer()
@@ -538,61 +538,48 @@ class VideoPipeline(
     fun switchCamera(cameraId: String, force: Boolean = false) {
         glHandler.post {
             // The camera is released while an ingest scene is selected (decision 6).
-            if (ingestSource != null || cameraHeldOff) {
+            if (!running || ingestSource != null || cameraHeldOff) {
                 return@post
             }
-            // The user chose a camera: stop waiting for a lost one.
-            stopCameraRecovery()
             val texture = surfaceTexture ?: return@post
-            if (camerasManagedBySecondCamera) {
-                val currentId = cameraSource?.current?.id ?: lastCameraId
-                if (currentId == cameraId && !force) {
-                    return@post
-                }
-                if (hasFrame) {
-                    transitionStartNanos = System.nanoTime()
-                }
-                lastCameraId = cameraId
-                val controller = ensureSecondCamera()
-                controller.reconcile(controller.resolveMainCameraId(cameraId), forceMainReopen = force)
-                return@post
-            }
-            val currentId = if (cameraClosing) nextCameraId else cameraSource?.current?.id
-            if (currentId == cameraId && !force) {
-                return@post
-            }
-            if (hasFrame) {
+            val changed = selection.pick(cameraId, force, recovery.lostId)
+            // The user chose a camera: stop waiting for a lost one.
+            recovery.stop()
+            if (changed && hasFrame) {
                 transitionStartNanos = System.nanoTime()
             }
-            replaceCamera(texture, cameraId)
+            if (camerasManagedBySecondCamera) {
+                // Also when nothing changed: it replaces an older target that still waits.
+                ensureSecondCamera().reconcile(desiredMainCameraId(), forceMainReopen = force, retryLostMain = true)
+            } else if (changed) {
+                replaceCamera(texture)
+            }
         }
     }
 
-    /** True while the previous camera closes; [nextCameraId] opens after it (GL thread only). */
-    private var cameraClosing = false
-    private var nextCameraId: String? = null
+    /** The previous camera while it closes; the wanted one opens after it (GL thread only). */
+    private var closingCamera: CameraSource? = null
 
     /**
-     * Closes the current camera and opens [cameraId] once it has fully closed (two cameras cannot
-     * feed one surface). Requests while a camera closes replace each other, so rapid Back/Front
+     * Closes the current camera and opens the wanted one once it has fully closed (two cameras
+     * cannot feed one surface). Requests while a camera closes replace each other, so rapid Back/Front
      * taps end on the last one. GL thread only.
      */
-    private fun replaceCamera(texture: SurfaceTexture, cameraId: String?) {
-        nextCameraId = cameraId
-        if (cameraClosing) {
+    private fun replaceCamera(texture: SurfaceTexture) {
+        if (closingCamera != null) {
             return
         }
-        val old = cameraSource ?: return startCamera(texture, cameraId)
+        val old = cameraSource ?: return startCamera(texture)
         closeCamera(texture, old)
     }
 
-    /** Closes [old], then opens [nextCameraId] unless an ingest source is shown by then. GL thread only. */
+    /** Closes [old], then opens the wanted camera unless an ingest source is shown by then. GL thread only. */
     private fun closeCamera(texture: SurfaceTexture, old: CameraSource) {
         cameraSource = null
-        cameraClosing = true
+        closingCamera = old
         old.release {
             glHandler.post {
-                cameraClosing = false
+                closingCamera = null
                 if (pendingSecondCameraHandoff) {
                     pendingSecondCameraHandoff = false
                     camerasManagedBySecondCamera = true
@@ -602,7 +589,7 @@ class VideoPipeline(
                     return@post
                 }
                 if (running && surfaceTexture === texture && ingestSource == null && !cameraHeldOff) {
-                    startCamera(texture, nextCameraId)
+                    startCamera(texture)
                 }
             }
         }
@@ -721,6 +708,9 @@ class VideoPipeline(
     /** Opens the current camera again, e.g. after the camera permission was granted. */
     fun restartCamera() {
         glHandler.post {
+            if (!running) {
+                return@post
+            }
             if (camerasManagedBySecondCamera) {
                 ensureSecondCamera().restart(desiredMainCameraId())
                 return@post
@@ -729,7 +719,7 @@ class VideoPipeline(
                 return@post
             }
             val texture = surfaceTexture ?: return@post
-            replaceCamera(texture, if (cameraClosing) nextCameraId else cameraSource?.current?.id)
+            replaceCamera(texture)
         }
     }
 
@@ -744,7 +734,7 @@ class VideoPipeline(
             }
             pendingVideoSourceWidgets = widgets
             contentChanged = true
-            if (egl == null) {
+            if (!running) {
                 return@post
             }
             applySecondCameraOnGlThread()
@@ -770,7 +760,7 @@ class VideoPipeline(
             pendingVideoSourceWidgets = videoSourceWidgets
             contentChanged = true
             applyIngestSourceOnGlThread(source, cameraIdWhenNull, keepCameraReleased, reconcileSecondCamera = false)
-            if (egl != null) {
+            if (running) {
                 applySecondCameraOnGlThread()
             }
         }
@@ -780,7 +770,7 @@ class VideoPipeline(
         if (!camerasManagedBySecondCamera) {
             val texture = surfaceTexture
             val existing = cameraSource
-            if (cameraClosing) {
+            if (closingCamera != null) {
                 pendingSecondCameraHandoff = true
                 return
             }
@@ -816,7 +806,6 @@ class VideoPipeline(
             cameraSource = source
             cameraAspect = size.aspect
             captureTimestamps.onCameraAttached(source.timestampsAreRealtime)
-            source.current?.id?.let { lastCameraId = it }
         },
         onMainCameraDetached = { source ->
             if (cameraSource === source) {
@@ -831,60 +820,58 @@ class VideoPipeline(
         torchLevel = { torchLevel },
     ).also { secondCamera = it }
 
-    private fun desiredMainCameraId(): String? =
-        if (ingestSource != null || cameraHeldOff) null else ensureSecondCamera().resolveMainCameraId(lastCameraId)
+    /** The camera to run now: the wanted one, or the phone's default when there is none. */
+    private fun desiredMainCameraId(): String? {
+        if (ingestSource != null || cameraHeldOff) {
+            return null
+        }
+        return ensureSecondCamera().resolveMainCameraId(selection.wantedId)?.also { selection.want(it) }
+    }
 
     /** Set when a camera starts, cleared on its first image (GL thread only). */
     private var cameraStarting = false
 
-    /**
-     * The camera taken away while in use, to reopen when the system reports it free again (upstream
-     * resumes capture after an interruption; Camera2 only says the device is gone). GL thread only.
-     */
-    private var lostCameraId: String? = null
-    private var nextRecoveryNanos = 0L
-    private var availabilityRegistered = false
     private val cameraManager by lazy { context.getSystemService(CameraManager::class.java) }
     private val availability = object : CameraManager.AvailabilityCallback() {
-        override fun onCameraAvailable(cameraId: String) {
-            glHandler.post { if (cameraId == lostCameraId) recoverCamera() }
-        }
+        override fun onCameraAvailable(cameraId: String) = recovery.available(cameraId)
+
+        override fun onCameraUnavailable(cameraId: String) = recovery.unavailable(cameraId)
     }
 
+    /** Brings back a camera that was taken away while in use, or refused (GL thread only). */
+    private val recovery: CameraRecovery = CameraRecovery(
+        nowNanos = System::nanoTime,
+        postDelayed = { delayMillis, action -> glHandler.postDelayed(action, delayMillis) },
+        watch = { on ->
+            if (on) {
+                cameraManager.registerAvailabilityCallback(availability, glHandler)
+            } else {
+                cameraManager.unregisterAvailabilityCallback(availability)
+            }
+        },
+        reopen = ::reopenLostCamera,
+    )
+
     private fun onCameraLost(cameraId: String) {
-        if (!running) {
+        // Another camera was picked meanwhile, or none is shown: nothing to bring back.
+        if (!running || ingestSource != null || cameraHeldOff || cameraId != selection.wantedId) {
             return
         }
         android.util.Log.i(TAG, "Camera $cameraId lost, reopening when it is free again")
-        lostCameraId = cameraId
-        if (!availabilityRegistered) {
-            // Reports the cameras that are free at once, then each change.
-            cameraManager.registerAvailabilityCallback(availability, glHandler)
-            availabilityRegistered = true
-        }
+        recovery.lost(cameraId)
     }
 
-    /** Reopens the lost camera, at most every [CAMERA_RECOVERY_INTERVAL_NANOS] (GL thread only). */
-    private fun recoverCamera() {
-        val cameraId = lostCameraId ?: return
+    private fun reopenLostCamera(cameraId: String) {
         val texture = surfaceTexture ?: return
-        if (!running || ingestSource != null) {
+        if (!running || ingestSource != null || cameraHeldOff) {
             return
         }
-        val now = System.nanoTime()
-        if (now < nextRecoveryNanos) {
-            glHandler.postDelayed({ recoverCamera() }, (nextRecoveryNanos - now) / 1_000_000 + 1)
-            return
-        }
-        nextRecoveryNanos = now + CAMERA_RECOVERY_INTERVAL_NANOS
         android.util.Log.i(TAG, "Reopening camera $cameraId")
         if (camerasManagedBySecondCamera) {
-            lastCameraId = cameraId
-            val controller = ensureSecondCamera()
-            controller.reconcile(controller.resolveMainCameraId(cameraId), forceMainReopen = true)
-            return
+            ensureSecondCamera().reconcile(desiredMainCameraId(), retryLostMain = true)
+        } else {
+            replaceCamera(texture)
         }
-        replaceCamera(texture, cameraId)
     }
 
     /**
@@ -904,26 +891,19 @@ class VideoPipeline(
         }
     }
 
-    private fun stopCameraRecovery() {
-        lostCameraId = null
-        if (availabilityRegistered) {
-            cameraManager.unregisterAvailabilityCallback(availability)
-            availabilityRegistered = false
-        }
-    }
-
-    private fun startCamera(texture: SurfaceTexture, requestedId: String?) {
+    /** Opens the wanted camera, or the first back camera without one. GL thread only. */
+    private fun startCamera(texture: SurfaceTexture) {
         cameraStarting = true
         val camera = CameraSource(context)
         this.cameraSource = camera
         camera.setStabilization(stabilization)
         camera.setTorchLevel(torchLevel)
-        val cameraId = requestedId?.takeIf { id -> camera.cameras().any { it.id == id } } ?: camera.backCameraId()
+        val cameraId = selection.wantedId?.takeIf { id -> camera.cameras().any { it.id == id } } ?: camera.backCameraId()
         if (cameraId == null) {
             onError("No camera")
             return
         }
-        lastCameraId = cameraId
+        selection.want(cameraId)
         val size = camera.chooseSize(cameraId, settings.width, settings.height)
         cameraAspect = size.width.toFloat() / size.height
         android.util.Log.i(
@@ -988,17 +968,17 @@ class VideoPipeline(
         reconcileSecondCamera: Boolean = true,
     ) {
         if (source === ingestSource && (source != null || cameraHeldOff == keepCameraReleased)) {
-            if (reconcileSecondCamera && camerasManagedBySecondCamera && egl != null) {
+            if (reconcileSecondCamera && camerasManagedBySecondCamera && running) {
                 ensureSecondCamera().reconcile(desiredMainCameraId())
             }
             return
         }
-        if (egl == null) {
+        if (!running) {
             // Not started yet: start() attaches it or leaves the camera off.
             ingestSource = source
             cameraHeldOff = source == null && keepCameraReleased
             if (source == null && !keepCameraReleased && cameraIdWhenNull != null) {
-                lastCameraId = cameraIdWhenNull
+                selection.want(cameraIdWhenNull)
             }
             return
         }
@@ -1013,7 +993,7 @@ class VideoPipeline(
         detachIngest()
         if (keepCameraReleased) {
             cameraHeldOff = true
-            stopCameraRecovery()
+            recovery.stop()
             cameraStarting = false
             if (!camerasManagedBySecondCamera) {
                 val texture = surfaceTexture
@@ -1031,24 +1011,22 @@ class VideoPipeline(
             return
         }
         cameraHeldOff = false
-        val wantedId = cameraIdWhenNull ?: lastCameraId
-        lastCameraId = wantedId
+        cameraIdWhenNull?.let { selection.want(it) }
         if (camerasManagedBySecondCamera) {
             if (reconcileSecondCamera) {
-                val controller = ensureSecondCamera()
-                controller.reconcile(controller.resolveMainCameraId(wantedId))
+                ensureSecondCamera().reconcile(desiredMainCameraId())
             }
             return
         }
         val texture = surfaceTexture ?: return
-        replaceCamera(texture, wantedId)
+        replaceCamera(texture)
     }
 
     /** Releases the camera and attaches [source] to a new texture. GL thread only. */
     private fun attachIngest(source: IngestSource) {
         val oes = oesRectRenderer ?: return
         val cameraTexture = surfaceTexture ?: return
-        stopCameraRecovery()
+        recovery.stop()
         cameraStarting = false
         if (!camerasManagedBySecondCamera) {
             cameraSource?.let { closeCamera(cameraTexture, it) }
@@ -1147,9 +1125,9 @@ class VideoPipeline(
         transitionStartNanos = null
         if (cameraStarting) {
             cameraStarting = false
-            if (lostCameraId != null) {
+            if (recovery.lostId != null) {
                 android.util.Log.i(TAG, "Camera recovered")
-                stopCameraRecovery()
+                recovery.stop()
             }
             onCameraRunning()
         }
@@ -1516,62 +1494,81 @@ class VideoPipeline(
         framesThisSecond++
     }
 
+    /**
+     * Stops output and closes the cameras, then releases everything they draw into. The GL thread
+     * stays free while they close, because a camera that is still opening or being set up needs it.
+     * Waits for all of that, so a new pipeline can open the cameras straight away.
+     */
     fun stop() {
         val done = java.util.concurrent.CountDownLatch(1)
-        glHandler.post {
+        val posted = glHandler.post {
+            if (stopping) {
+                done.countDown()
+                return@post
+            }
+            stopping = true
             running = false
-            stopCameraRecovery()
-            val sc = secondCamera
+            recovery.stop()
+            // The source is the caller's: it decodes into a surface of its own until a new
+            // pipeline attaches another.
+            detachIngest()
+            val controller = secondCamera
             secondCamera = null
             camerasManagedBySecondCamera = false
-            val main = cameraSource
+            val cameras = listOfNotNull(cameraSource, closingCamera)
             cameraSource = null
-            if (sc != null) {
-                // Single parallel close + bounded 1 s wait for both main and inset cameras.
-                sc.stop(extraSource = main)
+            val finish = {
+                releaseGl()
+                done.countDown()
+                glThread.quitSafely()
+                Unit
+            }
+            if (controller != null) {
+                controller.stop(extraSources = cameras, onDone = finish)
             } else {
-                // Wait (briefly) for the camera to close, so a new pipeline can open it straight away.
-                val closed = java.util.concurrent.CountDownLatch(1)
-                main?.release { closed.countDown() } ?: closed.countDown()
-                closed.await(2, java.util.concurrent.TimeUnit.SECONDS)
+                releaseAllThen(
+                    items = cameras,
+                    release = { camera, onReleased -> camera.release { glHandler.post(onReleased) } },
+                    onDone = finish,
+                )
             }
-            val egl = egl
-            if (egl != null) {
-                egl.makeNothingCurrent()
-                previewSurface?.let { egl.releaseSurface(it) }
-                for ((encoder, surface) in encoders) {
-                    egl.releaseSurface(surface)
-                    liveEncoderSurfaces.decrementAndGet()
-                    // Not here: a codec that hangs would keep everything below from being released.
-                    encoderCleanup.run("video-encoder-release", 0) { encoder.release() }
-                }
-                renderer?.release()
-                textureRenderer?.release()
-                oesRectRenderer?.release()
-                surfaceOverlays.values.forEach { releaseSurfaceOverlay(it) }
-                surfaceOverlays.clear()
-                // The source is the caller's: it decodes into a surface of its own until a new
-                // pipeline attaches another.
-                detachIngest()
-                effectRenderer?.release()
-                luts.forEach { GLES20.glDeleteTextures(1, intArrayOf(it.textureId), 0) }
-                luts = emptyList()
-                canvas?.release()
-                scratch?.release()
-                snapshotTarget?.release()
-                snapshotTarget = null
-                overlays.values.forEach { GLES20.glDeleteTextures(1, intArrayOf(it.textureId), 0) }
-                overlays.clear()
-                surfaceTexture?.release()
-                egl.release()
-            }
-            encoders.clear()
-            this.egl = null
-            previewSurface = null
-            done.countDown()
         }
-        done.await(3, java.util.concurrent.TimeUnit.SECONDS)
-        glThread.quitSafely()
+        if (posted) {
+            done.await(3, java.util.concurrent.TimeUnit.SECONDS)
+        }
         snapshotExecutor.shutdown()
+    }
+
+    private fun releaseGl() {
+        val egl = egl
+        if (egl != null) {
+            egl.makeNothingCurrent()
+            previewSurface?.let { egl.releaseSurface(it) }
+            for ((encoder, surface) in encoders) {
+                egl.releaseSurface(surface)
+                liveEncoderSurfaces.decrementAndGet()
+                // Not here: a codec that hangs would keep everything below from being released.
+                encoderCleanup.run("video-encoder-release", 0) { encoder.release() }
+            }
+            renderer?.release()
+            textureRenderer?.release()
+            oesRectRenderer?.release()
+            surfaceOverlays.values.forEach { releaseSurfaceOverlay(it) }
+            surfaceOverlays.clear()
+            effectRenderer?.release()
+            luts.forEach { GLES20.glDeleteTextures(1, intArrayOf(it.textureId), 0) }
+            luts = emptyList()
+            canvas?.release()
+            scratch?.release()
+            snapshotTarget?.release()
+            snapshotTarget = null
+            overlays.values.forEach { GLES20.glDeleteTextures(1, intArrayOf(it.textureId), 0) }
+            overlays.clear()
+            surfaceTexture?.release()
+            egl.release()
+        }
+        encoders.clear()
+        this.egl = null
+        previewSurface = null
     }
 }

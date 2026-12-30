@@ -14,7 +14,6 @@ import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.os.Build
 import android.util.Size
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
 
 /**
@@ -67,15 +66,14 @@ internal class AndroidConcurrentCameraCapabilities(context: Context) : Concurren
     private val appContext = context.applicationContext
     private val manager: CameraManager? = appContext.getSystemService(CameraManager::class.java)
 
-    @Volatile
-    private var cachedPairs: Set<Set<String>>? = null
-    private val outputSizeCache = ConcurrentHashMap<String, List<PixelSize>>()
-    private val mandatorySizeCache = ConcurrentHashMap<String, List<PixelSize>>()
-    private val planCache = ConcurrentHashMap<PlanCacheKey, ConcurrentPairPlan>()
+    private val pairsCache = ClearableCache<Unit, Set<Set<String>>>()
+    private val outputSizeCache = ClearableCache<String, List<PixelSize>>()
+    private val mandatorySizeCache = ClearableCache<String, List<PixelSize>>()
+    private val planCache = ClearableCache<PlanCacheKey, ConcurrentPairPlan>()
 
     /** Clears all cached capability and session-plan results (e.g. on permission grant / restart). */
     fun clearCache() {
-        cachedPairs = null
+        pairsCache.clear()
         outputSizeCache.clear()
         mandatorySizeCache.clear()
         planCache.clear()
@@ -86,21 +84,19 @@ internal class AndroidConcurrentCameraCapabilities(context: Context) : Concurren
         planCache[PlanCacheKey(mainId, insetId, canvasSize)]
 
     /** Computes and caches the plan for `(mainId, insetId, canvasSize)` (safe to call off the GL thread). */
-    fun computeAndCachePlan(mainId: String?, insetId: String, canvasSize: PixelSize): ConcurrentPairPlan {
-        val key = PlanCacheKey(mainId, insetId, canvasSize)
-        return planCache[key] ?: ConcurrentCameraPlanner.plan(mainId, insetId, canvasSize, this).also {
-            planCache[key] = it
+    fun computeAndCachePlan(mainId: String?, insetId: String, canvasSize: PixelSize): ConcurrentPairPlan =
+        planCache.getOrCompute(PlanCacheKey(mainId, insetId, canvasSize)) {
+            ConcurrentCameraPlanner.plan(mainId, insetId, canvasSize, this)
         }
-    }
 
     override fun concurrentCameraIds(): Set<Set<String>> =
-        cachedPairs ?: ConcurrentCameraSupport.concurrentCameraIds(appContext).also { cachedPairs = it }
+        pairsCache.getOrCompute(Unit) { ConcurrentCameraSupport.concurrentCameraIds(appContext) }
 
-    override fun outputSizes(cameraId: String): List<PixelSize> = outputSizeCache.getOrPut(cameraId) {
-        val manager = manager ?: return@getOrPut emptyList()
+    override fun outputSizes(cameraId: String): List<PixelSize> = outputSizeCache.getOrCompute(cameraId) {
+        val manager = manager ?: return@getOrCompute emptyList()
         try {
             val map = manager.getCameraCharacteristics(cameraId)
-                .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return@getOrPut emptyList()
+                .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return@getOrCompute emptyList()
             map.getOutputSizes(SurfaceTexture::class.java)
                 ?.map { PixelSize(it.width, it.height) }
                 .orEmpty()
@@ -109,15 +105,15 @@ internal class AndroidConcurrentCameraCapabilities(context: Context) : Concurren
         }
     }
 
-    override fun mandatoryConcurrentSizes(cameraId: String): List<PixelSize> = mandatorySizeCache.getOrPut(cameraId) {
+    override fun mandatoryConcurrentSizes(cameraId: String): List<PixelSize> = mandatorySizeCache.getOrCompute(cameraId) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            return@getOrPut emptyList()
+            return@getOrCompute emptyList()
         }
-        val manager = manager ?: return@getOrPut emptyList()
+        val manager = manager ?: return@getOrCompute emptyList()
         try {
             val combinations = manager.getCameraCharacteristics(cameraId)
                 .get(CameraCharacteristics.SCALER_MANDATORY_CONCURRENT_STREAM_COMBINATIONS)
-                ?: return@getOrPut emptyList()
+                ?: return@getOrCompute emptyList()
             val singlePrivate = combinations
                 .filter { combo ->
                     val streams = combo.streamsInformation
