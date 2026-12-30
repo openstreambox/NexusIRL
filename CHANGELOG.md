@@ -9,6 +9,7 @@ and versions follow [Semantic Versioning](https://semver.org) (0.x: anything may
 - The desktop SRTLA receiver accepts `--bind ADDRESS`. Use `--bind 127.0.0.1` for local tests.
 ### Fixed
 - Stopping the remote control assistant no longer hangs when its streamer is closing the connection.
+- Ignore replies for old Moblink tunnels after switching or stopping a stream.
 
 ## [0.5.1] - 2026-11-14
 
