@@ -44,6 +44,7 @@ internal interface ManagedRtmpServer {
 internal interface ManagedIngestSource {
     val isEnded: Boolean
     val hasVideo: Boolean
+    val hasUsableVideo: Boolean
 
     fun setVideoConfig(codec: io.github.mesmerize08.nexusirl.transport.rtmp.server.IngestVideoCodec, config: ByteArray)
 
@@ -161,6 +162,12 @@ internal class IngestServerCoordinator<S : ManagedIngestSource>(
     fun isStreamReady(streamId: UUID): Boolean {
         val active = activeSession?.sources?.get(streamId) ?: return false
         return !active.source.isEnded && active.source.hasVideo
+    }
+
+    /** True while [streamId] is connected and has usable, recent video input to start or keep decoding. */
+    fun isStreamVideoAvailable(streamId: UUID): Boolean {
+        val active = activeSession?.sources?.get(streamId) ?: return false
+        return !active.source.isEnded && active.source.hasUsableVideo
     }
 
     fun activeSource(streamId: UUID): S? = activeSession?.sources?.get(streamId)?.source?.takeIf { !it.isEnded }

@@ -68,11 +68,14 @@ import io.github.mesmerize08.nexusirl.moblink.MoblinkStreamerController
 import io.github.mesmerize08.nexusirl.obs.ObsController
 import io.github.mesmerize08.nexusirl.remote.RemoteControlAssistantController
 import io.github.mesmerize08.nexusirl.remote.RemoteControlController
+import io.github.mesmerize08.nexusirl.scene.AutoSceneSwitcherController
 import io.github.mesmerize08.nexusirl.settings.QuickButtonType
 import io.github.mesmerize08.nexusirl.stream.Microphones
 import io.github.mesmerize08.nexusirl.stream.StreamController
 import io.github.mesmerize08.nexusirl.stream.ThermalState
 import io.github.mesmerize08.nexusirl.ui.AlertToastHost
+import io.github.mesmerize08.nexusirl.ui.AutoSwitcherEditorScreen
+import io.github.mesmerize08.nexusirl.ui.AutoSwitchersScreen
 import io.github.mesmerize08.nexusirl.ui.CameraPreview
 import io.github.mesmerize08.nexusirl.ui.ChatControls
 import io.github.mesmerize08.nexusirl.ui.ChatOverlay
@@ -139,6 +142,7 @@ class MainActivity : ComponentActivity() {
         Microphones.start(this)
         StreamController.recoverPendingRecordings(this)
         IngestController.start(this)
+        AutoSceneSwitcherController.start(this)
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 // Android 15+ draws edge to edge: keep content clear of the system bars, the camera
@@ -333,6 +337,10 @@ private sealed interface Screen {
 
     data object Luts : Screen
 
+    data class AutoSwitchers(val showSelector: Boolean) : Screen
+
+    data class EditAutoSwitcher(val id: UUID, val showSelector: Boolean) : Screen
+
     data object Chat : Screen
 
     data object QuickButtons : Screen
@@ -417,10 +425,12 @@ private fun App(linkSession: SettingsLinkSession) {
         StreamController.applyQuickButtons(context)
     }
     BackHandler(enabled = screen != Screen.Main) {
-        screen = when (screen) {
+        screen = when (val current = screen) {
             is Screen.EditStream -> Screen.Streams
             is Screen.EditScene -> Screen.Scenes
             Screen.Widgets, Screen.Luts -> listsParent
+            is Screen.AutoSwitchers -> listsParent
+            is Screen.EditAutoSwitcher -> Screen.AutoSwitchers(current.showSelector)
             is Screen.EditWidget -> Screen.Widgets
             else -> Screen.Main
         }
@@ -463,6 +473,10 @@ private fun App(linkSession: SettingsLinkSession) {
             onObs = { screen = Screen.Obs },
             onRtmpServer = { screen = Screen.RtmpServer },
             onConnectionPriorities = { store.current.selectedStream?.let { screen = Screen.ConnectionPriorities(it.id) } },
+            onAutoSceneSwitchers = {
+                listsParent = Screen.Main
+                screen = Screen.AutoSwitchers(showSelector = false)
+            },
         )
         Screen.RemoteAssistant -> RemoteAssistantScreen(store, onBack = { screen = Screen.Main })
         Screen.Moblink -> MoblinkScreen(store, onBack = { screen = Screen.Main })
@@ -492,7 +506,22 @@ private fun App(linkSession: SettingsLinkSession) {
                 listsParent = Screen.Scenes
                 screen = Screen.Luts
             },
+            onAutoSwitchers = {
+                listsParent = Screen.Scenes
+                screen = Screen.AutoSwitchers(showSelector = true)
+            },
             onBack = { screen = Screen.Main },
+        )
+        is Screen.AutoSwitchers -> AutoSwitchersScreen(
+            store,
+            showSelector = current.showSelector,
+            onEdit = { screen = Screen.EditAutoSwitcher(it, current.showSelector) },
+            onBack = { screen = listsParent },
+        )
+        is Screen.EditAutoSwitcher -> AutoSwitcherEditorScreen(
+            store,
+            current.id,
+            onBack = { screen = Screen.AutoSwitchers(current.showSelector) },
         )
         is Screen.EditScene -> SceneEditorScreen(store, current.id, onEditWidget = { screen = Screen.EditWidget(it) }, onBack = {
             screen = Screen.Scenes
@@ -519,6 +548,7 @@ private fun MainScreen(
     onObs: () -> Unit,
     onRtmpServer: () -> Unit,
     onConnectionPriorities: () -> Unit,
+    onAutoSceneSwitchers: () -> Unit,
 ) {
     val context = LocalContext.current
     val store = remember { StreamController.settings(context) }
@@ -608,6 +638,7 @@ private fun MainScreen(
             onLuts = onLuts,
             onObs = onObs,
             onConnectionPriorities = onConnectionPriorities,
+            onAutoSceneSwitchers = onAutoSceneSwitchers,
             onEdit = onQuickButtons,
         )
         ChatControls(store, onSettings = onChat)

@@ -24,6 +24,7 @@ class IngestServerCoordinatorTest {
     private class FakeSource(private val onEnded: (String) -> Unit) : ManagedIngestSource {
         override var isEnded = false
         override var hasVideo = false
+        override var hasUsableVideo = false
         var closed = false
 
         override fun setVideoConfig(codec: IngestVideoCodec, config: ByteArray) = Unit

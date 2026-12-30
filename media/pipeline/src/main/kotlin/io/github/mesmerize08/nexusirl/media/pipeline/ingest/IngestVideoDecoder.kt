@@ -37,8 +37,10 @@ enum class IngestVideoCodec(val mimeType: String) { H264("video/avc"), H265("vid
  * Threading: the public methods may be called from any thread (they are serialised internally).
  * Every [Listener] callback comes on the decoder's own thread, "ingest-video-<name>", and none
  * comes after [close] returns (close waits for a callback in progress, unless called from one).
+ *
+ * Open only so that JVM tests of [IngestSource] can stand in for the codec.
  */
-class IngestVideoDecoder(private val name: String, private val softwareDecoding: Boolean, private val listener: Listener) {
+open class IngestVideoDecoder(private val name: String, private val softwareDecoding: Boolean, private val listener: Listener) {
     interface Listener {
         /** A decoded frame waits in the decoder: release it with [release] (render or drop). */
         fun onFrame(frame: DecodedFrame)
@@ -95,7 +97,7 @@ class IngestVideoDecoder(private val name: String, private val softwareDecoding:
         get() = synchronized(lock) { guarded { codec?.name } }
 
     /** Bumped whenever the codec stops or a new one starts: frames of an older value are dead. */
-    internal val currentGeneration: Int
+    internal open val currentGeneration: Int
         get() = synchronized(lock) { generation }
 
     /** Decoded frames not yet released. */
@@ -103,7 +105,7 @@ class IngestVideoDecoder(private val name: String, private val softwareDecoding:
         get() = synchronized(lock) { held.size }
 
     /** Starts decoding [config] (an avcC or hvcC record) into [surface]; the same config again is ignored. */
-    fun configure(codec: IngestVideoCodec, config: ByteArray, surface: Surface) {
+    open fun configure(codec: IngestVideoCodec, config: ByteArray, surface: Surface) {
         synchronized(lock) {
             if (failed || closed) return
             if (codec == currentCodec && config.contentEquals(currentConfig)) return
@@ -148,10 +150,10 @@ class IngestVideoDecoder(private val name: String, private val softwareDecoding:
     }
 
     /** True when an input buffer is free, so [queue] decodes the unit. */
-    fun canQueue(): Boolean = synchronized(lock) { codec != null && freeInputs.isNotEmpty() }
+    open fun canQueue(): Boolean = synchronized(lock) { codec != null && freeInputs.isNotEmpty() }
 
     /** Queues one access unit (length-prefixed NAL units); call only when [canQueue]. */
-    fun queue(unit: IngestVideoAccessUnit) {
+    open fun queue(unit: IngestVideoAccessUnit) {
         synchronized(lock) {
             val codec = codec ?: return
             val index = freeInputs.firstOrNull() ?: return

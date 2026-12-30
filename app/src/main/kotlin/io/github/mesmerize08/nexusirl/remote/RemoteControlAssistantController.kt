@@ -33,6 +33,34 @@ import kotlinx.coroutines.launch
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
+import java.util.UUID
+
+/** Merges a partial streamer state event into the assistant's cached state. */
+internal fun mergeRemoteStreamerState(
+    old: RemoteControlAssistantStreamerState,
+    incoming: RemoteControlAssistantStreamerState,
+): RemoteControlAssistantStreamerState = old.copy(
+    scene = incoming.scene ?: old.scene,
+    autoSceneSwitcher = incoming.autoSceneSwitcher ?: old.autoSceneSwitcher,
+    zoom = incoming.zoom ?: old.zoom,
+    streaming = incoming.streaming ?: old.streaming,
+    recording = incoming.recording ?: old.recording,
+    muted = incoming.muted ?: old.muted,
+    stealthMode = incoming.stealthMode ?: old.stealthMode,
+    torchOn = incoming.torchOn ?: old.torchOn,
+    batteryCharging = incoming.batteryCharging ?: old.batteryCharging,
+    filters = incoming.filters ?: old.filters,
+)
+
+/**
+ * Returns the active switcher id when the streamer reports one that is missing from the
+ * assistant's cached settings list, so the assistant can request fresh settings once.
+ */
+internal fun unknownActiveAutoSceneSwitcherId(settings: RemoteControlSettings?, state: RemoteControlAssistantStreamerState): UUID? {
+    val activeId = state.autoSceneSwitcher?.id ?: return null
+    val known = settings?.autoSceneSwitchers.orEmpty().any { it.id == activeId }
+    return if (known) null else activeId
+}
 
 /** What the assistant knows about the connected streamer. */
 data class RemoteStreamerView(
@@ -154,8 +182,19 @@ object RemoteControlAssistantController {
         assistant?.request(request)
     }
 
+    /**
+     * Fetches the streamer's settings again, so scenes and auto scene switchers added, renamed or
+     * deleted there since it connected show up here. Does nothing while no streamer is connected.
+     */
+    fun refreshSettings() {
+        if (mutableView.value?.connected == true) {
+            activeDelegate?.fetchSettings()
+        }
+    }
+
     private class Delegate : RemoteControlAssistantDelegate {
         lateinit var owner: RemoteControlAssistant
+        private var requestedUnknownSwitcherId: UUID? = null
 
         private fun update(transform: (RemoteStreamerView) -> RemoteStreamerView) {
             handler.post {
@@ -165,33 +204,50 @@ object RemoteControlAssistantController {
             }
         }
 
-        override fun connected() {
-            update { it.copy(connected = true) }
+        fun fetchSettings() {
             owner.request(RemoteControlRequest.GetSettings) { _, data ->
-                (data as? RemoteControlResponse.GetSettings)?.let { settings -> update { it.copy(settings = settings.data) } }
+                (data as? RemoteControlResponse.GetSettings)?.let { settings ->
+                    update { view ->
+                        if (unknownActiveAutoSceneSwitcherId(settings.data, view.state) == null) {
+                            requestedUnknownSwitcherId = null
+                        }
+                        view.copy(settings = settings.data)
+                    }
+                }
             }
+        }
+
+        override fun connected() {
+            update {
+                requestedUnknownSwitcherId = null
+                it.copy(connected = true)
+            }
+            fetchSettings()
             owner.request(RemoteControlRequest.StartStatus(1, RemoteControlStartStatusFilter()))
             owner.request(RemoteControlRequest.StartPreview)
         }
 
-        override fun disconnected() = update { RemoteStreamerView() }
+        override fun disconnected() = update {
+            requestedUnknownSwitcherId = null
+            RemoteStreamerView()
+        }
 
-        override fun stateChanged(state: RemoteControlAssistantStreamerState) = update { view ->
-            // The streamer sends only what changed: merge (upstream remoteControlAssistantStateChanged).
-            val old = view.state
-            view.copy(
-                state = old.copy(
-                    scene = state.scene ?: old.scene,
-                    zoom = state.zoom ?: old.zoom,
-                    streaming = state.streaming ?: old.streaming,
-                    recording = state.recording ?: old.recording,
-                    muted = state.muted ?: old.muted,
-                    stealthMode = state.stealthMode ?: old.stealthMode,
-                    torchOn = state.torchOn ?: old.torchOn,
-                    batteryCharging = state.batteryCharging ?: old.batteryCharging,
-                    filters = state.filters ?: old.filters,
-                ),
-            )
+        override fun stateChanged(state: RemoteControlAssistantStreamerState) {
+            handler.post {
+                if (activeDelegate !== this) {
+                    return@post
+                }
+                val current = mutableView.value ?: return@post
+                val merged = current.copy(state = mergeRemoteStreamerState(current.state, state))
+                mutableView.value = merged
+                val unknownId = unknownActiveAutoSceneSwitcherId(merged.settings, merged.state)
+                if (unknownId == null) {
+                    requestedUnknownSwitcherId = null
+                } else if (unknownId != requestedUnknownSwitcherId) {
+                    requestedUnknownSwitcherId = unknownId
+                    fetchSettings()
+                }
+            }
         }
 
         override fun status(

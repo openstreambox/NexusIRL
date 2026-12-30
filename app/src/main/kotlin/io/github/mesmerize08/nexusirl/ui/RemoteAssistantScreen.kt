@@ -17,6 +17,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -48,6 +49,8 @@ fun RemoteAssistantScreen(store: SettingsStore, onBack: () -> Unit) {
     val assistant = database.remoteControl.assistant
     var confirmLive by remember { mutableStateOf<Boolean?>(null) }
     fun send(request: RemoteControlRequest) = RemoteControlAssistantController.send(request)
+    // The scene and switcher choices are always visible here: opening the screen opens them.
+    LaunchedEffect(Unit) { RemoteControlAssistantController.refreshSettings() }
     Page(title = stringResource(R.string.remote_assistant), onBack = onBack) {
         Text(stringResource(R.string.remote_assistant_help), style = MaterialTheme.typography.bodySmall)
         SwitchRow(stringResource(R.string.enabled), assistant.enabled) { on ->
@@ -117,6 +120,25 @@ fun RemoteAssistantScreen(store: SettingsStore, onBack: () -> Unit) {
                     FilterChip(selected = state.scene == scene.id, onClick = { send(RemoteControlRequest.SetScene(scene.id)) }, label = {
                         Text(scene.name)
                     })
+                }
+            }
+        }
+        val switchers = current.settings?.autoSceneSwitchers.orEmpty()
+        val currentSwitcherId = state.autoSceneSwitcher?.id
+        if (switchers.isNotEmpty() || currentSwitcherId != null) {
+            Text(stringResource(R.string.auto_scene_switcher), style = MaterialTheme.typography.titleMedium)
+            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FilterChip(
+                    selected = currentSwitcherId == null,
+                    onClick = { send(RemoteControlRequest.SetAutoSceneSwitcher(null)) },
+                    label = { Text(stringResource(R.string.auto_scene_switcher_none)) },
+                )
+                for (switcher in switchers) {
+                    FilterChip(
+                        selected = currentSwitcherId == switcher.id,
+                        onClick = { send(RemoteControlRequest.SetAutoSceneSwitcher(switcher.id)) },
+                        label = { Text(switcher.name) },
+                    )
                 }
             }
         }

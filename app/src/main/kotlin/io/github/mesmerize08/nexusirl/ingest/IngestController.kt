@@ -89,6 +89,7 @@ object IngestController {
     private class RealIngestSource(val raw: IngestSource) : ManagedIngestSource {
         override val isEnded: Boolean get() = raw.isEnded
         override val hasVideo: Boolean get() = raw.hasVideo
+        override val hasUsableVideo: Boolean get() = raw.hasUsableVideo
 
         override fun setVideoConfig(codec: ServerVideoCodec, config: ByteArray) = raw.setVideoConfig(codec.toPipeline(), config)
 
@@ -220,6 +221,12 @@ object IngestController {
 
     /** True while [streamId] is connected AND has already produced a picture. */
     fun isStreamReady(streamId: UUID): Boolean = coordinator.isStreamReady(streamId)
+
+    /**
+     * True while [streamId] is connected, has a video configuration and a startable key frame
+     * (or an already-started decoder), and has received video recently.
+     */
+    fun isStreamVideoAvailable(streamId: UUID): Boolean = coordinator.isStreamVideoAvailable(streamId)
 
     /**
      * Local Wi-Fi / hotspot / Ethernet publish URL entries for [streamId]. Hides mobile data,

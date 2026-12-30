@@ -24,7 +24,14 @@ class IngestJitterBuffer(
     private val maxFrames: Int = 1200,
 ) {
     private val units = ArrayDeque<IngestVideoAccessUnit>()
-    private var waitingForKeyFrame = true
+
+    /**
+     * Units were dropped, or none came yet, so what follows cannot be decoded: non-key units are
+     * dropped until the next key frame. While false, a decoder that got every unit taken so far
+     * and gets the ones held can decode what is added next.
+     */
+    var isWaitingForKeyFrame = true
+        private set
     private var lastDtsNanos = Long.MIN_VALUE
 
     var bytes: Long = 0
@@ -34,7 +41,7 @@ class IngestJitterBuffer(
 
     /** Adds a unit, in DTS order as received. */
     fun add(incoming: IngestVideoAccessUnit) {
-        if (waitingForKeyFrame && !incoming.isKeyFrame) return
+        if (isWaitingForKeyFrame && !incoming.isKeyFrame) return
         val dts = maxOf(minOf(incoming.dtsNanos, incoming.ptsNanos), lastDtsNanos)
         val unit =
             if (dts == incoming.dtsNanos) {
@@ -49,7 +56,7 @@ class IngestJitterBuffer(
                 if (wouldOverflow(unit) || !unit.isKeyFrame) return
             }
         }
-        waitingForKeyFrame = false
+        isWaitingForKeyFrame = false
         lastDtsNanos = unit.dtsNanos
         units.addLast(unit)
         bytes += unit.data.size
@@ -89,7 +96,7 @@ class IngestJitterBuffer(
     fun clear() {
         units.clear()
         bytes = 0
-        waitingForKeyFrame = true
+        isWaitingForKeyFrame = true
         lastDtsNanos = Long.MIN_VALUE
     }
 

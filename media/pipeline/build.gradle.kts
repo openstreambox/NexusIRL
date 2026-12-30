@@ -18,6 +18,8 @@ android {
 
     testOptions {
         unitTests.all { it.useJUnitPlatform() }
+        // IngestSource is tested on the JVM with a stand-in decoder: Log, Surface and threads do nothing.
+        unitTests.isReturnDefaultValues = true
     }
 }
 
