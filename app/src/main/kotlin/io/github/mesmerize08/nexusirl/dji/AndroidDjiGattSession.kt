@@ -2,6 +2,14 @@ package io.github.mesmerize08.nexusirl.dji
 
 import java.util.Locale
 
+/** Discovered GATT characteristic metadata needed for serialized notify/indicate setup. */
+internal data class DjiGattCharacteristicInfo(
+    val uuid: String,
+    val supportsNotify: Boolean = false,
+    val supportsIndicate: Boolean = false,
+    val hasCccd: Boolean = false,
+)
+
 /** Minimal GATT handle so [AndroidDjiGattSession] can be unit-tested against a fake GATT on JVM. */
 internal interface DjiGattClient {
     fun requestMtu(mtu: Int): Boolean
@@ -25,7 +33,7 @@ internal interface DjiGattClientCallback {
 
     fun onMtuChanged(mtu: Int, status: Int)
 
-    fun onServicesDiscovered(status: Int, characteristicUuids: Set<String>)
+    fun onServicesDiscovered(status: Int, characteristics: List<DjiGattCharacteristicInfo>)
 
     fun onDescriptorWrite(characteristicUuid: String, descriptorUuid: String, status: Int)
 
@@ -42,8 +50,12 @@ internal fun interface DjiGattOpener {
 /**
  * Serializes all Android BLE GATT work for one DJI camera:
  * - Marshals binder-thread callbacks onto [postMain].
- * - Retries initial connect GATT status 133 (up to [MAX_STATUS_133_RETRIES]) after closing the old GATT.
+ * - Retries initial connect GATT status 133 (up to [MAX_STATUS_133_RETRIES]) after invalidating
+ *   the closed generation and closing the old GATT.
  * - Requests MTU 517 after connecting before service discovery; splits long writes by `max(mtu - 3, 20)`.
+ * - Subscribes serially to every characteristic supporting notify or indicate with the right CCCD
+ *   value (`0x01, 0x00` for notify; `0x02, 0x00` for indicate). Only FFF4 is mandatory and decides
+ *   readiness; failures on other characteristics are logged and skipped.
  * - Runs strictly one GATT operation at a time (CCCD descriptor write, write-without-response chunks).
  * - Calls `close()` on every end path and guarantees no callbacks reach [DjiBleCallbacks] after close.
  */
@@ -57,7 +69,7 @@ internal class AndroidDjiGattSession(
     private val log: (String) -> Unit = {},
 ) : DjiBleConnection {
     private sealed interface GattOp {
-        data class EnableNotify(val characteristicUuid: String) : GattOp
+        data class EnableNotify(val characteristicUuid: String, val cccdValue: ByteArray, val mandatory: Boolean) : GattOp
 
         data class WriteNoResponse(val characteristicUuid: String, val chunk: ByteArray) : GattOp
     }
@@ -71,7 +83,7 @@ internal class AndroidDjiGattSession(
     private var mtuTimer: DjiTimerHandle? = null
     private var retryTimer: DjiTimerHandle? = null
     private var opTimer: DjiTimerHandle? = null
-    private var discoveredChars: Set<String> = emptySet()
+    private var discoveredChars: List<DjiGattCharacteristicInfo> = emptyList()
     private val queue = ArrayDeque<GattOp>()
     private var inFlight: GattOp? = null
     private var notifiedReady = false
@@ -104,14 +116,29 @@ internal class AndroidDjiGattSession(
 
     override fun enableNotifications() {
         if (closed) return
-        val hasFff4 = FFF4 in discoveredChars
-        val hasFff5 = FFF5 in discoveredChars
-        if (!hasFff4 || !hasFff5) {
-            log("dji-gatt: Missing FFF4/FFF5 characteristics")
+        val byUuid = LinkedHashMap<String, DjiGattCharacteristicInfo>()
+        for (info in discoveredChars) {
+            byUuid.putIfAbsent(info.uuid.lowercase(Locale.ROOT), info.copy(uuid = info.uuid.lowercase(Locale.ROOT)))
+        }
+        val fff4 = byUuid[FFF4]
+        val hasFff5 = FFF5 in byUuid
+        val fff4Subscribable = fff4 != null && (fff4.supportsNotify || fff4.supportsIndicate) && fff4.hasCccd
+        if (!fff4Subscribable || !hasFff5) {
+            log("dji-gatt: Missing subscribable FFF4 or writable FFF5 characteristic")
             failAndClose(notifyDisconnected = true)
             return
         }
-        enqueue(GattOp.EnableNotify(FFF4))
+        // Subscribe to optional notify/indicate characteristics first (best-effort), then mandatory
+        // FFF4 last so every working subscription is active before FFF4 signals readiness.
+        val optionalSubs = byUuid.values.filter { info ->
+            info.uuid != FFF4 && info.hasCccd && (info.supportsNotify || info.supportsIndicate)
+        }
+        for (info in optionalSubs) {
+            val cccdValue = if (info.supportsNotify) ENABLE_NOTIFICATION_VALUE else ENABLE_INDICATION_VALUE
+            enqueue(GattOp.EnableNotify(info.uuid, cccdValue, mandatory = false))
+        }
+        val fff4Cccd = if (fff4.supportsNotify) ENABLE_NOTIFICATION_VALUE else ENABLE_INDICATION_VALUE
+        enqueue(GattOp.EnableNotify(FFF4, fff4Cccd, mandatory = true))
     }
 
     override fun write(data: ByteArray) {
@@ -144,8 +171,8 @@ internal class AndroidDjiGattSession(
                 postMain { handleMtuChanged(owner, mtu, status) }
             }
 
-            override fun onServicesDiscovered(status: Int, characteristicUuids: Set<String>) {
-                postMain { handleServicesDiscovered(owner, status, characteristicUuids) }
+            override fun onServicesDiscovered(status: Int, characteristics: List<DjiGattCharacteristicInfo>) {
+                postMain { handleServicesDiscovered(owner, status, characteristics) }
             }
 
             override fun onDescriptorWrite(characteristicUuid: String, descriptorUuid: String, status: Int) {
@@ -202,6 +229,7 @@ internal class AndroidDjiGattSession(
         if (!everConnected && status == GATT_ERROR_133 && connectRetries < MAX_STATUS_133_RETRIES) {
             connectRetries += 1
             log("dji-gatt: Connect status 133, retrying ($connectRetries/$MAX_STATUS_133_RETRIES)")
+            // closeCurrentGatt increments gattGeneration before closing so late callbacks cannot abort the retry.
             closeCurrentGatt()
             retryTimer?.cancel()
             retryTimer = scheduler.schedule(STATUS_133_RETRY_DELAY_MILLIS) {
@@ -229,14 +257,14 @@ internal class AndroidDjiGattSession(
         }
     }
 
-    private fun handleServicesDiscovered(owner: Long, status: Int, characteristicUuids: Set<String>) {
+    private fun handleServicesDiscovered(owner: Long, status: Int, characteristics: List<DjiGattCharacteristicInfo>) {
         if (closed || owner != gattGeneration) return
         if (status != GATT_SUCCESS) {
             log("dji-gatt: Service discovery failed (status=$status)")
             failAndClose(notifyDisconnected = true)
             return
         }
-        discoveredChars = characteristicUuids.map { it.lowercase(Locale.ROOT) }.toSet()
+        discoveredChars = characteristics
         callbacks.onServicesDiscovered()
     }
 
@@ -253,8 +281,15 @@ internal class AndroidDjiGattSession(
         opTimer = null
         inFlight = null
         if (status != GATT_SUCCESS) {
-            log("dji-gatt: CCCD write failed (status=$status)")
-            failAndClose(notifyDisconnected = true)
+            if (current.mandatory) {
+                log("dji-gatt: Mandatory CCCD write failed for ${current.characteristicUuid} (status=$status)")
+                failAndClose(notifyDisconnected = true)
+                return
+            }
+            log("dji-gatt: Optional CCCD write failed for ${current.characteristicUuid} (status=$status), skipping")
+            if (!closed) {
+                pumpQueue()
+            }
             return
         }
         if (!notifiedReady && characteristicUuid.equals(FFF4, ignoreCase = true)) {
@@ -285,8 +320,7 @@ internal class AndroidDjiGattSession(
 
     private fun handleCharacteristicChanged(owner: Long, characteristicUuid: String, value: ByteArray) {
         if (closed || owner != gattGeneration) return
-        if (!characteristicUuid.equals(FFF4, ignoreCase = true)) return
-        callbacks.onNotification(value)
+        callbacks.onNotification(characteristicUuid.lowercase(Locale.ROOT), value)
     }
 
     private fun enqueue(op: GattOp) {
@@ -298,37 +332,50 @@ internal class AndroidDjiGattSession(
     }
 
     private fun pumpQueue() {
-        if (closed || inFlight != null) return
-        val next = queue.removeFirstOrNull() ?: return
-        val current = gatt ?: return failAndClose(notifyDisconnected = true)
-        val owner = gattGeneration
-        inFlight = next
-        val started = when (next) {
-            is GattOp.EnableNotify -> {
-                val localOk = runGattCall { current.setCharacteristicNotification(next.characteristicUuid, true) }
-                if (!localOk || closed) {
-                    false
-                } else {
-                    runGattCall { current.writeDescriptor(next.characteristicUuid, CCCD, ENABLE_NOTIFICATION_VALUE) }
+        while (!closed && inFlight == null) {
+            val next = queue.removeFirstOrNull() ?: return
+            val current = gatt ?: return failAndClose(notifyDisconnected = true)
+            val owner = gattGeneration
+            inFlight = next
+            val started = when (next) {
+                is GattOp.EnableNotify -> {
+                    val localOk = runGattCall { current.setCharacteristicNotification(next.characteristicUuid, true) }
+                    if (!localOk || closed) {
+                        false
+                    } else {
+                        runGattCall { current.writeDescriptor(next.characteristicUuid, CCCD, next.cccdValue) }
+                    }
+                }
+                is GattOp.WriteNoResponse -> runGattCall {
+                    current.writeCharacteristicNoResponse(next.characteristicUuid, next.chunk)
                 }
             }
-            is GattOp.WriteNoResponse -> runGattCall {
-                current.writeCharacteristicNoResponse(next.characteristicUuid, next.chunk)
-            }
-        }
-        if (closed) return
-        if (!started) {
-            log("dji-gatt: Failed to start queued GATT operation")
-            inFlight = null
-            failAndClose(notifyDisconnected = true)
-            return
-        }
-        opTimer?.cancel()
-        opTimer = scheduler.schedule(OP_TIMEOUT_MILLIS) {
-            if (!closed && owner == gattGeneration && inFlight === next) {
-                log("dji-gatt: GATT operation timed out")
+            if (closed) return
+            if (!started) {
+                inFlight = null
+                if (next is GattOp.EnableNotify && !next.mandatory) {
+                    log("dji-gatt: Optional notification setup failed for ${next.characteristicUuid}, skipping")
+                    continue
+                }
+                log("dji-gatt: Failed to start queued GATT operation")
                 failAndClose(notifyDisconnected = true)
+                return
             }
+            opTimer?.cancel()
+            opTimer = scheduler.schedule(OP_TIMEOUT_MILLIS) {
+                if (!closed && owner == gattGeneration && inFlight === next) {
+                    opTimer = null
+                    inFlight = null
+                    if (next is GattOp.EnableNotify && !next.mandatory) {
+                        log("dji-gatt: Optional CCCD write timed out for ${next.characteristicUuid}, skipping")
+                        pumpQueue()
+                    } else {
+                        log("dji-gatt: GATT operation timed out")
+                        failAndClose(notifyDisconnected = true)
+                    }
+                }
+            }
+            return
         }
     }
 
@@ -341,6 +388,7 @@ internal class AndroidDjiGattSession(
     }
 
     private fun closeCurrentGatt() {
+        gattGeneration += 1
         mtuTimer?.cancel()
         mtuTimer = null
         opTimer?.cancel()
@@ -391,5 +439,6 @@ internal class AndroidDjiGattSession(
         private const val FFF5 = DjiDevice.FFF5_UUID
         private const val CCCD = DjiDevice.CCCD_UUID
         val ENABLE_NOTIFICATION_VALUE = byteArrayOf(0x01, 0x00)
+        val ENABLE_INDICATION_VALUE = byteArrayOf(0x02, 0x00)
     }
 }

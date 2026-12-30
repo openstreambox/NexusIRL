@@ -2,7 +2,12 @@
 package io.github.mesmerize08.nexusirl.dji
 
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -19,15 +24,21 @@ import io.github.mesmerize08.nexusirl.settings.SettingsDjiDeviceUrlType
 import io.github.mesmerize08.nexusirl.settings.SettingsRtmpServer
 import io.github.mesmerize08.nexusirl.settings.SettingsStore
 import io.github.mesmerize08.nexusirl.stream.StreamController
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import java.util.UUID
 
 /**
  * App-level controller for DJI cameras over BLE.
  *
  * When no DJI devices are configured or none are started, this controller makes no Bluetooth calls,
- * asks no permissions, and runs no timers.
+ * asks no permissions, registers no receivers, and runs no timers.
  *
  * Call from the main thread.
  */
@@ -36,6 +47,7 @@ object DjiController {
     private const val TAG = "DjiController"
     private const val LOW_BATTERY_POLL_MILLIS = 30_000L
 
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scheduler = object : DjiScheduler {
         override val clock: HostClock = HostClock.system
@@ -51,6 +63,24 @@ object DjiController {
     private var store: SettingsStore? = null
     private var coordinator: DjiStreamCoordinator? = null
     private var batteryTickerRunning = false
+    private var bluetoothReceiverRegistered = false
+
+    private val bluetoothStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+            if (
+                state == BluetoothAdapter.STATE_ON ||
+                state == BluetoothAdapter.STATE_TURNING_OFF ||
+                state == BluetoothAdapter.STATE_OFF
+            ) {
+                mainHandler.post {
+                    coordinator?.onPrerequisitesChanged()
+                    updateSummaryAndLifecycle()
+                }
+            }
+        }
+    }
 
     private val mutableRuntime = MutableStateFlow<Map<UUID, DjiDeviceRuntimeStatus>>(emptyMap())
     val runtime: StateFlow<Map<UUID, DjiDeviceRuntimeStatus>> = mutableRuntime
@@ -69,8 +99,31 @@ object DjiController {
         }
         val app = context.applicationContext
         appContext = app
-        store = StreamController.settings(app)
+        val settingsStore = StreamController.settings(app)
+        store = settingsStore
+        scope.launch {
+            settingsStore.database
+                .map { db -> db.rtmpServer.streams.map { it.id }.toSet() }
+                .distinctUntilChanged()
+                .collect {
+                    val active = coordinator ?: return@collect
+                    if (active.hasActiveOrSuspendedSessions()) {
+                        active.onPrerequisitesChanged()
+                        updateSummaryAndLifecycle()
+                    }
+                }
+        }
         autoStartIfPermitted()
+    }
+
+    /** Called when the activity enters the foreground so restored permissions can resume retries. */
+    fun onAppForeground(context: Context) {
+        start(context)
+        val active = coordinator ?: return
+        if (active.hasActiveOrSuspendedSessions()) {
+            active.onPrerequisitesChanged()
+            updateSummaryAndLifecycle()
+        }
     }
 
     fun startDevice(context: Context, deviceId: UUID) {
@@ -83,7 +136,7 @@ object DjiController {
             return
         }
         ensureCoordinator().startDevice(deviceId)
-        updateSummaryAndTicker()
+        updateSummaryAndLifecycle()
     }
 
     fun stopDevice(context: Context, deviceId: UUID) {
@@ -91,7 +144,7 @@ object DjiController {
         val active = coordinator
         if (active != null) {
             active.stopDevice(deviceId)
-            updateSummaryAndTicker()
+            updateSummaryAndLifecycle()
         } else {
             setDeviceStarted(deviceId, false)
         }
@@ -103,24 +156,31 @@ object DjiController {
         store?.update { db ->
             db.copy(djiDevices = db.djiDevices.copy(devices = db.djiDevices.devices.filterNot { it.id == deviceId }))
         }
-        updateSummaryAndTicker()
+        updateSummaryAndLifecycle()
     }
 
     fun onSettingsImported(context: Context) {
         start(context)
         val current = coordinator
-        val canAutoStart = canAutoStartNow()
         if (current != null) {
-            current.reconcileAfterSettingsImport(canAutoStart)
-            updateSummaryAndTicker()
-        } else if (canAutoStart) {
+            current.reconcileAfterSettingsImport(canAutoStart = ::canAutoStartNow)
+            updateSummaryAndLifecycle()
+        } else {
             autoStartIfPermitted()
         }
+    }
+
+    /** Called by [IngestController] when the RTMP ingest server starts or resumes listening. */
+    fun onRtmpServerListening(connectedStreamIds: Set<UUID>) {
+        val active = coordinator ?: return
+        active.onRtmpServerListening(connectedStreamIds)
+        updateSummaryAndLifecycle()
     }
 
     /** Called by [IngestController] when a publisher starts on the RTMP ingest server. */
     fun markDjiIsStreamingIfNeeded(rtmpServerStreamId: UUID) {
         coordinator?.markDjiIsStreamingIfNeeded(rtmpServerStreamId)
+        updateSummaryAndLifecycle()
     }
 
     /** Called by [IngestController] when a publisher disconnects from the RTMP ingest server. */
@@ -129,6 +189,7 @@ object DjiController {
             return
         }
         coordinator?.onRtmpStreamDisconnected(rtmpServerStreamId)
+        updateSummaryAndLifecycle()
     }
 
     /** Local publish hosts for the DJI RTMP URL picker, preferring the phone's hotspot. */
@@ -179,7 +240,7 @@ object DjiController {
             return
         }
         ensureCoordinator().autoStartDevices()
-        updateSummaryAndTicker()
+        updateSummaryAndLifecycle()
     }
 
     private fun canAutoStartNow(): Boolean {
@@ -187,6 +248,25 @@ object DjiController {
         return DjiPermissions.hasConnectPermissions(context) &&
             DjiPermissions.hasBleHardware(context) &&
             DjiPermissions.isBluetoothEnabled(context)
+    }
+
+    private fun checkStartPrerequisite(context: Context, settingsStore: SettingsStore, device: SettingsDjiDevice): DjiStartPrerequisite {
+        if (device.rtmpUrlType == SettingsDjiDeviceUrlType.SERVER) {
+            val streamExists = settingsStore.current.rtmpServer.streams.any { it.id == device.serverRtmpStreamId }
+            if (!streamExists) {
+                return DjiStartPrerequisite.TARGET_STREAM_MISSING
+            }
+        }
+        if (!DjiPermissions.hasBleHardware(context)) {
+            return DjiStartPrerequisite.BLUETOOTH_UNAVAILABLE
+        }
+        if (!DjiPermissions.hasConnectPermissions(context)) {
+            return DjiStartPrerequisite.PERMISSION_MISSING
+        }
+        if (!DjiPermissions.isBluetoothEnabled(context)) {
+            return DjiStartPrerequisite.BLUETOOTH_UNAVAILABLE
+        }
+        return DjiStartPrerequisite.READY
     }
 
     private fun ensureCoordinator(): DjiStreamCoordinator {
@@ -203,8 +283,9 @@ object DjiController {
             onToast = ChatController::showToast,
             onRuntimeChanged = { statuses ->
                 mutableRuntime.value = statuses
-                updateSummaryAndTicker()
+                updateSummaryAndLifecycle()
             },
+            checkStartPrerequisite = { device -> checkStartPrerequisite(context, settingsStore, device) },
             log = { line -> Log.d(TAG, line) },
         )
         coordinator = created
@@ -246,13 +327,42 @@ object DjiController {
         }
     }
 
-    private fun updateSummaryAndTicker() {
-        val summary = coordinator?.statusSummary() ?: DjiDevicesStatusSummary("", true, emptyList())
+    private fun updateSummaryAndLifecycle() {
+        val active = coordinator
+        val summary = active?.statusSummary() ?: DjiDevicesStatusSummary("", true, emptyList())
         mutableStatusSummary.value = summary
         if (summary.text.isNotEmpty()) {
             startBatteryTickerIfNeeded()
         } else {
             stopBatteryTicker()
+        }
+        if (active?.hasActiveOrSuspendedSessions() == true) {
+            registerBluetoothReceiverIfNeeded()
+        } else {
+            unregisterBluetoothReceiverIfNeeded()
+        }
+    }
+
+    private fun registerBluetoothReceiverIfNeeded() {
+        val context = appContext ?: return
+        if (bluetoothReceiverRegistered) return
+        bluetoothReceiverRegistered = true
+        val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.registerReceiver(bluetoothStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            context.registerReceiver(bluetoothStateReceiver, filter)
+        }
+    }
+
+    private fun unregisterBluetoothReceiverIfNeeded() {
+        if (!bluetoothReceiverRegistered) return
+        bluetoothReceiverRegistered = false
+        try {
+            appContext?.unregisterReceiver(bluetoothStateReceiver)
+        } catch (_: IllegalArgumentException) {
+            // Already unregistered.
         }
     }
 

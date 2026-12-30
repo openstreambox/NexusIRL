@@ -41,8 +41,8 @@ interface DjiBleCallbacks {
     /** Notifications on FFF4 are active (CCCD written on Android). */
     fun onNotificationsEnabled()
 
-    /** Raw notification bytes from FFF4. */
-    fun onNotification(data: ByteArray)
+    /** Raw notification bytes from a subscribed characteristic (e.g. FFF4). */
+    fun onNotification(characteristicUuid: String, data: ByteArray)
 
     /** Link closed or failed (transport has already closed GATT). */
     fun onDisconnected()

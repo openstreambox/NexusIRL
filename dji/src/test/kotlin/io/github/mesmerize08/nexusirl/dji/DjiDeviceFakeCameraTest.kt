@@ -8,6 +8,7 @@ import io.github.mesmerize08.nexusirl.settings.SettingsDjiDeviceVideoCodec
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -77,17 +78,17 @@ internal class FakeDjiCamera(
         cb?.onDisconnected()
     }
 
-    fun emitRawNotification(bytes: ByteArray) {
-        activeCallbacks?.onNotification(bytes)
+    fun emitRawNotification(bytes: ByteArray, characteristicUuid: String = DjiDevice.FFF4_UUID) {
+        activeCallbacks?.onNotification(characteristicUuid, bytes)
     }
 
-    fun emitNotification(message: DjiMessage) {
+    fun emitNotification(message: DjiMessage, characteristicUuid: String = DjiDevice.FFF4_UUID) {
         val bytes = message.encode()
         val chunkSize = (mtu - 3).coerceAtLeast(20)
         var offset = 0
         while (offset < bytes.size) {
             val end = minOf(offset + chunkSize, bytes.size)
-            activeCallbacks?.onNotification(bytes.copyOfRange(offset, end))
+            activeCallbacks?.onNotification(characteristicUuid, bytes.copyOfRange(offset, end))
             offset = end
         }
     }
@@ -529,5 +530,77 @@ class DjiDeviceFakeCameraTest {
             ),
         )
         assertEquals(DjiDeviceState.STREAMING, device.state)
+    }
+
+    @Test
+    fun oversizedFrameRefusedBeforeEncodingOrSending() {
+        // 1. DjiMessage.encode refuses frames over 255 bytes instead of wrapping length modulo 256.
+        val oversized = DjiMessage(target = 0x0802, id = 0x8C2C, type = 0x780840, payload = ByteArray(243))
+        assertFailsWith<DjiMessageException> { oversized.encode() }
+
+        // 2. A 128-byte RTMP URL on Osmo Action 6 exceeds 255 bytes in the JSON start frame: refused before BLE connect.
+        val longUrl = "rtmp://ingest.example.com:1935/live/" + "a".repeat(92)
+        assertEquals(128, longUrl.length)
+        val oa6Config = baseConfig(model = SettingsDjiDeviceModel.OSMO_ACTION_6).copy(rtmpUrl = longUrl)
+        assertEquals(DjiStartConfigError.START_STREAM_FRAME_TOO_LONG, DjiDevice.validateStartConfig(oa6Config))
+
+        val scheduler = FakeDjiScheduler()
+        val camera = FakeDjiCamera()
+        val device = DjiDevice(camera.transport, scheduler)
+        device.startLiveStream(oa6Config)
+        assertEquals(DjiDeviceState.IDLE, device.state)
+        assertEquals(0, camera.connectCount, "must not connect or send when start frame exceeds 255 bytes")
+        assertTrue(camera.receivedMessages.isEmpty())
+        assertEquals(0, scheduler.pendingCount)
+
+        // 3. Oversized Wi-Fi credentials are also refused before connecting.
+        val longWifiConfig = baseConfig().copy(wifiSsid = "s".repeat(130), wifiPassword = "p".repeat(130))
+        assertEquals(DjiStartConfigError.WIFI_FRAME_TOO_LONG, DjiDevice.validateStartConfig(longWifiConfig))
+        device.startLiveStream(longWifiConfig)
+        assertEquals(0, camera.connectCount)
+    }
+
+    @Test
+    fun interleavedFragmentedMessagesAcrossMultipleCharacteristicsDecodeIndependently() {
+        val scheduler = FakeDjiScheduler()
+        val camera = FakeDjiCamera(silent = true)
+        val device = DjiDevice(camera.transport, scheduler)
+        val fff3 = "0000fff3-0000-1000-8000-00805f9b34fb"
+
+        device.startLiveStream(baseConfig(model = SettingsDjiDeviceModel.OSMO_ACTION_4))
+        // Walk up to STREAMING first so battery status frames are processed.
+        camera.silent = false
+        camera.emitNotification(
+            DjiMessage(DjiDevice.PAIR_TARGET, DjiDevice.PAIR_TRANSACTION_ID, DjiDevice.PAIR_TYPE, byteArrayOf(0x00, 0x01)),
+        )
+        assertEquals(DjiDeviceState.STREAMING, device.state)
+
+        // Build two distinct frames: battery 77% on FFF3, battery 42% on FFF4, split into interleaved halves.
+        val status77 = DjiMessage(
+            target = 0x0102,
+            id = 0x2222,
+            type = DjiDevice.STATUS_TYPE,
+            payload = ByteArray(21).also { it[20] = 77 },
+        ).encode()
+        val status42 = DjiMessage(
+            target = 0x0102,
+            id = 0x3333,
+            type = DjiDevice.STATUS_TYPE,
+            payload = ByteArray(21).also { it[20] = 42 },
+        ).encode()
+
+        val splitA = status77.size / 2
+        val splitB = status42.size / 2
+
+        // Interleave chunks: FFF3 part 1, FFF4 part 1, FFF3 part 2 (completes 77%), FFF4 part 2 (completes 42%).
+        camera.emitRawNotification(status77.copyOfRange(0, splitA), characteristicUuid = fff3)
+        camera.emitRawNotification(status42.copyOfRange(0, splitB), characteristicUuid = DjiDevice.FFF4_UUID)
+        assertNull(device.batteryPercentage)
+
+        camera.emitRawNotification(status77.copyOfRange(splitA, status77.size), characteristicUuid = fff3)
+        assertEquals(77, device.batteryPercentage, "FFF3 fragmented frame must assemble independently of FFF4")
+
+        camera.emitRawNotification(status42.copyOfRange(splitB, status42.size), characteristicUuid = DjiDevice.FFF4_UUID)
+        assertEquals(42, device.batteryPercentage, "FFF4 fragmented frame must remain intact after FFF3 chunks")
     }
 }

@@ -3,7 +3,6 @@ package io.github.mesmerize08.nexusirl.dji
 
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
-import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
@@ -15,6 +14,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import io.github.mesmerize08.nexusirl.core.clock.HostClock
 import io.github.mesmerize08.nexusirl.settings.DjiPeripheralId
 import io.github.mesmerize08.nexusirl.settings.SettingsDjiDeviceModel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,131 +36,283 @@ enum class DjiScannerStatus {
 
 data class DjiScannerState(val status: DjiScannerStatus = DjiScannerStatus.IDLE, val devices: List<DjiDiscoveredCamera> = emptyList())
 
-/**
- * Foreground BLE scanner for DJI cameras. Runs ONLY while the picker screen is open, stops after
- * [SCAN_TIMEOUT_MILLIS], and tears down immediately when leaving the screen or turning Bluetooth off.
- */
-object DjiBleScanner {
-    private const val TAG = "DjiBleScanner"
-    const val SCAN_TIMEOUT_MILLIS = 30_000L
+/** Minimal active-scan handle so [DjiBleScannerController] can be unit-tested on JVM. */
+internal fun interface DjiActiveScan {
+    fun stop()
+}
 
-    private val mainHandler = Handler(Looper.getMainLooper())
+/** Platform callbacks into [DjiBleScannerController], delivered from Binder or test threads. */
+internal interface DjiScanHandleCallback {
+    fun onDiscovered(camera: DjiDiscoveredCamera)
+
+    fun onScanFailed(errorCode: Int)
+}
+
+/** Platform abstraction behind [DjiBleScanner]. */
+internal interface DjiScannerPlatform {
+    fun hasBleHardware(): Boolean
+
+    fun hasScanPermissions(): Boolean
+
+    fun isBluetoothEnabled(): Boolean
+
+    fun startLeScan(callback: DjiScanHandleCallback): DjiActiveScan?
+
+    fun registerBluetoothOffReceiver(onBluetoothOff: () -> Unit)
+
+    fun unregisterBluetoothOffReceiver()
+}
+
+/**
+ * Pure scanner state machine:
+ * - Binds every callback to its scan generation and callback identity so late results or failures
+ *   from an older scan never stop or pollute a reopened scan.
+ * - Survives the Bluetooth adapter switching off during `startScan` (`IllegalStateException` from
+ *   `BluetoothLeUtils.checkAdapterStateOn`).
+ * - Stops scanning immediately on timeout, backgrounding, or adapter off.
+ */
+internal class DjiBleScannerController(
+    private val platform: DjiScannerPlatform,
+    private val scheduler: DjiScheduler,
+    private val postMain: (() -> Unit) -> Unit,
+    private val log: (String) -> Unit = {},
+) {
     private val mutableState = MutableStateFlow(DjiScannerState())
     val state: StateFlow<DjiScannerState> = mutableState
 
-    private var appContext: Context? = null
-    private var activeScanner: BluetoothLeScanner? = null
-    private var activeCallback: ScanCallback? = null
-    private var receiverRegistered = false
+    private var scanGeneration = 0L
+    private var activeScan: DjiActiveScan? = null
+    private var activeCallback: DjiScanHandleCallback? = null
+    private var timeoutHandle: DjiTimerHandle? = null
     private val discovered = LinkedHashMap<String, DjiDiscoveredCamera>()
 
-    private val stopTimeout = Runnable { stopScanning(timedOut = true) }
+    fun startScanning() {
+        stopScanning(timedOut = false)
+        discovered.clear()
+        if (!platform.hasBleHardware()) {
+            mutableState.value = DjiScannerState(status = DjiScannerStatus.NO_BLUETOOTH)
+            return
+        }
+        if (!platform.hasScanPermissions()) {
+            mutableState.value = DjiScannerState(status = DjiScannerStatus.PERMISSION_REQUIRED)
+            return
+        }
+        if (!platform.isBluetoothEnabled()) {
+            mutableState.value = DjiScannerState(status = DjiScannerStatus.BLUETOOTH_OFF)
+            return
+        }
+        scanGeneration += 1
+        val owner = scanGeneration
+        val callback = object : DjiScanHandleCallback {
+            override fun onDiscovered(camera: DjiDiscoveredCamera) {
+                postMain {
+                    if (owner != scanGeneration || activeCallback !== this) return@postMain
+                    val existing = discovered[camera.address]
+                    val updated = camera.copy(
+                        name = camera.name ?: existing?.name,
+                        model = if (camera.model != SettingsDjiDeviceModel.UNKNOWN) camera.model else (existing?.model ?: camera.model),
+                    )
+                    if (existing != updated) {
+                        discovered[camera.address] = updated
+                        mutableState.value = mutableState.value.copy(devices = discovered.values.toList())
+                    }
+                }
+            }
 
-    private val bluetoothStateReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
-            val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
-            if (state == BluetoothAdapter.STATE_TURNING_OFF || state == BluetoothAdapter.STATE_OFF) {
+            override fun onScanFailed(errorCode: Int) {
+                postMain {
+                    if (owner != scanGeneration || activeCallback !== this) return@postMain
+                    log("BLE scan failed (code=$errorCode)")
+                    stopScanning(timedOut = false)
+                    mutableState.value = DjiScannerState(
+                        status = DjiScannerStatus.ERROR,
+                        devices = discovered.values.toList(),
+                    )
+                }
+            }
+        }
+        val started = try {
+            platform.startLeScan(callback)
+        } catch (_: SecurityException) {
+            log("BLE scan permission denied")
+            mutableState.value = DjiScannerState(status = DjiScannerStatus.PERMISSION_REQUIRED)
+            return
+        } catch (_: IllegalStateException) {
+            // Adapter switched off during startScan (BluetoothLeUtils.checkAdapterStateOn).
+            log("Bluetooth turned off while starting BLE scan")
+            mutableState.value = DjiScannerState(status = DjiScannerStatus.BLUETOOTH_OFF)
+            return
+        }
+        if (started == null) {
+            mutableState.value = DjiScannerState(status = DjiScannerStatus.BLUETOOTH_OFF)
+            return
+        }
+        activeScan = started
+        activeCallback = callback
+        platform.registerBluetoothOffReceiver {
+            postMain {
+                if (owner != scanGeneration || activeCallback !== callback) return@postMain
                 stopScanning(timedOut = false)
                 mutableState.value = DjiScannerState(status = DjiScannerStatus.BLUETOOTH_OFF)
             }
         }
-    }
-
-    @SuppressLint("MissingPermission") // Checked explicitly via DjiPermissions.hasScanPermissions.
-    fun startScanning(context: Context) {
-        stopScanning(timedOut = false)
-        val app = context.applicationContext
-        appContext = app
-        discovered.clear()
-        if (!DjiPermissions.hasBleHardware(app)) {
-            mutableState.value = DjiScannerState(status = DjiScannerStatus.NO_BLUETOOTH)
-            return
-        }
-        if (!DjiPermissions.hasScanPermissions(app)) {
-            mutableState.value = DjiScannerState(status = DjiScannerStatus.PERMISSION_REQUIRED)
-            return
-        }
-        val adapter = DjiPermissions.bluetoothAdapter(app)
-        if (adapter == null) {
-            mutableState.value = DjiScannerState(status = DjiScannerStatus.NO_BLUETOOTH)
-            return
-        }
-        if (!adapter.isEnabled) {
-            mutableState.value = DjiScannerState(status = DjiScannerStatus.BLUETOOTH_OFF)
-            return
-        }
-        val scanner = adapter.bluetoothLeScanner
-        if (scanner == null) {
-            mutableState.value = DjiScannerState(status = DjiScannerStatus.BLUETOOTH_OFF)
-            return
-        }
-        val callback = object : ScanCallback() {
-            override fun onScanResult(callbackType: Int, result: ScanResult) {
-                mainHandler.post { handleScanResult(result) }
-            }
-
-            override fun onBatchScanResults(results: List<ScanResult>) {
-                mainHandler.post { results.forEach(::handleScanResult) }
-            }
-
-            override fun onScanFailed(errorCode: Int) {
-                mainHandler.post {
-                    Log.w(TAG, "BLE scan failed (code=$errorCode)")
-                    stopScanning(timedOut = false)
-                    mutableState.value = DjiScannerState(status = DjiScannerStatus.ERROR, devices = discovered.values.toList())
-                }
-            }
-        }
-        val settings = ScanSettings.Builder()
-            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-            .build()
-        try {
-            scanner.startScan(null, settings, callback)
-        } catch (e: SecurityException) {
-            Log.w(TAG, "BLE scan permission denied")
-            mutableState.value = DjiScannerState(status = DjiScannerStatus.PERMISSION_REQUIRED)
-            return
-        }
-        activeScanner = scanner
-        activeCallback = callback
-        registerReceiver(app)
         mutableState.value = DjiScannerState(status = DjiScannerStatus.SCANNING)
-        mainHandler.postDelayed(stopTimeout, SCAN_TIMEOUT_MILLIS)
+        timeoutHandle = scheduler.schedule(DjiBleScanner.SCAN_TIMEOUT_MILLIS) {
+            if (owner == scanGeneration && activeCallback === callback) {
+                stopScanning(timedOut = true)
+            }
+        }
     }
 
-    @SuppressLint("MissingPermission")
+    fun markPermissionRequired() {
+        stopScanning(timedOut = false)
+        mutableState.value = DjiScannerState(status = DjiScannerStatus.PERMISSION_REQUIRED)
+    }
+
     fun stopScanning(timedOut: Boolean = false) {
-        mainHandler.removeCallbacks(stopTimeout)
-        val scanner = activeScanner
-        val callback = activeCallback
-        activeScanner = null
+        scanGeneration += 1
+        timeoutHandle?.cancel()
+        timeoutHandle = null
+        val scan = activeScan
+        activeScan = null
         activeCallback = null
-        if (scanner != null && callback != null) {
+        if (scan != null) {
             try {
-                scanner.stopScan(callback)
+                scan.stop()
             } catch (_: SecurityException) {
                 // Permission revoked while scanning.
             } catch (_: IllegalStateException) {
                 // Adapter already turned off.
             }
         }
-        unregisterReceiver()
-        if (timedOut) {
+        platform.unregisterBluetoothOffReceiver()
+        if (timedOut || mutableState.value.status == DjiScannerStatus.SCANNING) {
             mutableState.value = mutableState.value.copy(status = DjiScannerStatus.STOPPED)
         }
     }
+}
+
+/**
+ * Foreground BLE scanner for DJI cameras. Runs ONLY while the picker screen is visible in the
+ * foreground, stops after [SCAN_TIMEOUT_MILLIS], and tears down immediately when backgrounded,
+ * leaving the screen, or turning Bluetooth off.
+ */
+object DjiBleScanner {
+    private const val TAG = "DjiBleScanner"
+    const val SCAN_TIMEOUT_MILLIS = 30_000L
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val scheduler = object : DjiScheduler {
+        override val clock: HostClock = HostClock.system
+
+        override fun schedule(delayMillis: Long, action: () -> Unit): DjiTimerHandle {
+            val runnable = Runnable(action)
+            mainHandler.postDelayed(runnable, delayMillis)
+            return DjiTimerHandle { mainHandler.removeCallbacks(runnable) }
+        }
+    }
+
+    private var appContext: Context? = null
+    private var receiverRegistered = false
+    private var onBluetoothOffCallback: (() -> Unit)? = null
+
+    private val bluetoothStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+            if (state == BluetoothAdapter.STATE_TURNING_OFF || state == BluetoothAdapter.STATE_OFF) {
+                onBluetoothOffCallback?.invoke()
+            }
+        }
+    }
+
+    private val controller = DjiBleScannerController(
+        platform = object : DjiScannerPlatform {
+            override fun hasBleHardware(): Boolean = appContext?.let(DjiPermissions::hasBleHardware) == true
+
+            override fun hasScanPermissions(): Boolean = appContext?.let(DjiPermissions::hasScanPermissions) == true
+
+            override fun isBluetoothEnabled(): Boolean = appContext?.let(DjiPermissions::isBluetoothEnabled) == true
+
+            @SuppressLint("MissingPermission")
+            override fun startLeScan(callback: DjiScanHandleCallback): DjiActiveScan? {
+                val context = appContext ?: return null
+                val adapter = DjiPermissions.bluetoothAdapter(context) ?: return null
+                val scanner = adapter.bluetoothLeScanner ?: return null
+                val androidCallback = object : ScanCallback() {
+                    override fun onScanResult(callbackType: Int, result: ScanResult) {
+                        toDiscoveredCamera(result)?.let(callback::onDiscovered)
+                    }
+
+                    override fun onBatchScanResults(results: List<ScanResult>) {
+                        results.mapNotNull(::toDiscoveredCamera).forEach(callback::onDiscovered)
+                    }
+
+                    override fun onScanFailed(errorCode: Int) {
+                        callback.onScanFailed(errorCode)
+                    }
+                }
+                val settings = ScanSettings.Builder()
+                    .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                    .build()
+                scanner.startScan(null, settings, androidCallback)
+                return DjiActiveScan { scanner.stopScan(androidCallback) }
+            }
+
+            override fun registerBluetoothOffReceiver(onBluetoothOff: () -> Unit) {
+                val context = appContext ?: return
+                onBluetoothOffCallback = onBluetoothOff
+                if (receiverRegistered) return
+                receiverRegistered = true
+                val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    context.registerReceiver(bluetoothStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+                } else {
+                    @Suppress("UnspecifiedRegisterReceiverFlag")
+                    context.registerReceiver(bluetoothStateReceiver, filter)
+                }
+            }
+
+            override fun unregisterBluetoothOffReceiver() {
+                onBluetoothOffCallback = null
+                if (!receiverRegistered) return
+                receiverRegistered = false
+                try {
+                    appContext?.unregisterReceiver(bluetoothStateReceiver)
+                } catch (_: IllegalArgumentException) {
+                    // Already unregistered.
+                }
+            }
+        },
+        scheduler = scheduler,
+        postMain = { task -> mainHandler.post(task) },
+        log = { line -> Log.w(TAG, line) },
+    )
+
+    val state: StateFlow<DjiScannerState> = controller.state
+
+    fun startScanning(context: Context) {
+        appContext = context.applicationContext
+        controller.startScanning()
+    }
+
+    fun markPermissionRequired() {
+        controller.markPermissionRequired()
+    }
+
+    fun stopScanning(timedOut: Boolean = false) {
+        controller.stopScanning(timedOut = timedOut)
+    }
 
     @SuppressLint("MissingPermission")
-    private fun handleScanResult(result: ScanResult) {
-        if (activeCallback == null) return
-        val record = result.scanRecord ?: return
-        val manufacturerData = extractDjiManufacturerData(record.manufacturerSpecificData) ?: return
-        val address = result.device?.address ?: return
+    private fun toDiscoveredCamera(result: ScanResult): DjiDiscoveredCamera? {
+        val record = result.scanRecord ?: return null
+        val manufacturerData = extractDjiManufacturerData(record.manufacturerSpecificData) ?: return null
+        val address = result.device?.address ?: return null
         val peripheralId = try {
             DjiPeripheralId.fromMacAddress(address)
         } catch (_: IllegalArgumentException) {
-            return
+            return null
         }
         val model = djiModelFromManufacturerData(manufacturerData)
         val advertisedName = record.deviceName?.takeIf { it.isNotBlank() }
@@ -169,17 +321,12 @@ object DjiBleScanner {
         } catch (_: SecurityException) {
             null
         }
-        val existing = discovered[address]
-        val updated = DjiDiscoveredCamera(
+        return DjiDiscoveredCamera(
             address = address,
             peripheralId = peripheralId,
-            name = deviceName ?: existing?.name,
-            model = if (model != SettingsDjiDeviceModel.UNKNOWN) model else (existing?.model ?: model),
+            name = deviceName,
+            model = model,
         )
-        if (existing != updated) {
-            discovered[address] = updated
-            mutableState.value = mutableState.value.copy(devices = discovered.values.toList())
-        }
     }
 
     private fun extractDjiManufacturerData(sparse: android.util.SparseArray<ByteArray>?): ByteArray? {
@@ -193,27 +340,5 @@ object DjiBleScanner {
             }
         }
         return null
-    }
-
-    private fun registerReceiver(context: Context) {
-        if (receiverRegistered) return
-        receiverRegistered = true
-        val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            context.registerReceiver(bluetoothStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-        } else {
-            @Suppress("UnspecifiedRegisterReceiverFlag")
-            context.registerReceiver(bluetoothStateReceiver, filter)
-        }
-    }
-
-    private fun unregisterReceiver() {
-        if (!receiverRegistered) return
-        receiverRegistered = false
-        try {
-            appContext?.unregisterReceiver(bluetoothStateReceiver)
-        } catch (_: IllegalArgumentException) {
-            // Already unregistered.
-        }
     }
 }

@@ -105,6 +105,7 @@ class SettingsStore(private val file: File, private val secrets: SecretStore) {
             when {
                 includeSecrets -> resolveOrPublicPart(value)
                 kind == CredentialKind.WHOLE -> ""
+                kind == CredentialKind.URL_OR_WHOLE -> if ("://" in value) StreamUrlSecrets.publicPart(value) else ""
                 kind == CredentialKind.URL || SecretRef.findAll(value).isNotEmpty() -> withoutSecrets(value)
                 else -> value
             }
@@ -155,6 +156,13 @@ class SettingsStore(private val file: File, private val secrets: SecretStore) {
             when {
                 value.isEmpty() || SecretRef.findAll(value).isNotEmpty() -> value
                 kind == CredentialKind.WHOLE -> store(value)
+                kind == CredentialKind.URL_OR_WHOLE -> {
+                    if (StreamUrls.validateRtmp(value) == null) {
+                        StreamUrlSecrets.protect(value, ::store)
+                    } else {
+                        store(value)
+                    }
+                }
                 kind == CredentialKind.URL -> StreamUrlSecrets.protect(value, ::store)
                 else -> value
             }

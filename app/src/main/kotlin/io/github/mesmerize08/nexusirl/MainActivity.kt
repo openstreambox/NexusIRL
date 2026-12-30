@@ -204,6 +204,7 @@ class MainActivity : ComponentActivity() {
         StreamController.ensureQuickButtons(this)
         StreamController.ensureBitratePresets(this)
         StreamController.setUiVisible(this, true)
+        DjiController.onAppForeground(this)
     }
 
     override fun onStop() {

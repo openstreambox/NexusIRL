@@ -150,4 +150,22 @@ class SettingsDjiDeviceTest {
         assertTrue(SettingsDjiDeviceModel.OSMO_POCKET_4_PRO.hasFps())
         assertFalse(SettingsDjiDeviceModel.OSMO_ACTION_6.hasFps())
     }
+
+    @Test
+    fun validateRtmpRejectsBareKeyAndSchemelessHostAndAcceptsValidRtmpAndRtmps() {
+        assertNull(StreamUrls.validateRtmp("rtmp://live.example.com/app/stream-key"))
+        assertNull(StreamUrls.validateRtmp("rtmps://live.example.com:1936/app/stream-key"))
+        assertNull(StreamUrls.validateRtmp("RTMP://192.168.43.1:1935/live/key"))
+
+        assertTrue(StreamUrls.validateRtmp("bare-stream-key") != null)
+        assertTrue(StreamUrls.validateRtmp("live.example.com/live/stream-key") != null)
+        assertTrue(StreamUrls.validateRtmp("rtmp://live.example.com") != null)
+        assertTrue(StreamUrls.validateRtmp("rtmp://live.example.com/") != null)
+        assertTrue(StreamUrls.validateRtmp("rtmp:///live/key") != null)
+        assertTrue(StreamUrls.validateRtmp("http://live.example.com/live/key") != null)
+        assertTrue(StreamUrls.validateRtmp("srt://live.example.com:4000") != null)
+        assertTrue(StreamUrls.validateRtmp("rtmp://live.example.com:99999/live/key") != null)
+        assertTrue(StreamUrls.validateRtmp("rtmp://live.example.com/live/key with space") != null)
+        assertTrue(StreamUrls.validateRtmp("") != null)
+    }
 }

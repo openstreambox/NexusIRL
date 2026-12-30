@@ -108,10 +108,18 @@ class AndroidDjiBleTransport(private val context: Context, private val mainHandl
             }
 
             override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+                val cccdUuid = UUID.fromString(DjiDevice.CCCD_UUID)
                 val chars = gatt.services.orEmpty()
                     .flatMap { it.characteristics.orEmpty() }
-                    .map { it.uuid.toString() }
-                    .toSet()
+                    .map { characteristic ->
+                        val props = characteristic.properties
+                        DjiGattCharacteristicInfo(
+                            uuid = characteristic.uuid.toString(),
+                            supportsNotify = (props and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0,
+                            supportsIndicate = (props and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0,
+                            hasCccd = characteristic.getDescriptor(cccdUuid) != null,
+                        )
+                    }
                 callback.onServicesDiscovered(status, chars)
             }
 

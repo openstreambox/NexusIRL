@@ -181,6 +181,7 @@ object IngestController {
             onToast = ChatController::showToast,
             onNotify = ::notifyMicsThenPipelines,
             onLogWarning = { message -> Log.w(TAG, message) },
+            onServerListening = DjiController::onRtmpServerListening,
             onPublishStarted = DjiController::markDjiIsStreamingIfNeeded,
             onPublishStopped = DjiController::onRtmpStreamDisconnected,
         )

@@ -5,14 +5,19 @@ import android.os.Build
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextClearance
+import androidx.compose.ui.test.performTextInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import io.github.mesmerize08.nexusirl.dji.DjiPermissions
 import io.github.mesmerize08.nexusirl.settings.DjiPeripheralId
 import io.github.mesmerize08.nexusirl.settings.QuickButtonType
 import io.github.mesmerize08.nexusirl.settings.SettingsDjiDevice
@@ -130,12 +135,58 @@ class DjiDevicesUiTest {
         back()
         compose.waitForIdle()
 
-        // 3. Open Create -> Select device -> scanner handles emulator without BLE or missing permission cleanly.
+        // 3. Open Android OA4: verify custom RTMP URL validation rejects a bare key and accepts rtmp://.
+        compose.onNodeWithText("Android OA4").performClick()
+        compose.waitForIdle()
+        compose.onAllNodes(hasText("Show")).fetchSemanticsNodes().let { nodes ->
+            if (nodes.isNotEmpty()) {
+                compose.onAllNodes(hasText("Show"))[0].performScrollTo().performClick()
+                compose.waitForIdle()
+            }
+        }
+        compose.onNode(hasText("URL") and hasSetTextAction()).performScrollTo().performTextClearance()
+        compose.onNode(hasText("URL") and hasSetTextAction()).performTextInput("bare-secret-key")
+        compose.waitForIdle()
+        compose.onNodeWithText("Enter a valid rtmp:// or rtmps:// URL", substring = true).performScrollTo().assertExists()
+        compose.onNode(hasText("URL") and hasSetTextAction()).performTextClearance()
+        compose.onNode(hasText("URL") and hasSetTextAction()).performTextInput("rtmp://example.com:1935/live/valid-key")
+        compose.waitForIdle()
+        compose.onAllNodes(hasText("Enter a valid rtmp:// or rtmps:// URL", substring = true)).assertCountEquals(0)
+        compose.onAllNodes(hasText("Save")).fetchSemanticsNodes().let { saveNodes ->
+            compose.onAllNodes(hasText("Save"))[saveNodes.lastIndex].performScrollTo().assertIsEnabled()
+        }
+        back()
+        compose.waitForIdle()
+
+        // 4. Open Create -> Select device -> assert actual hardware/permission scanner outcome (not just help text).
         compose.onNodeWithText("Create").performClick()
         compose.waitForIdle()
         compose.onNodeWithText("Select device").performClick()
         compose.waitForIdle()
-        compose.onNodeWithText("Make sure your DJI device is powered on", substring = true).performScrollTo().assertExists()
+        when {
+            !DjiPermissions.hasBleHardware(context) -> {
+                compose.onNodeWithText("Bluetooth Low Energy is not available", substring = true).assertExists()
+                compose.onAllNodes(hasText("Scanning for DJI cameras", substring = true)).assertCountEquals(0)
+            }
+            !DjiPermissions.hasScanPermissions(context) -> {
+                val expectedPrompt = if (DjiPermissions.requiresLocationForScan()) {
+                    "Location permission is needed"
+                } else {
+                    "Bluetooth permission is needed"
+                }
+                compose.onNodeWithText(expectedPrompt, substring = true).assertExists()
+                compose.onNodeWithText("Grant permission").assertExists()
+            }
+            !DjiPermissions.isBluetoothEnabled(context) -> {
+                compose.onNodeWithText("Bluetooth is turned off", substring = true).assertExists()
+            }
+            else -> {
+                compose.onNodeWithText("Scanning for DJI cameras", substring = true).assertExists()
+            }
+        }
+        if (!DjiPermissions.requiresLocationForScan()) {
+            compose.onAllNodes(hasText("Location permission is needed", substring = true)).assertCountEquals(0)
+        }
         back()
         compose.waitForIdle()
         back()
@@ -143,7 +194,7 @@ class DjiDevicesUiTest {
         back()
         waitForMainScreen()
 
-        // 4. Enable the DJI devices quick button and open its dialog.
+        // 5. Enable the DJI devices quick button and open its dialog.
         store.update { db ->
             db.copy(
                 quickButtons = db.quickButtons.map {

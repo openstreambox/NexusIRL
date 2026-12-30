@@ -38,10 +38,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.mesmerize08.nexusirl.R
 import io.github.mesmerize08.nexusirl.core.secrets.MissingSecretException
 import io.github.mesmerize08.nexusirl.dji.DjiBleScanner
 import io.github.mesmerize08.nexusirl.dji.DjiController
+import io.github.mesmerize08.nexusirl.dji.DjiDevice
 import io.github.mesmerize08.nexusirl.dji.DjiDeviceRuntimeStatus
 import io.github.mesmerize08.nexusirl.dji.DjiDeviceState
 import io.github.mesmerize08.nexusirl.dji.DjiDiscoveredCamera
@@ -64,6 +68,7 @@ import io.github.mesmerize08.nexusirl.settings.SettingsRtmpServer
 import io.github.mesmerize08.nexusirl.settings.SettingsStore
 import io.github.mesmerize08.nexusirl.settings.SettingsWiFi
 import io.github.mesmerize08.nexusirl.settings.StreamUrlSecrets
+import io.github.mesmerize08.nexusirl.settings.StreamUrls
 import java.util.UUID
 
 /** Upstream `formatDjiDeviceState`. */
@@ -462,9 +467,18 @@ private fun DjiDeviceEditorPage(
                 onUnlock = { unlockThen {} },
             )
         }
+        val wifiTooLong = DjiDevice.isWifiTooLong(wifiSsid.trim(), wifiPassword)
+        if (wifiTooLong) {
+            Text(
+                stringResource(R.string.dji_wifi_too_long),
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
         OutlinedButton(
             enabled = !device.isStarted &&
                 !wifiPasswordLocked &&
+                !wifiTooLong &&
                 (wifiSsid.trim() != device.wifiSsid || wifiPassword != savedWifiPassword),
             onClick = { saveWifiCredentials(wifiSsid.trim(), wifiPassword) },
         ) { Text(stringResource(R.string.save)) }
@@ -550,10 +564,26 @@ private fun DjiDeviceEditorPage(
                 val resolvedFixed = remember(device.serverRtmpUrl) {
                     device.serverRtmpUrl?.let { store.resolveOrPublicPart(it) }
                 }
+                val maskedFixedLabel = remember(device.serverRtmpUrl, resolvedFixed) {
+                    val stored = device.serverRtmpUrl
+                    when {
+                        stored == null || resolvedFixed == null -> ""
+                        "://" in stored -> StreamUrlSecrets.display(resolvedFixed)
+                        else -> "***"
+                    }
+                }
                 val allOptions = if (resolvedFixed != null && fixedOptions.none { it.first == resolvedFixed }) {
-                    fixedOptions + (resolvedFixed to StreamUrlSecrets.display(resolvedFixed))
+                    fixedOptions + (resolvedFixed to maskedFixedLabel)
                 } else {
                     fixedOptions
+                }
+                val effectiveServerUrl = resolvedFixed ?: remember(
+                    addressRefresh,
+                    rtmpServer.port,
+                    rtmpServer.streams,
+                    device.serverRtmpStreamId,
+                ) {
+                    DjiController.automaticServerRtmpUrl(context, store, device)
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.weight(1f)) {
@@ -567,6 +597,13 @@ private fun DjiDeviceEditorPage(
                         )
                     }
                     TextButton(onClick = { addressRefresh += 1 }) { Text(stringResource(R.string.rtmp_refresh_urls)) }
+                }
+                if (effectiveServerUrl != null && DjiDevice.isStartUrlTooLong(device.model, device.videoCodec, effectiveServerUrl)) {
+                    Text(
+                        stringResource(R.string.dji_rtmp_url_too_long),
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                 }
                 addressWarning?.let { warning ->
                     val warningRes = when (warning) {
@@ -599,6 +636,17 @@ private fun DjiDeviceEditorPage(
             }
             OutlinedButton(onClick = onOpenRtmpServer) { Text(stringResource(R.string.rtmp_server)) }
         } else {
+            val cleanedCustomUrl = StreamUrls.clean(customRtmpUrl)
+            val customUrlError = if (cleanedCustomUrl.isNotEmpty()) StreamUrls.validateRtmp(cleanedCustomUrl) else null
+            val customUrlTooLong = cleanedCustomUrl.isNotEmpty() &&
+                customUrlError == null &&
+                DjiDevice.isStartUrlTooLong(device.model, device.videoCodec, cleanedCustomUrl)
+            val customUrlSupportingText = when {
+                customUrlLocked -> null
+                customUrlError != null -> stringResource(R.string.dji_custom_url_invalid, customUrlError)
+                customUrlTooLong -> stringResource(R.string.dji_rtmp_url_too_long)
+                else -> null
+            }
             key(device.customRtmpUrl) {
                 SecretTextField(
                     label = stringResource(R.string.dji_rtmp_url),
@@ -606,11 +654,16 @@ private fun DjiDeviceEditorPage(
                     onValueChange = { if (!device.isStarted && !customUrlLocked) customRtmpUrl = it.trim() },
                     locked = customUrlLocked,
                     onUnlock = { unlockThen {} },
+                    supportingText = customUrlSupportingText,
                 )
             }
             OutlinedButton(
-                enabled = !device.isStarted && !customUrlLocked && customRtmpUrl.trim() != savedCustomUrl,
-                onClick = { updateDevice { it.copy(customRtmpUrl = customRtmpUrl.trim()) } },
+                enabled = !device.isStarted &&
+                    !customUrlLocked &&
+                    customUrlError == null &&
+                    !customUrlTooLong &&
+                    cleanedCustomUrl != savedCustomUrl,
+                onClick = { updateDevice { it.copy(customRtmpUrl = cleanedCustomUrl) } },
             ) { Text(stringResource(R.string.save)) }
             if (device.customRtmpUrl.isEmpty()) {
                 Text(
@@ -686,8 +739,7 @@ private fun DjiDeviceEditorPage(
             Button(
                 enabled = hasBle && device.canStartLive(hasLocalServerAddress),
                 onClick = {
-                    val missing = DjiPermissions.connectPermissions().filter { !DjiPermissions.hasConnectPermissions(context) }
-                    if (missing.isNotEmpty()) {
+                    if (!DjiPermissions.hasConnectPermissions(context)) {
                         pendingStartAfterPermission = true
                         connectPermissionLauncher.launch(DjiPermissions.connectPermissions().toTypedArray())
                     } else {
@@ -713,30 +765,47 @@ private fun DjiDeviceEditorPage(
 @Composable
 private fun DjiScannerPage(onPicked: (DjiDiscoveredCamera) -> Unit, onBack: () -> Unit) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scannerState by DjiBleScanner.state.collectAsState()
     val hasBle = remember { DjiPermissions.hasBleHardware(context) }
+    val needsLocationHint = remember { DjiPermissions.requiresLocationForScan() }
     var permissionRequested by remember { mutableStateOf(false) }
 
     val scanPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) {
-        DjiBleScanner.startScanning(context)
-    }
-
-    LaunchedEffect(Unit) {
-        if (!hasBle) {
-            return@LaunchedEffect
-        }
-        if (!DjiPermissions.hasScanPermissions(context)) {
-            permissionRequested = true
-            scanPermissionLauncher.launch(DjiPermissions.scanPermissions().toTypedArray())
-        } else {
+        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
             DjiBleScanner.startScanning(context)
         }
     }
 
-    DisposableEffect(Unit) {
-        onDispose { DjiBleScanner.stopScanning() }
+    DisposableEffect(lifecycleOwner, hasBle) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> {
+                    if (!hasBle) return@LifecycleEventObserver
+                    if (!DjiPermissions.hasScanPermissions(context)) {
+                        if (!permissionRequested) {
+                            permissionRequested = true
+                            scanPermissionLauncher.launch(DjiPermissions.scanPermissions().toTypedArray())
+                        } else {
+                            DjiBleScanner.markPermissionRequired()
+                        }
+                    } else {
+                        DjiBleScanner.startScanning(context)
+                    }
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    DjiBleScanner.stopScanning()
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            DjiBleScanner.stopScanning()
+        }
     }
 
     Page(title = stringResource(R.string.dji_device), onBack = onBack) {
@@ -746,7 +815,15 @@ private fun DjiScannerPage(onPicked: (DjiDiscoveredCamera) -> Unit, onBack: () -
             }
             scannerState.status == DjiScannerStatus.PERMISSION_REQUIRED ||
                 (permissionRequested && !DjiPermissions.hasScanPermissions(context)) -> {
-                Text(stringResource(R.string.dji_bluetooth_permission_required))
+                Text(
+                    stringResource(
+                        if (needsLocationHint) {
+                            R.string.dji_location_permission_required
+                        } else {
+                            R.string.dji_bluetooth_permission_required
+                        },
+                    ),
+                )
                 OutlinedButton(
                     onClick = { scanPermissionLauncher.launch(DjiPermissions.scanPermissions().toTypedArray()) },
                 ) { Text(stringResource(R.string.dji_grant_bluetooth_permission)) }

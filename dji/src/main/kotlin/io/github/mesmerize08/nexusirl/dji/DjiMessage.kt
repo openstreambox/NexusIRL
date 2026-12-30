@@ -9,8 +9,9 @@ private const val FIRST_BYTE = 0x55
 private const val VERSION = 0x04
 private const val HEADER_SIZE = 4
 private const val MIN_MESSAGE_LENGTH = 13
+private const val MAX_MESSAGE_LENGTH = 255
 
-/** Thrown when decoding a malformed or corrupt DJI frame. */
+/** Thrown when encoding or decoding an invalid, oversized or corrupt DJI frame. */
 class DjiMessageException(message: String) : Exception(message)
 
 /**
@@ -45,16 +46,22 @@ fun djiCrc16(data: ByteArray, length: Int = data.size): Int {
 
 fun djiPackString(value: String): ByteArray {
     val bytes = value.toByteArray(Charsets.UTF_8)
+    if (bytes.size > 0xFF) {
+        throw DjiMessageException("String exceeds maximum 255 bytes")
+    }
     val result = ByteArray(1 + bytes.size)
-    result[0] = (bytes.size and 0xFF).toByte()
+    result[0] = bytes.size.toByte()
     bytes.copyInto(result, destinationOffset = 1)
     return result
 }
 
 fun djiPackUrl(url: String): ByteArray {
     val bytes = url.toByteArray(Charsets.UTF_8)
+    if (bytes.size > 0xFF) {
+        throw DjiMessageException("URL exceeds maximum 255 bytes")
+    }
     val result = ByteArray(2 + bytes.size)
-    result[0] = (bytes.size and 0xFF).toByte()
+    result[0] = bytes.size.toByte()
     result[1] = 0
     bytes.copyInto(result, destinationOffset = 2)
     return result
@@ -62,10 +69,17 @@ fun djiPackUrl(url: String): ByteArray {
 
 /** One framed DJI DUML message over BLE (FFF5 outbound, FFF4 inbound). */
 class DjiMessage(val target: Int, val id: Int, val type: Int, val payload: ByteArray) {
+    val encodedLength: Int
+        get() = MIN_MESSAGE_LENGTH + payload.size
+
     fun encode(): ByteArray {
-        val writer = ByteWriter(MIN_MESSAGE_LENGTH + payload.size)
+        val totalLength = encodedLength
+        if (totalLength > MAX_MESSAGE_LENGTH) {
+            throw DjiMessageException("DJI frame length $totalLength exceeds maximum $MAX_MESSAGE_LENGTH bytes")
+        }
+        val writer = ByteWriter(totalLength)
         writer.writeUInt8(FIRST_BYTE)
-        writer.writeUInt8((MIN_MESSAGE_LENGTH + payload.size) and 0xFF)
+        writer.writeUInt8(totalLength)
         writer.writeUInt8(VERSION)
         val header = writer.toByteArray()
         writer.writeUInt8(djiCrc8(header))
@@ -97,6 +111,10 @@ class DjiMessage(val target: Int, val id: Int, val type: Int, val payload: ByteA
         "DjiMessage(target=0x${target.toString(16)}, id=0x${id.toString(16)}, type=0x${type.toString(16)}, bytes=${payload.size})"
 
     companion object {
+        const val MIN_LENGTH = MIN_MESSAGE_LENGTH
+        const val MAX_LENGTH = MAX_MESSAGE_LENGTH
+        const val MAX_PAYLOAD_LENGTH = MAX_MESSAGE_LENGTH - MIN_MESSAGE_LENGTH
+
         fun decode(data: ByteArray): DjiMessage {
             if (data.size < MIN_MESSAGE_LENGTH) {
                 throw DjiMessageException("Message too short")

@@ -29,6 +29,12 @@ interface DjiDeviceDelegate {
     fun onBatteryChanged(device: DjiDevice, batteryPercentage: Int?) {}
 }
 
+/** Reason a [DjiStartConfig] cannot be encoded into a valid DJI BLE frame (max 255 bytes). */
+enum class DjiStartConfigError {
+    WIFI_FRAME_TOO_LONG,
+    START_STREAM_FRAME_TOO_LONG,
+}
+
 /** Parameters needed to start a DJI camera live stream over BLE. */
 data class DjiStartConfig(
     val wifiSsid: String,
@@ -56,7 +62,7 @@ class DjiDevice(private val transport: DjiBleTransport, private val scheduler: D
     private var generation = 0L
     private var startStreamingTimer: DjiTimerHandle? = null
     private var stopStreamingTimer: DjiTimerHandle? = null
-    private val assembler = DjiFrameAssembler()
+    private val assemblers = HashMap<String, DjiFrameAssembler>()
 
     var state: DjiDeviceState = DjiDeviceState.IDLE
         private set
@@ -67,6 +73,12 @@ class DjiDevice(private val transport: DjiBleTransport, private val scheduler: D
     var delegate: DjiDeviceDelegate? = null
 
     fun startLiveStream(config: DjiStartConfig) {
+        val configError = validateStartConfig(config)
+        if (configError != null) {
+            log("dji-device: Refusing start for ${config.model.rawValue}: $configError")
+            reset()
+            return
+        }
         log("dji-device: Start live stream for ${config.model.rawValue}")
         this.config = config
         reset()
@@ -105,8 +117,9 @@ class DjiDevice(private val transport: DjiBleTransport, private val scheduler: D
                 )
             }
 
-            override fun onNotification(data: ByteArray) {
+            override fun onNotification(characteristicUuid: String, data: ByteArray) {
                 if (owner != generation) return
+                val assembler = assemblers.getOrPut(characteristicUuid) { DjiFrameAssembler() }
                 val messages = assembler.feed(data)
                 for (message in messages) {
                     handleMessage(message)
@@ -150,7 +163,7 @@ class DjiDevice(private val transport: DjiBleTransport, private val scheduler: D
         val oldConnection = connection
         connection = null
         readyForWrites = false
-        assembler.reset()
+        assemblers.clear()
         oldConnection?.disconnect()
         if (batteryPercentage != null) {
             batteryPercentage = null
@@ -331,35 +344,7 @@ class DjiDevice(private val transport: DjiBleTransport, private val scheduler: D
     }
 
     private fun sendStartStreaming(current: DjiStartConfig) {
-        val bitrateKbps = ((current.bitrate / 1000L) and 0xFFFFL).toInt()
-        val payload = when (current.model) {
-            SettingsDjiDeviceModel.OSMO_POCKET_4,
-            SettingsDjiDeviceModel.OSMO_POCKET_4_PRO,
-            -> DjiStartStreamingMessagePayload2(
-                rtmpUrl = current.rtmpUrl,
-                resolution = current.resolution,
-                fps = current.fps,
-                bitrateKbps = bitrateKbps,
-                codec = current.videoCodec.toDjiCodec(),
-                enhancedRtmp = current.videoCodec.toDjiEnhancedRtmp(),
-                middle = DjiStartStreamingMessagePayload2.OSMO_POCKET_4_MIDDLE,
-            ).encode()
-            SettingsDjiDeviceModel.OSMO_ACTION_6 -> DjiStartStreamingMessagePayload2(
-                rtmpUrl = current.rtmpUrl,
-                resolution = current.resolution,
-                fps = current.fps,
-                bitrateKbps = bitrateKbps,
-                codec = current.videoCodec.toDjiCodec(),
-                enhancedRtmp = current.videoCodec.toDjiEnhancedRtmp(),
-                middle = DjiStartStreamingMessagePayload2.OSMO_ACTION_6_MIDDLE,
-            ).encode()
-            else -> DjiStartStreamingMessagePayload(
-                rtmpUrl = current.rtmpUrl,
-                resolution = current.resolution,
-                fps = current.fps,
-                bitrateKbps = bitrateKbps,
-            ).encode()
-        }
+        val payload = buildStartStreamingPayload(current)
         setState(DjiDeviceState.STARTING_STREAM)
         writeMessage(
             DjiMessage(
@@ -447,5 +432,86 @@ class DjiDevice(private val transport: DjiBleTransport, private val scheduler: D
 
         private val ALREADY_PAIRED_PAYLOAD = byteArrayOf(0x00, 0x01)
         private val WIFI_OK_PAYLOAD = byteArrayOf(0x00, 0x00)
+
+        /**
+         * Verifies that the variable-length Wi-Fi setup and start-streaming frames fit within the
+         * 255-byte DJI DUML 1-byte length header. Returns null when valid.
+         */
+        fun validateStartConfig(config: DjiStartConfig): DjiStartConfigError? {
+            if (isWifiTooLong(config.wifiSsid, config.wifiPassword)) {
+                return DjiStartConfigError.WIFI_FRAME_TOO_LONG
+            }
+            val startSize = try {
+                DjiMessage.MIN_LENGTH + buildStartStreamingPayload(config).size
+            } catch (_: DjiMessageException) {
+                return DjiStartConfigError.START_STREAM_FRAME_TOO_LONG
+            }
+            if (startSize > DjiMessage.MAX_LENGTH) {
+                return DjiStartConfigError.START_STREAM_FRAME_TOO_LONG
+            }
+            return null
+        }
+
+        fun isWifiTooLong(wifiSsid: String, wifiPassword: String): Boolean {
+            val size = try {
+                DjiMessage.MIN_LENGTH + DjiSetupWifiMessagePayload(wifiSsid, wifiPassword).encode().size
+            } catch (_: DjiMessageException) {
+                return true
+            }
+            return size > DjiMessage.MAX_LENGTH
+        }
+
+        fun isStartUrlTooLong(model: SettingsDjiDeviceModel, videoCodec: SettingsDjiDeviceVideoCodec, rtmpUrl: String): Boolean {
+            val dummy = DjiStartConfig(
+                wifiSsid = "",
+                wifiPassword = "",
+                rtmpUrl = rtmpUrl,
+                resolution = SettingsDjiDeviceResolution.R1080P,
+                fps = 30,
+                bitrate = 6_000_000L,
+                videoCodec = videoCodec,
+                imageStabilization = SettingsDjiDeviceImageStabilization.OFF,
+                address = "",
+                model = model,
+            )
+            val size = try {
+                DjiMessage.MIN_LENGTH + buildStartStreamingPayload(dummy).size
+            } catch (_: DjiMessageException) {
+                return true
+            }
+            return size > DjiMessage.MAX_LENGTH
+        }
+
+        private fun buildStartStreamingPayload(current: DjiStartConfig): ByteArray {
+            val bitrateKbps = ((current.bitrate / 1000L) and 0xFFFFL).toInt()
+            return when (current.model) {
+                SettingsDjiDeviceModel.OSMO_POCKET_4,
+                SettingsDjiDeviceModel.OSMO_POCKET_4_PRO,
+                -> DjiStartStreamingMessagePayload2(
+                    rtmpUrl = current.rtmpUrl,
+                    resolution = current.resolution,
+                    fps = current.fps,
+                    bitrateKbps = bitrateKbps,
+                    codec = current.videoCodec.toDjiCodec(),
+                    enhancedRtmp = current.videoCodec.toDjiEnhancedRtmp(),
+                    middle = DjiStartStreamingMessagePayload2.OSMO_POCKET_4_MIDDLE,
+                ).encode()
+                SettingsDjiDeviceModel.OSMO_ACTION_6 -> DjiStartStreamingMessagePayload2(
+                    rtmpUrl = current.rtmpUrl,
+                    resolution = current.resolution,
+                    fps = current.fps,
+                    bitrateKbps = bitrateKbps,
+                    codec = current.videoCodec.toDjiCodec(),
+                    enhancedRtmp = current.videoCodec.toDjiEnhancedRtmp(),
+                    middle = DjiStartStreamingMessagePayload2.OSMO_ACTION_6_MIDDLE,
+                ).encode()
+                else -> DjiStartStreamingMessagePayload(
+                    rtmpUrl = current.rtmpUrl,
+                    resolution = current.resolution,
+                    fps = current.fps,
+                    bitrateKbps = bitrateKbps,
+                ).encode()
+            }
+        }
     }
 }

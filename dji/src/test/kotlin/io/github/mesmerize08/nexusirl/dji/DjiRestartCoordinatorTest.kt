@@ -18,6 +18,10 @@ class DjiRestartCoordinatorTest {
         initialDevices: List<SettingsDjiDevice>,
         val camera: FakeDjiCamera = FakeDjiCamera(),
         var resolvedUrl: String? = "rtmp://192.168.43.1:1935/live/key",
+        var resolvedWifiPassword: String = "pass",
+        var prerequisite: (SettingsDjiDevice) -> DjiStartPrerequisite = { DjiStartPrerequisite.READY },
+        transportOverride: DjiBleTransport? = null,
+        urlResolver: ((SettingsDjiDevice) -> String?)? = null,
     ) {
         val scheduler = FakeDjiScheduler()
         var devices = initialDevices.toMutableList()
@@ -25,15 +29,18 @@ class DjiRestartCoordinatorTest {
         var runtime: Map<UUID, DjiDeviceRuntimeStatus> = emptyMap()
 
         val coordinator = DjiStreamCoordinator(
-            transport = camera.transport,
+            transport = transportOverride ?: camera.transport,
             scheduler = scheduler,
             devicesProvider = { devices.toList() },
-            resolveStartInputs = { DjiStreamCoordinator.ResolvedInputs("pass", resolvedUrl) },
+            resolveStartInputs = { device ->
+                DjiStreamCoordinator.ResolvedInputs(resolvedWifiPassword, urlResolver?.invoke(device) ?: resolvedUrl)
+            },
             setDeviceStarted = { id, started ->
                 devices = devices.map { if (it.id == id) it.copy(isStarted = started) else it }.toMutableList()
             },
             onToast = { toasts += it },
             onRuntimeChanged = { runtime = it },
+            checkStartPrerequisite = { device -> prerequisite(device) },
         )
     }
 
@@ -109,9 +116,14 @@ class DjiRestartCoordinatorTest {
         h.coordinator.startDevice(d1.id)
         assertEquals(DjiDeviceState.STREAMING, h.runtime[d1.id]?.state)
         assertTrue(h.toasts.any { "streaming to custom URL" in it })
+        assertEquals(0, h.scheduler.pendingCount, "synchronous custom success must leave no armed watchdog timer")
 
         h.scheduler.advanceMillis(120_000L)
         assertEquals(1, h.camera.connectCount)
+        assertFalse(
+            h.toasts.any { "Failed to start live stream" in it },
+            "synchronous custom success must not emit a delayed error toast: ${h.toasts}",
+        )
     }
 
     @Test
@@ -168,5 +180,285 @@ class DjiRestartCoordinatorTest {
         assertEquals("OA4\uD83E\uDEAB10%", low.text)
         assertFalse(low.ok)
         assertEquals(listOf("OA4\uD83E\uDEAB10%"), low.lowBatteryEntries)
+    }
+
+    @Test
+    fun reconcileAfterImportStopsRemovedStoppedForeignAndChangedSessionsWithoutProbingWhenIneligible() {
+        val camStopped = FakeDjiCamera()
+        val camForeign = FakeDjiCamera()
+        val camChanged = FakeDjiCamera()
+        val camUnchanged = FakeDjiCamera()
+        val macStopped = DjiPeripheralId.fromMacAddress("11:22:33:44:55:01")
+        val macForeign = DjiPeripheralId.fromMacAddress("11:22:33:44:55:02")
+        val macChanged = DjiPeripheralId.fromMacAddress("11:22:33:44:55:03")
+        val macUnchanged = DjiPeripheralId.fromMacAddress("11:22:33:44:55:04")
+        val byMac = mapOf(
+            "11:22:33:44:55:01" to camStopped,
+            "11:22:33:44:55:02" to camForeign,
+            "11:22:33:44:55:03" to camChanged,
+            "11:22:33:44:55:04" to camUnchanged,
+        )
+        val dStopped =
+            SettingsDjiDevice(
+                name = "Stopped",
+                bluetoothPeripheralId = macStopped,
+                wifiSsid = "W",
+                serverRtmpStreamId = streamId,
+                isStarted = true,
+            )
+        val dForeign =
+            SettingsDjiDevice(
+                name = "Foreign",
+                bluetoothPeripheralId = macForeign,
+                wifiSsid = "W",
+                serverRtmpStreamId = streamId,
+                isStarted = true,
+            )
+        val dChanged =
+            SettingsDjiDevice(
+                name = "Changed",
+                bluetoothPeripheralId = macChanged,
+                wifiSsid = "W",
+                serverRtmpStreamId = streamId,
+                isStarted = true,
+                bitrate = 6_000_000L,
+            )
+        val dUnchanged =
+            SettingsDjiDevice(
+                name = "Unchanged",
+                bluetoothPeripheralId = macUnchanged,
+                wifiSsid = "W",
+                serverRtmpStreamId = streamId,
+                isStarted = true,
+            )
+
+        val h = Harness(
+            initialDevices = listOf(dStopped, dForeign, dChanged, dUnchanged),
+            transportOverride = DjiBleTransport { addr, cb -> byMac.getValue(addr).transport.create(addr, cb) },
+        )
+        h.coordinator.autoStartDevices()
+        assertEquals(DjiDeviceState.STREAMING, h.runtime[dStopped.id]?.state)
+        assertEquals(DjiDeviceState.STREAMING, h.runtime[dForeign.id]?.state)
+        assertEquals(DjiDeviceState.STREAMING, h.runtime[dChanged.id]?.state)
+        assertEquals(DjiDeviceState.STREAMING, h.runtime[dUnchanged.id]?.state)
+
+        // Import: same IDs, but dStopped is now stopped, dForeign now has an iOS UUID, dChanged has a new bitrate, dUnchanged unchanged.
+        h.devices = mutableListOf(
+            dStopped.copy(isStarted = false),
+            dForeign.copy(bluetoothPeripheralId = UUID.randomUUID()),
+            dChanged.copy(bitrate = 12_000_000L),
+            dUnchanged.copy(name = "Renamed Only"),
+        )
+        var probed = 0
+        h.coordinator.reconcileAfterSettingsImport(canAutoStart = {
+            probed += 1
+            true
+        })
+        assertEquals(1, probed, "changed eligible camera triggers canAutoStart once")
+        assertEquals(DjiDeviceState.IDLE, h.runtime[dStopped.id]?.state, "stopped device must be stopped on import")
+        assertEquals(1, camStopped.disconnectCount)
+        assertEquals(DjiDeviceState.IDLE, h.runtime[dForeign.id]?.state, "foreign UUID device must be stopped on import")
+        assertEquals(1, camForeign.disconnectCount)
+        assertEquals(2, camChanged.connectCount, "changed stream settings must stop and restart with new settings")
+        assertEquals(1, camChanged.disconnectCount)
+        assertEquals(1, camUnchanged.connectCount, "unchanged running camera must stay running undisturbed")
+        assertEquals(0, camUnchanged.disconnectCount)
+
+        // Empty import stops remaining cameras and NEVER calls canAutoStart (no Bluetooth probing).
+        h.devices = mutableListOf()
+        probed = 0
+        h.coordinator.reconcileAfterSettingsImport(canAutoStart = {
+            probed += 1
+            true
+        })
+        assertEquals(0, probed, "empty import must not probe Bluetooth")
+        assertEquals(2, camChanged.disconnectCount)
+        assertEquals(1, camUnchanged.disconnectCount)
+        assertFalse(h.coordinator.hasActiveOrSuspendedSessions())
+    }
+
+    @Test
+    fun rtmpServerResumingListeningRestartsStartedServerCameraWithoutPublisher() {
+        val streamId2 = UUID.fromString("22222222-3333-4444-5555-666666666666")
+        val cam1 = FakeDjiCamera()
+        val cam2 = FakeDjiCamera()
+        val mac1 = DjiPeripheralId.fromMacAddress("11:22:33:44:55:11")
+        val mac2 = DjiPeripheralId.fromMacAddress("11:22:33:44:55:22")
+        val d1 = SettingsDjiDevice(
+            name = "Cam 1",
+            bluetoothPeripheralId = mac1,
+            wifiSsid = "Hotspot",
+            serverRtmpStreamId = streamId,
+            autoRestartStream = true,
+        )
+        val d2 = SettingsDjiDevice(
+            name = "Cam 2",
+            bluetoothPeripheralId = mac2,
+            wifiSsid = "Hotspot",
+            serverRtmpStreamId = streamId2,
+            autoRestartStream = true,
+        )
+        val h = Harness(
+            initialDevices = listOf(d1, d2),
+            transportOverride = DjiBleTransport { addr, cb ->
+                (if (addr == "11:22:33:44:55:11") cam1 else cam2).transport.create(addr, cb)
+            },
+        )
+        h.coordinator.startDevice(d1.id)
+        h.coordinator.startDevice(d2.id)
+        // Both publish, cancelling their 45 s watchdogs.
+        h.coordinator.markDjiIsStreamingIfNeeded(streamId)
+        h.coordinator.markDjiIsStreamingIfNeeded(streamId2)
+        assertEquals(0, h.scheduler.pendingCount)
+
+        // App backgrounded (SERVER_STOP ignored), then foregrounded -> RTMP server resumes listening
+        // with streamId2 already connected and streamId missing its publisher.
+        h.coordinator.onRtmpServerListening(connectedStreamIds = setOf(streamId2))
+        h.scheduler.advanceMillis(4_999L)
+        assertEquals(1, cam1.connectCount)
+        h.scheduler.advanceMillis(1L)
+        assertEquals(2, cam1.connectCount, "missing publisher must get a normal 5 s restart when server resumes")
+        assertEquals(1, cam2.connectCount, "camera with active publisher must not be restarted")
+    }
+
+    @Test
+    fun suspendsRetriesWhileBluetoothOffPermissionMissingOrStreamDeletedAndResumesWhenRestored() {
+        val d1 = SettingsDjiDevice(
+            name = "Away Cam",
+            bluetoothPeripheralId = localPeripheral,
+            wifiSsid = "Hotspot",
+            serverRtmpStreamId = streamId,
+            autoRestartStream = true,
+        )
+        var currentPrereq = DjiStartPrerequisite.READY
+        val awayCamera = FakeDjiCamera(autoConnect = false, silent = true)
+        val h = Harness(
+            initialDevices = listOf(d1),
+            camera = awayCamera,
+            prerequisite = { currentPrereq },
+        )
+
+        // 1. Camera is away while prerequisites are READY: Moblin's 45 s periodic retry runs.
+        h.coordinator.startDevice(d1.id)
+        assertEquals(1, awayCamera.connectCount)
+        h.scheduler.advanceMillis(45_000L)
+        assertEquals(2, awayCamera.connectCount)
+
+        // 2. Bluetooth turns off: retries suspend (no 45 s loop, no extra connects or toasts over 5 minutes).
+        h.toasts.clear()
+        currentPrereq = DjiStartPrerequisite.BLUETOOTH_UNAVAILABLE
+        h.coordinator.onPrerequisitesChanged()
+        assertTrue(h.coordinator.isSuspended(d1.id))
+        assertEquals(0, h.scheduler.pendingCount)
+        h.scheduler.advanceMillis(300_000L)
+        assertEquals(2, awayCamera.connectCount)
+        assertTrue(h.toasts.isEmpty())
+
+        // 3. Bluetooth returns: resumes automatically.
+        currentPrereq = DjiStartPrerequisite.READY
+        h.coordinator.onPrerequisitesChanged()
+        assertFalse(h.coordinator.isSuspended(d1.id))
+        assertEquals(3, awayCamera.connectCount)
+
+        // 4. Permission revoked: suspends without looping; restored -> resumes.
+        currentPrereq = DjiStartPrerequisite.PERMISSION_MISSING
+        h.coordinator.onPrerequisitesChanged()
+        assertTrue(h.coordinator.isSuspended(d1.id))
+        assertEquals(0, h.scheduler.pendingCount)
+        h.scheduler.advanceMillis(180_000L)
+        assertEquals(3, awayCamera.connectCount)
+
+        currentPrereq = DjiStartPrerequisite.READY
+        h.coordinator.onPrerequisitesChanged()
+        assertEquals(4, awayCamera.connectCount)
+
+        // 5. Chosen RTMP stream deleted (even with resolvedUrl == null): suspends (no 3 s loop); restored -> resumes.
+        h.resolvedUrl = null
+        currentPrereq = DjiStartPrerequisite.TARGET_STREAM_MISSING
+        h.coordinator.onPrerequisitesChanged()
+        assertTrue(h.coordinator.isSuspended(d1.id))
+        assertEquals(0, h.scheduler.pendingCount)
+        h.scheduler.advanceMillis(60_000L)
+        assertEquals(4, awayCamera.connectCount)
+
+        h.resolvedUrl = "rtmp://192.168.43.1:1935/live/key"
+        currentPrereq = DjiStartPrerequisite.READY
+        h.coordinator.onPrerequisitesChanged()
+        assertEquals(5, awayCamera.connectCount)
+    }
+
+    @Test
+    fun oversizedRtmpUrlRefusedBeforeConnectingWithUserToast() {
+        val longUrl = "rtmp://ingest.example.com:1935/live/" + "x".repeat(92)
+        val d1 = SettingsDjiDevice(
+            name = "Action 6",
+            bluetoothPeripheralId = localPeripheral,
+            wifiSsid = "Hotspot",
+            rtmpUrlType = SettingsDjiDeviceUrlType.CUSTOM,
+            customRtmpUrl = longUrl,
+            model = SettingsDjiDeviceModel.OSMO_ACTION_6,
+        )
+        val h = Harness(listOf(d1), resolvedUrl = longUrl)
+        h.coordinator.startDevice(d1.id)
+
+        assertEquals(0, h.camera.connectCount, "must refuse oversized frame before connecting")
+        assertEquals(0, h.scheduler.pendingCount)
+        assertFalse(h.devices.single().isStarted)
+        assertTrue(h.toasts.any { "too long" in it.lowercase() }, "must tell user address is too long: ${h.toasts}")
+    }
+
+    @Test
+    fun twoConcurrentCamerasLosingOneLeavesSecondUntouched() {
+        val streamId2 = UUID.fromString("99999999-8888-7777-6666-555555555555")
+        val cam1 = FakeDjiCamera()
+        val cam2 = FakeDjiCamera()
+        val mac1 = DjiPeripheralId.fromMacAddress("11:22:33:44:55:A1")
+        val mac2 = DjiPeripheralId.fromMacAddress("11:22:33:44:55:A2")
+        val d1 = SettingsDjiDevice(
+            name = "Cam 1",
+            bluetoothPeripheralId = mac1,
+            wifiSsid = "Hotspot",
+            serverRtmpStreamId = streamId,
+            autoRestartStream = true,
+            model = SettingsDjiDeviceModel.OSMO_ACTION_4,
+        )
+        val d2 = SettingsDjiDevice(
+            name = "Cam 2",
+            bluetoothPeripheralId = mac2,
+            wifiSsid = "Hotspot",
+            serverRtmpStreamId = streamId2,
+            autoRestartStream = true,
+            model = SettingsDjiDeviceModel.OSMO_ACTION_5_PRO,
+        )
+        val h = Harness(
+            initialDevices = listOf(d1, d2),
+            transportOverride = DjiBleTransport { addr, cb ->
+                (if (addr == "11:22:33:44:55:A1") cam1 else cam2).transport.create(addr, cb)
+            },
+        )
+        h.coordinator.startDevice(d1.id)
+        h.coordinator.startDevice(d2.id)
+        assertEquals("Cam 1, Cam 2", h.coordinator.statusSummary().text)
+
+        h.coordinator.markDjiIsStreamingIfNeeded(streamId)
+        h.coordinator.markDjiIsStreamingIfNeeded(streamId2)
+        assertEquals(0, h.scheduler.pendingCount)
+
+        // Stream 1 drops: camera 1 restarts at 5 s and again at 45 s without publish; camera 2 stays untouched.
+        h.coordinator.onRtmpStreamDisconnected(streamId)
+        h.scheduler.advanceMillis(5_000L)
+        assertEquals(2, cam1.connectCount)
+        assertEquals(1, cam2.connectCount)
+        assertEquals(0, cam2.disconnectCount)
+        assertEquals(DjiDeviceState.STREAMING, h.runtime[d2.id]?.state)
+
+        h.scheduler.advanceMillis(45_000L)
+        assertEquals(3, cam1.connectCount)
+        assertEquals(1, cam2.connectCount)
+        assertEquals(0, cam2.disconnectCount)
+        assertEquals(DjiDeviceState.STREAMING, h.runtime[d2.id]?.state)
+
+        cam2.sendBatteryStatus(65)
+        assertEquals(65, h.runtime[d2.id]?.batteryPercentage)
     }
 }

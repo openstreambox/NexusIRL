@@ -23,19 +23,24 @@ object DjiPermissions {
         listOf(Manifest.permission.ACCESS_FINE_LOCATION)
     }
 
-    fun connectPermissions(sdkInt: Int = Build.VERSION_CODES.S): List<String> = if (sdkInt >= Build.VERSION_CODES.S) {
+    fun connectPermissions(sdkInt: Int = Build.VERSION.SDK_INT): List<String> = if (sdkInt >= Build.VERSION_CODES.S) {
         listOf(Manifest.permission.BLUETOOTH_CONNECT)
     } else {
         emptyList()
     }
 
-    fun hasScanPermissions(context: Context): Boolean = scanPermissions().all {
+    /** Android 10–11 require location permission to scan BLE advertisements; Android 12+ does not. */
+    fun requiresLocationForScan(sdkInt: Int = Build.VERSION.SDK_INT): Boolean = sdkInt < Build.VERSION_CODES.S
+
+    fun hasScanPermissions(context: Context, sdkInt: Int = Build.VERSION.SDK_INT): Boolean = hasPermissions(scanPermissions(sdkInt)) {
         context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED
     }
 
-    fun hasConnectPermissions(context: Context): Boolean = connectPermissions().all {
+    fun hasConnectPermissions(context: Context, sdkInt: Int = Build.VERSION.SDK_INT): Boolean = hasPermissions(connectPermissions(sdkInt)) {
         context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED
     }
+
+    internal fun hasPermissions(permissions: List<String>, isGranted: (String) -> Boolean): Boolean = permissions.all(isGranted)
 
     fun bluetoothAdapter(context: Context): BluetoothAdapter? = context.getSystemService(BluetoothManager::class.java)?.adapter
 

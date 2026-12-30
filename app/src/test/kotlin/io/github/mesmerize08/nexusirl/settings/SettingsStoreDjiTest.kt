@@ -87,4 +87,67 @@ class SettingsStoreDjiTest {
         assertEquals("rtmp://192.168.43.1:1935/live/server-secret-key", store.resolve(device.serverRtmpUrl!!))
         assertEquals("rtmp://custom.example:1935/live/custom-secret-key", store.resolve(device.customRtmpUrl))
     }
+
+    @Test
+    fun unparseableImportedDjiUrlsAreProtectedWholeAndNeverExportedOrLogged() {
+        val bareKey = "bare-dji-secret-key-111"
+        val hostPathKey = "live.example.com/app/schemeless-dji-secret-222"
+        val nonDjiSchemeless = "non-dji-plain-value-333"
+        val iosJson = """
+            {
+              "streams": [
+                {
+                  "name": "Regular",
+                  "url": "$nonDjiSchemeless"
+                }
+              ],
+              "djiDevices": {
+                "devices": [
+                  {
+                    "id": "22222222-2222-2222-2222-222222222222",
+                    "name": "OA4",
+                    "rtmpUrlType": "Custom",
+                    "customRtmpUrl": "$bareKey",
+                    "serverRtmpUrl": "$hostPathKey",
+                    "model": "osmoAction4"
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val file = File(directory, "settings-unparseable.json")
+        val store = SettingsStore(file, InMemorySecretStore())
+        store.import(iosJson)
+
+        val onDisk = file.readText()
+        assertFalse(bareKey in onDisk, "bare key must not be stored in plain text on disk: $onDisk")
+        assertFalse(hostPathKey in onDisk, "schemeless host/path must not be stored in plain text on disk: $onDisk")
+        assertFalse("schemeless-dji-secret-222" in onDisk, onDisk)
+
+        val exportedWithoutSecrets = store.exportJson(includeSecrets = false)
+        assertFalse(bareKey in exportedWithoutSecrets, exportedWithoutSecrets)
+        assertFalse(hostPathKey in exportedWithoutSecrets, exportedWithoutSecrets)
+        assertFalse("schemeless-dji-secret-222" in exportedWithoutSecrets, exportedWithoutSecrets)
+        assertFalse("{secret:" in exportedWithoutSecrets, exportedWithoutSecrets)
+        assertTrue("\"customRtmpUrl\":\"\"" in exportedWithoutSecrets, exportedWithoutSecrets)
+        assertTrue("\"serverRtmpUrl\":\"\"" in exportedWithoutSecrets, exportedWithoutSecrets)
+
+        val redactor = store.redactor()
+        val redactedLog = redactor.redact("dji custom=$bareKey server=$hostPathKey")
+        assertFalse(bareKey in redactedLog, redactedLog)
+        assertFalse(hostPathKey in redactedLog, redactedLog)
+
+        val exportedWithSecrets = store.exportJson(includeSecrets = true)
+        assertTrue(bareKey in exportedWithSecrets, exportedWithSecrets)
+        assertTrue(hostPathKey in exportedWithSecrets, exportedWithSecrets)
+
+        val device = store.current.djiDevices.devices.single()
+        assertEquals(bareKey, store.resolve(device.customRtmpUrl))
+        assertEquals(hostPathKey, store.resolve(device.serverRtmpUrl!!))
+
+        // Non-DJI URL handling stays unchanged.
+        assertEquals(nonDjiSchemeless, store.current.streams.single().url)
+        assertTrue(nonDjiSchemeless in onDisk)
+    }
 }
