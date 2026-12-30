@@ -4,9 +4,12 @@ import android.content.Context
 import android.media.AudioDeviceInfo
 import io.github.mesmerize08.nexusirl.ingest.IngestController
 import io.github.mesmerize08.nexusirl.ingest.IngestMicSelector
+import io.github.mesmerize08.nexusirl.ingest.NetworkMic
+import io.github.mesmerize08.nexusirl.ingest.NetworkMicOrder
 import io.github.mesmerize08.nexusirl.media.pipeline.Microphone
 import io.github.mesmerize08.nexusirl.media.pipeline.MicrophoneManager
 import io.github.mesmerize08.nexusirl.settings.Database
+import io.github.mesmerize08.nexusirl.settings.SettingsMics
 import io.github.mesmerize08.nexusirl.settings.SettingsScene
 import io.github.mesmerize08.nexusirl.settings.SettingsStore
 import kotlinx.coroutines.CoroutineScope
@@ -31,16 +34,22 @@ data class AppMic(
     override fun toString(): String = name
 }
 
+/** Higher than any hardware mic priority. */
+private const val NETWORK_MIC_BASE_PRIORITY = 10_000
+
+/** The [connected] network mics, ranked as Moblin does: see [NetworkMicOrder]. */
+internal fun networkAppMics(connected: List<NetworkMic>, settings: SettingsMics): List<AppMic> =
+    NetworkMicOrder.order(connected, NetworkMicOrder.savedIds(settings)).mapIndexed { index, mic ->
+        AppMic(id = mic.id, name = mic.name, ingestStreamId = mic.streamId, priority = NETWORK_MIC_BASE_PRIORITY - index)
+    }
+
 /**
- * The connected microphones (network mics at the top in Moblin's stream list order, then hardware
+ * The connected microphones (network mics at the top in Moblin's mic list order, then hardware
  * mics) and the one in use (upstream `ModelAudio` mic state), for the whole app: capture follows
  * it, and the mic picker, scenes (`overrideMic`/`micId`) and remote control show and change it,
  * also while not live. Call from the main thread.
  */
 object Microphones {
-    /** Higher than any hardware mic priority; earlier streams in Moblin's list rank higher. */
-    private const val NETWORK_MIC_BASE_PRIORITY = 10_000
-
     private var manager: MicrophoneManager? = null
     private var store: SettingsStore? = null
     private var hardwareMics: List<Microphone> = emptyList()
@@ -134,14 +143,7 @@ object Microphones {
     }
 
     private fun recompute(reason: IngestMicSelector.Reason, manualId: String? = null) {
-        val network = IngestController.networkMics().mapIndexed { index, mic ->
-            AppMic(
-                id = mic.id,
-                name = mic.name,
-                ingestStreamId = mic.streamId,
-                priority = NETWORK_MIC_BASE_PRIORITY - index,
-            )
-        }
+        val network = networkAppMics(IngestController.networkMics(), store?.current?.mics ?: SettingsMics())
         val hardware = hardwareMics.map { mic ->
             AppMic(id = mic.id, name = mic.name, device = mic.device, priority = hardwarePriority(mic.type))
         }

@@ -13,7 +13,7 @@ class IngestMicSelectorTest {
     private val car = FakeMic("7:Car", 20)
     private val usb = FakeMic("22:USB", 40)
 
-    // Moblin order: rtmpA is earlier in the configured stream list than rtmpB.
+    // rtmpA goes before rtmpB (NetworkMicOrder decides which one does).
     private val rtmpA = FakeMic("0B3B5C3E-6D5A-4D47-9D7B-6B7C1D8F2A11 0", 10_000, network = true)
     private val rtmpB = FakeMic("11111111-2222-3333-4444-555555555555 0", 9_999, network = true)
 
