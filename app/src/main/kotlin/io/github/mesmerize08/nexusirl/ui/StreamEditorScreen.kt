@@ -119,6 +119,7 @@ fun StreamEditorScreen(store: SettingsStore, streamId: UUID?, onDone: () -> Unit
     val urlValid = StreamUrlSecrets.isValid(url)
     val scheme = url.substringBefore("://", "").lowercase()
     val isSrt = scheme == "srt" || scheme == "srtla"
+    val isRtmp = scheme == "rtmp" || scheme == "rtmps"
     // Shown in place of the editor, so the unsaved edits stay.
     var showConnectionPriorities by remember(streamId) { mutableStateOf(false) }
     if (showConnectionPriorities && original != null) {
@@ -218,11 +219,12 @@ fun StreamEditorScreen(store: SettingsStore, streamId: UUID?, onDone: () -> Unit
         if (stream.codec == StreamCodec.H265_HEVC && !hevcSupported) {
             Text(stringResource(R.string.hevc_fallback_note), style = MaterialTheme.typography.bodySmall)
         }
+        val live = StreamController.status.collectAsState().value.active && stream.enabled
+        AdaptiveResolutionSection(stream, enabled = !live) { stream = it }
         HorizontalDivider()
         // Upstream StreamAudioSettingsView's codec picker; applies from the next go live, so,
         // as upstream, it cannot be changed for the stream that is live.
         Text(stringResource(R.string.audio), style = MaterialTheme.typography.titleMedium)
-        val live = StreamController.status.collectAsState().value.active && stream.enabled
         ChoiceField(
             stringResource(R.string.codec),
             stream.audioCodec,
@@ -261,6 +263,9 @@ fun StreamEditorScreen(store: SettingsStore, streamId: UUID?, onDone: () -> Unit
             } else {
                 OutlinedButton(onClick = { showConnectionPriorities = true }) { Text(stringResource(R.string.connection_priorities)) }
             }
+        }
+        if (isRtmp) {
+            RtmpAdaptiveBitrateSection(stream, enabled = !live) { stream = it }
         }
         ObsSettingsSection(stream, obsUrl, obsPassword, { stream = it }, { obsUrl = it }, { obsPassword = it })
         HorizontalDivider()

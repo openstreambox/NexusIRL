@@ -514,4 +514,9 @@
     <string name="status_rtmp_server">RTMP · %1$d</string>
     <string name="override_mic">Override microphone</string>
     <string name="override_mic_help">Automatically switch to this microphone (if connected) when switching to this scene.</string>
+    <string name="adaptive_resolution">Adaptive resolution</string>
+    <string name="adaptive_resolution_thresholds">Thresholds</string>
+    <string name="adaptive_resolution_help">Automatically lower resolution when the available bandwidth is low. Generally gives better image quality at low (&lt; 750 Kbps) bitrates.</string>
+    <string name="adaptive_resolution_obs_warning">Warning: OBS typically requires hardware decoding not to crash when enabled.</string>
+    <string name="rtmp">RTMP</string>
 </resources>

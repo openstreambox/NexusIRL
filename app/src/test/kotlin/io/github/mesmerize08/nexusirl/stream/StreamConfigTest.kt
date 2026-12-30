@@ -152,4 +152,32 @@ class StreamConfigTest {
             StreamConfig.from(stream("{}"), "srtla://h").connectionPriorities,
         )
     }
+
+    @Test
+    fun adaptiveResolutionAndRtmpAbrComeFromTheStream() {
+        val defaultConfig = StreamConfig.from(stream("{}"), "rtmp://h/app/k")
+        assertFalse(defaultConfig.video.adaptiveResolution)
+        assertEquals(1.0, defaultConfig.video.adaptiveResolutionThresholdsFactor)
+        assertTrue(defaultConfig.rtmpAdaptiveBitrateEnabled)
+        // Settings stored before the switch existed.
+        assertTrue(StreamConfig.from(stream("""{"rtmp":{}}"""), "rtmp://h/app/k").rtmpAdaptiveBitrateEnabled)
+
+        val enabled = StreamConfig.from(
+            stream(
+                """{"adaptiveEncoderResolution":true,"adaptiveEncoderResolutionThreashold":2.5,""" +
+                    """"rtmp":{"adaptiveBitrateEnabled":false}}""",
+            ),
+            "rtmp://h/app/k",
+        )
+        assertTrue(enabled.video.adaptiveResolution)
+        assertEquals(2.5, enabled.video.adaptiveResolutionThresholdsFactor)
+        assertFalse(enabled.rtmpAdaptiveBitrateEnabled)
+
+        // Clamped to upstream's 1..3 slider bounds.
+        val clamped = StreamConfig.from(
+            stream("""{"adaptiveEncoderResolution":true,"adaptiveEncoderResolutionThreashold":9.0}"""),
+            "srt://h:4000",
+        )
+        assertEquals(3.0, clamped.video.adaptiveResolutionThresholdsFactor)
+    }
 }

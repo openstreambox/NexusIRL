@@ -1,5 +1,6 @@
 package io.github.mesmerize08.nexusirl.media.pipeline
 
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -43,17 +44,22 @@ class HandoffTest {
     }
 
     @Test
-    fun startedWorkIsWaitedForPastTheTimeout() {
-        val ran = AtomicBoolean(false)
-        // The block must start within the timeout and outlast it; 20 ms was too short to start
-        // in while the whole build ran in parallel.
-        assertTrue(
-            Handoff.run(post, 500_000_000) {
-                Thread.sleep(800)
-                ran.set(true)
-            },
-        )
-        assertTrue(ran.get(), "a started block finishes before run returns")
+    fun workThatHangsIsNotWaitedForPastTheTimeout() {
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val ended = CountDownLatch(1)
+        val result = CompletableFuture.supplyAsync {
+            Handoff.run(post, 300_000_000) {
+                started.countDown()
+                release.await()
+                ended.countDown()
+            }
+        }
+        assertTrue(started.await(5, TimeUnit.SECONDS))
+        assertFalse(result.get(5, TimeUnit.SECONDS), "unfinished work must not be reported as done")
+        // It carries on; the caller posts what undoes it behind it.
+        release.countDown()
+        assertTrue(ended.await(5, TimeUnit.SECONDS))
     }
 
     @Test

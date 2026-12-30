@@ -70,7 +70,6 @@ import io.github.mesmerize08.nexusirl.remote.RemoteControlAssistantController
 import io.github.mesmerize08.nexusirl.remote.RemoteControlController
 import io.github.mesmerize08.nexusirl.settings.QuickButtonType
 import io.github.mesmerize08.nexusirl.stream.Microphones
-import io.github.mesmerize08.nexusirl.stream.StreamConfig
 import io.github.mesmerize08.nexusirl.stream.StreamController
 import io.github.mesmerize08.nexusirl.stream.ThermalState
 import io.github.mesmerize08.nexusirl.ui.AlertToastHost
@@ -154,9 +153,21 @@ class MainActivity : ComponentActivity() {
         }
         // Debug builds only: allow automated tests to start a stream or recording via an intent extra.
         if (BuildConfig.DEBUG) {
-            intent.getStringExtra(EXTRA_DEBUG_URL)?.let {
-                val video = DEFAULT_SETTINGS.copy(hevc = intent.getBooleanExtra(EXTRA_DEBUG_HEVC, false))
-                StreamController.goLive(this, StreamConfig(url = it, video = video, srtLatency = 2000))
+            io.github.mesmerize08.nexusirl.stream.DebugStreamArgs.parse(intent, DEFAULT_SETTINGS)?.let { config ->
+                StreamController.goLive(this, config)
+                if (intent.getBooleanExtra(io.github.mesmerize08.nexusirl.stream.DebugStreamArgs.EXTRA_AV_MARKER, false)) {
+                    lifecycleScope.launch {
+                        var lastFlash = false
+                        while (true) {
+                            val flash = (System.currentTimeMillis() % 4_000L) < 250L
+                            if (flash != lastFlash || flash) {
+                                lastFlash = flash
+                                StreamController.setDebugFlashOverlay(flash)
+                            }
+                            kotlinx.coroutines.delay(25)
+                        }
+                    }
+                }
             }
             if (intent.getBooleanExtra(EXTRA_DEBUG_RECORD, false)) {
                 StreamController.startRecording(this)

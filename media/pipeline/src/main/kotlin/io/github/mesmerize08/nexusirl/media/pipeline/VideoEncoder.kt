@@ -11,6 +11,7 @@ import io.github.mesmerize08.nexusirl.media.mux.ts.MpegTsVideoConfig
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /** How the encoder spends its bitrate (upstream `SettingsStreamRateControl`, minus ABR; see [VideoEncoderSettings.rateControl]). */
 enum class VideoRateControl { CBR, VBR }
@@ -37,6 +38,10 @@ data class VideoEncoderSettings(
     val rateControl: VideoRateControl = VideoRateControl.VBR,
     /** Holds frames back while the output is over 1.2x the bitrate ([DataRateLimiter]). */
     val limitDataRate: Boolean = false,
+    /** Automatically lower encoding resolution when bitrate drops (upstream `adaptiveResolution`). */
+    val adaptiveResolution: Boolean = false,
+    /** Scales adaptive resolution bitrate thresholds, 1.0..3.0 (upstream `adaptiveEncoderResolutionThreashold`). */
+    val adaptiveResolutionThresholdsFactor: Double = AdaptiveResolutionThresholds.DEFAULT_FACTOR,
 )
 
 /**
@@ -48,8 +53,19 @@ class VideoEncoder(private val settings: VideoEncoderSettings, private val sink:
 
     /** The encoder in use (hardware preferred), from [EncoderCapabilities]. */
     val info: VideoEncoderInfo? = EncoderCapabilities.best(mimeType)
-    private val codec: MediaCodec = info?.let { MediaCodec.createByCodecName(it.name) } ?: MediaCodec.createEncoderByType(mimeType)
+    private val codec: MediaCodec = (info?.let { MediaCodec.createByCodecName(it.name) } ?: MediaCodec.createEncoderByType(mimeType)).also {
+        ActiveResources.liveCodecs.incrementAndGet()
+    }
     val inputSurface: Surface
+    val width: Int
+        get() = settings.width
+    val height: Int
+        get() = settings.height
+
+    /** Optional GL-thread hook called before each frame is rendered into this encoder's surface. */
+    @Volatile
+    internal var onFrameTimestamp: ((Long) -> Unit)? = null
+
     private val outputThread: Thread
 
     @Volatile
@@ -117,15 +133,20 @@ class VideoEncoder(private val settings: VideoEncoderSettings, private val sink:
             // MediaFormat.KEY_MAX_B_FRAMES; encoders without B-frame support ignore it.
             setInteger("max-bframes", if (settings.bFrames) 1 else 0)
         }
-        try {
-            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            inputSurface = codec.createInputSurface()
-            codec.start()
-        } catch (e: Exception) {
-            // Hardware encoder instances are few: give this one back before reporting the failure.
-            codec.release()
-            throw e
-        }
+        inputSurface = configureAndStartCodec(
+            configure = { codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE) },
+            createSurface = { codec.createInputSurface().also { ActiveResources.liveInputSurfaces.incrementAndGet() } },
+            start = { codec.start() },
+            releaseSurface = {
+                it.release()
+                ActiveResources.liveInputSurfaces.decrementAndGet()
+            },
+            releaseCodec = {
+                codec.release()
+                ActiveResources.liveCodecs.decrementAndGet()
+            },
+            shutdownExecutor = { parameterExecutor.shutdownNow() },
+        )
         outputThread = Thread({ drain() }, "video-encoder").apply { start() }
     }
 
@@ -207,13 +228,14 @@ class VideoEncoder(private val settings: VideoEncoderSettings, private val sink:
                 if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
                     sink.setVideoConfig(parseConfig(data))
                 } else {
+                    val isSync = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
                     encodedFrames++
                     dataRateLimiter?.add(System.nanoTime(), appliedBitrate, info.size)
                     sink.writeVideo(
                         data,
                         MediaTime(info.presentationTimeUs, 1_000_000),
                         null,
-                        info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0,
+                        isSync,
                     )
                 }
             }
@@ -266,6 +288,42 @@ class VideoEncoder(private val settings: VideoEncoderSettings, private val sink:
             // Already stopped.
         }
         codec.release()
+        ActiveResources.liveCodecs.decrementAndGet()
         inputSurface.release()
+        ActiveResources.liveInputSurfaces.decrementAndGet()
+    }
+
+    /** Tracks live MediaCodec instances and input Surfaces across this process (for leak tests). */
+    internal object ActiveResources {
+        val liveCodecs = AtomicInteger(0)
+        val liveInputSurfaces = AtomicInteger(0)
+    }
+
+    internal companion object {
+        /**
+         * Configures, creates the input surface, and starts the codec, releasing the surface,
+         * codec, and parameter executor if any step throws.
+         */
+        fun <S> configureAndStartCodec(
+            configure: () -> Unit,
+            createSurface: () -> S,
+            start: () -> Unit,
+            releaseSurface: (S) -> Unit,
+            releaseCodec: () -> Unit,
+            shutdownExecutor: () -> Unit,
+        ): S {
+            var createdSurface: S? = null
+            try {
+                configure()
+                createdSurface = createSurface()
+                start()
+                return createdSurface
+            } catch (e: Exception) {
+                shutdownExecutor()
+                createdSurface?.let(releaseSurface)
+                releaseCodec()
+                throw e
+            }
+        }
     }
 }

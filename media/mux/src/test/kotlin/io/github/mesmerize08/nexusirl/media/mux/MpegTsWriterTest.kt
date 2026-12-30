@@ -249,4 +249,124 @@ class MpegTsWriterTest {
         assertTrue(demuxer.continuityErrors.isEmpty(), demuxer.continuityErrors.toString())
         assertEquals((2000.0 * 90000).toLong(), demuxer.pesPackets.first { it.pid == 256 }.pts)
     }
+
+    @Test
+    fun midStreamVideoConfigChangeKeepsContinuityAndUpdatesParameterSets() {
+        val capture = Capture()
+        val writer = MpegTsWriter({ data, audio -> capture.blocks.add(data to audio) }, adaptiveResolution = true)
+        writer.startRunning()
+        writer.setAudioConfig(MpegTsAudioConfig.aacLc(48000, 2))
+        writer.setVideoConfig(MpegTsVideoConfig.Avc(sps, pps))
+        val idr1 = byteArrayOf(0, 0, 0, 1, 0x65) + ByteArray(600) { 1 }
+        val pFrame = byteArrayOf(0, 0, 0, 1, 0x41) + ByteArray(400) { 2 }
+        writer.writeVideo(idr1, MediaTime.fromSeconds(1.0), null, true)
+        writer.writeVideo(pFrame, MediaTime.fromSeconds(1.033), null, false)
+
+        val sps2 = byteArrayOf(0x67, 0x42, 0x00, 0x1E, 0x99.toByte())
+        val pps2 = byteArrayOf(0x68, 0xCE.toByte(), 0x3C, 0x81.toByte())
+        val idr2 = byteArrayOf(0, 0, 0, 1, 0x65) + ByteArray(500) { 3 }
+        writer.setVideoConfig(MpegTsVideoConfig.Avc(sps2, pps2))
+        writer.writeVideo(idr2, MediaTime.fromSeconds(1.066), null, true)
+        // Flush delayed video frames (MpegTsWriter delays output by 2 frames).
+        writer.writeVideo(pFrame, MediaTime.fromSeconds(1.100), null, false)
+        writer.writeVideo(pFrame, MediaTime.fromSeconds(1.133), null, false)
+        writer.writeVideo(pFrame, MediaTime.fromSeconds(1.166), null, false)
+
+        val demuxer = TestTsDemuxer()
+        demuxer.feed(capture.all)
+        demuxer.finish()
+        assertTrue(demuxer.continuityErrors.isEmpty(), demuxer.continuityErrors.toString())
+        val videoPes = demuxer.pesPackets.filter { it.pid == 256 }
+        assertTrue(videoPes.size >= 3)
+        val nalsAfterSwitch = getNalUnits(videoPes[2].payload).map {
+            videoPes[2].payload.copyOfRange(it.dataOffset(), it.dataOffset() + it.dataLength)
+        }
+        assertTrue(nalsAfterSwitch.any { it.contentEquals(sps2) }, "Missing updated SPS before new key frame")
+        assertTrue(nalsAfterSwitch.any { it.contentEquals(pps2) }, "Missing updated PPS before new key frame")
+        // Non-sync frames within the 5 s post-switch window also carry updated SPS/PPS so a
+        // transport drop of the cutover IDR does not leave decoders parsing new slices with old SPS.
+        val nalsOnPFrame = getNalUnits(videoPes[3].payload).map {
+            videoPes[3].payload.copyOfRange(it.dataOffset(), it.dataOffset() + it.dataLength)
+        }
+        assertTrue(nalsOnPFrame.any { it.contentEquals(sps2) }, "Expected SPS repeated on P-frame right after switch")
+        assertTrue(nalsOnPFrame.any { it.contentEquals(pps2) }, "Expected PPS repeated on P-frame right after switch")
+
+        // Past the 5 s repeat window, non-sync frames return to normal (no repeated SPS/PPS).
+        writer.writeVideo(pFrame, MediaTime.fromSeconds(7.0), null, false)
+        writer.writeVideo(pFrame, MediaTime.fromSeconds(7.033), null, false)
+        writer.writeVideo(pFrame, MediaTime.fromSeconds(7.066), null, false)
+        writer.writeVideo(pFrame, MediaTime.fromSeconds(7.100), null, false)
+        val demuxer2 = TestTsDemuxer()
+        demuxer2.feed(capture.all)
+        demuxer2.finish()
+        val latePes = demuxer2.pesPackets.filter { it.pid == 256 }.last()
+        val lateNals = getNalUnits(latePes.payload).map {
+            latePes.payload.copyOfRange(it.dataOffset(), it.dataOffset() + it.dataLength)
+        }
+        assertTrue(lateNals.none { it.contentEquals(sps2) }, "Expected SPS repeat to stop after 5 s window")
+    }
+
+    /** Two seconds of pictures with [config] set again (as a copy) after the third; returns the bytes. */
+    private fun streamWithConfigAgain(config: () -> MpegTsVideoConfig, again: () -> MpegTsVideoConfig, adaptive: Boolean): ByteArray {
+        val capture = Capture()
+        val writer = MpegTsWriter({ data, audio -> capture.blocks.add(data to audio) }, adaptiveResolution = adaptive)
+        writer.startRunning()
+        writer.setAudioConfig(MpegTsAudioConfig.aacLc(48000, 2))
+        writer.setVideoConfig(config())
+        for (frame in 0 until 60) {
+            if (frame == 3) {
+                writer.setVideoConfig(again())
+            }
+            val isSync = frame % 30 == 0
+            val picture = byteArrayOf(0, 0, 0, 1, if (isSync) 0x65 else 0x41) + ByteArray(500) { frame.toByte() }
+            writer.writeVideo(picture, MediaTime.fromSeconds(1 + frame / 30.0), null, isSync)
+        }
+        return capture.all
+    }
+
+    @Test
+    fun sameParameterSetsAgainAreNotRepeated() {
+        val hevc = {
+            MpegTsVideoConfig.Hevc(byteArrayOf(0x40, 1, 2), byteArrayOf(0x42, 1, 3), byteArrayOf(0x44, 1, 4))
+        }
+        for (config in listOf({ MpegTsVideoConfig.Avc(sps.copyOf(), pps.copyOf()) }, hevc)) {
+            val adaptive = streamWithConfigAgain(config, config, adaptive = true)
+            // Without the feature the writer does what it always did.
+            assertEquals(videoPayloads(streamWithConfigAgain(config, config, adaptive = false)), videoPayloads(adaptive))
+            // A jump would look like a lost packet to the receiver.
+            val counters = adaptive.toList().chunked(188)
+                .filter { ((it[1].toInt() and 0x1F) shl 8) or (it[2].toInt() and 0xFF) == 256 }
+                .map { it[3].toInt() and 0x0F }
+            assertEquals(counters.indices.map { it and 0x0F }, counters)
+        }
+    }
+
+    private fun videoPayloads(stream: ByteArray): List<List<Byte>> {
+        val demuxer = TestTsDemuxer()
+        demuxer.feed(stream)
+        demuxer.finish()
+        return demuxer.pesPackets.filter { it.pid == 256 }.map { it.payload.toList() }
+    }
+
+    @Test
+    fun everyParameterSetCountsAsAChange() {
+        fun hevc(vps: Byte, sps: Byte, pps: Byte) =
+            MpegTsVideoConfig.Hevc(byteArrayOf(0x40, 1, vps), byteArrayOf(0x42, 1, sps), byteArrayOf(0x44, 1, pps))
+        val changes = listOf(
+            MpegTsVideoConfig.Avc(sps, pps) to MpegTsVideoConfig.Avc(sps + 1, pps),
+            MpegTsVideoConfig.Avc(sps, pps) to MpegTsVideoConfig.Avc(sps, pps + 1),
+            hevc(1, 1, 1) to hevc(2, 1, 1),
+            hevc(1, 1, 1) to hevc(1, 2, 1),
+            hevc(1, 1, 1) to hevc(1, 1, 2),
+        )
+        for ((first, second) in changes) {
+            fun nalUnits(adaptive: Boolean): Int {
+                val demuxer = TestTsDemuxer()
+                demuxer.feed(streamWithConfigAgain({ first }, { second }, adaptive))
+                demuxer.finish()
+                return demuxer.pesPackets.filter { it.pid == 256 }.sumOf { getNalUnits(it.payload).size }
+            }
+            assertTrue(nalUnits(adaptive = true) > nalUnits(adaptive = false), "no repeated parameter sets after $second")
+        }
+    }
 }

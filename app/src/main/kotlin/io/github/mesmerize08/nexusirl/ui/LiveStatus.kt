@@ -103,10 +103,12 @@ fun LiveStatusBar(status: StreamStatus) {
             }
         }
         if (status.active) {
+            val resolutionPrefix = if (status.videoResolution.isNotEmpty()) "${status.videoResolution} · " else ""
             Text(
                 String.format(
                     Locale.US,
-                    "%.1f Mbps%s · %d fps · RTT %d ms",
+                    "%s%.1f Mbps%s · %d fps · RTT %d ms",
+                    resolutionPrefix,
                     status.videoBitrateKbps / 1000.0,
                     // Upstream's "x3" when also streaming to more RTMP destinations.
                     if (status.destinations > 1) " x${status.destinations}" else "",

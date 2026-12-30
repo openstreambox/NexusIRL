@@ -6,6 +6,7 @@
 
 package io.github.mesmerize08.nexusirl.settings
 
+import io.github.mesmerize08.nexusirl.core.codable.SDouble
 import io.github.mesmerize08.nexusirl.core.codable.SFloat
 import io.github.mesmerize08.nexusirl.core.codable.SUuid
 import io.github.mesmerize08.nexusirl.core.codable.SwiftEnumSerializer
@@ -316,6 +317,9 @@ data class SettingsStream(
     val codec: StreamCodec = StreamCodec.H265_HEVC,
     val h264Profile: StreamH264Profile = StreamH264Profile.MAIN,
     val bFrames: Boolean = false,
+    val adaptiveEncoderResolution: Boolean = false,
+    @SerialName("adaptiveEncoderResolutionThreashold")
+    val adaptiveEncoderResolutionThreshold: SDouble = 1.0,
     val adaptiveBitrate: Boolean = true,
     val srt: SettingsStreamSrt = SettingsStreamSrt(),
     val rtmp: SettingsStreamRtmp = SettingsStreamRtmp(),

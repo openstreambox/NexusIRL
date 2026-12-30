@@ -1,5 +1,6 @@
 package io.github.mesmerize08.nexusirl.stream
 
+import io.github.mesmerize08.nexusirl.media.pipeline.AdaptiveResolutionThresholds
 import io.github.mesmerize08.nexusirl.media.pipeline.AudioEncoderFormat
 import io.github.mesmerize08.nexusirl.media.pipeline.VideoEncoderSettings
 import io.github.mesmerize08.nexusirl.media.pipeline.VideoRateControl
@@ -34,6 +35,8 @@ data class StreamConfig(
     val srtLatency: Int = 3000,
     /** Null when adaptive bitrate is off for SRT (upstream `adaptiveBitrate = nil`). */
     val srtAdaptiveBitrate: SrtAdaptiveBitrateChoice? = SrtAdaptiveBitrateChoice(false, AdaptiveBitrateSettings.FAST),
+    /** Upstream `stream.rtmp.adaptiveBitrateEnabled`. */
+    val rtmpAdaptiveBitrateEnabled: Boolean = true,
     /** More RTMP servers fed by the same encoders (only when [url] is RTMP, as upstream). */
     val rtmpDestinations: List<RtmpDestination> = emptyList(),
     /**
@@ -50,6 +53,8 @@ data class StreamConfig(
     val audioBitrate: Int = SharedAudio.DEFAULT_BITRATE,
     /** SRTLA path priorities when going live; changes while live are applied by the session. */
     val connectionPriorities: ConnectionPriorities = ConnectionPriorities(),
+    /** Debug-only override so emulator tests can exercise HEVC when no hardware HEVC encoder exists. */
+    val allowSoftwareHevc: Boolean = false,
 ) {
     /**
      * What to tell the streamer about the audio encoder actually running ([encoded], null when
@@ -131,9 +136,15 @@ data class StreamConfig(
                     // some encoders overshoot even in CBR. VBR is unlimited, as upstream.
                     rateControl = if (stream.rateControl == StreamRateControl.VBR) VideoRateControl.VBR else VideoRateControl.CBR,
                     limitDataRate = stream.rateControl != StreamRateControl.VBR,
+                    adaptiveResolution = stream.adaptiveEncoderResolution,
+                    adaptiveResolutionThresholdsFactor = stream.adaptiveEncoderResolutionThreshold.coerceIn(
+                        AdaptiveResolutionThresholds.MIN_FACTOR,
+                        AdaptiveResolutionThresholds.MAX_FACTOR,
+                    ),
                 ),
                 srtLatency = srt.latency,
                 srtAdaptiveBitrate = choice,
+                rtmpAdaptiveBitrateEnabled = stream.rtmp.adaptiveBitrateEnabled,
                 rtmpDestinations = rtmpDestinations,
                 limitAdaptiveBitrateByTransportBitrate = stream.rateControl != StreamRateControl.CBR,
                 audioFormat = when (stream.audioCodec) {

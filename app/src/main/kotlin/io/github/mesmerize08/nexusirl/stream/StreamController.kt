@@ -22,6 +22,7 @@ import io.github.mesmerize08.nexusirl.media.pipeline.CameraInfo
 import io.github.mesmerize08.nexusirl.media.pipeline.CameraSource
 import io.github.mesmerize08.nexusirl.media.pipeline.EffectSettings
 import io.github.mesmerize08.nexusirl.media.pipeline.EncoderCapabilities
+import io.github.mesmerize08.nexusirl.media.pipeline.EncoderCleanup
 import io.github.mesmerize08.nexusirl.media.pipeline.Mp4Recorder
 import io.github.mesmerize08.nexusirl.media.pipeline.SceneSwitchTransitionKind
 import io.github.mesmerize08.nexusirl.media.pipeline.TorchStrength
@@ -512,7 +513,7 @@ object StreamController {
             return null
         }
         // No HEVC encoder (common on low-end SoCs): fall back to H.264 (docs/PORT_PLAN.md §6).
-        val config = if (requested.video.hevc && !EncoderCapabilities.supportsHevc()) {
+        val config = if (requested.video.hevc && !requested.allowSoftwareHevc && !EncoderCapabilities.supportsHevc()) {
             requested.copy(video = requested.video.copy(hevc = false))
         } else {
             requested
@@ -595,10 +596,11 @@ object StreamController {
 
     /**
      * Whether [canvas] needs a new pipeline while queued work (a stop, a recording being finished)
-     * still uses the current one: replacing it then would stop it under that work.
+     * still uses the current one: replacing it then would stop it under that work. Also while an
+     * encoder that hung is still to be released, as no new one starts before that.
      */
-    private fun pipelineBusy(canvas: VideoEncoderSettings): Boolean =
-        pipeline != null && !pipelineMatches(canvas) && captureControl.pending > 0
+    private fun pipelineBusy(canvas: VideoEncoderSettings): Boolean = EncoderCleanup.shared.pending ||
+        (pipeline != null && !pipelineMatches(canvas) && captureControl.pending > 0)
 
     private const val STILL_STOPPING = "Still finishing the last stream or recording; try again in a moment"
 
@@ -1159,4 +1161,18 @@ object StreamController {
 
     private fun exposures(info: CameraInfo, video: VideoPipeline): List<Long> =
         CameraFactors.exposures(info.minExposureNs, info.maxExposureNs, 1_000_000_000L / video.settings.fps)
+
+    /** Debug-only full-frame white flash overlay for synchronized A/V marker measurements on the emulator. */
+    internal fun setDebugFlashOverlay(on: Boolean) {
+        val video = pipeline ?: return
+        if (!on) {
+            video.setOverlays(emptyList())
+            return
+        }
+        val bitmap = android.graphics.Bitmap.createBitmap(16, 16, android.graphics.Bitmap.Config.ARGB_8888)
+        bitmap.eraseColor(android.graphics.Color.WHITE)
+        val width = video.settings.width.toFloat()
+        val height = video.settings.height.toFloat()
+        video.setOverlays(listOf(io.github.mesmerize08.nexusirl.media.pipeline.Overlay("debug-av-marker", bitmap, 0f, 0f, width, height)))
+    }
 }

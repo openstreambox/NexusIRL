@@ -17,6 +17,8 @@ and versions follow [Semantic Versioning](https://semver.org) (0.x: anything may
   Cameras are never let in over mobile data, and its address is never shown. With several network
   microphones, the order of an imported Moblin microphone list decides; otherwise the newest stream
   comes first. A phone microphone that is busy after a network one is tried again every 3 seconds.
+- Adaptive video resolution (Streams → edit → Video → Adaptive resolution, off by default): lowers encoding resolution when the bitrate drops and steps back up after 3 seconds of recovery, while keeping local recordings at full size.
+- Adaptive bitrate for RTMP streams (following each stream's RTMP adaptive bitrate setting).
 - The desktop SRTLA receiver accepts `--bind ADDRESS`. Use `--bind 127.0.0.1` for local tests.
 - `moblin://` setup links can also set up remote control, after a separate confirmation.
 - Recordings are written to storage about once a second, so a crash, power loss or full disk costs
@@ -27,6 +29,8 @@ and versions follow [Semantic Versioning](https://semver.org) (0.x: anything may
 
 ### Fixed
 - The picture no longer falls behind the sound on a phone that misses frames.
+- Ending a stream or a recording no longer hangs when the video encoder does.
+- Additional destinations keep asking for a key frame until their picture starts, as the main one already did.
 - Stopping the remote control assistant no longer hangs when its streamer is closing the connection.
 - Ignore replies for old Moblink tunnels after switching or stopping a stream.
 
