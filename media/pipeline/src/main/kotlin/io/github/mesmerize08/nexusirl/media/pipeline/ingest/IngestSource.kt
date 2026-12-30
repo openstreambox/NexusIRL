@@ -51,6 +51,7 @@ class IngestSource(
     /** Channels of every [audioChunk]: the pipeline's channel count. */
     val outputChannels: Int,
     private val clock: HostClock = HostClock.system,
+    createVideoDecoder: (IngestVideoDecoder.Listener) -> IngestVideoDecoder = { IngestVideoDecoder(name, softwareDecoding, it) },
     private val onEnded: (reason: String) -> Unit,
 ) {
     private val latency = latencyNanos / 1e9
@@ -65,7 +66,7 @@ class IngestSource(
 
     // Video state, guarded by videoLock.
     private val videoLock = Any()
-    private val videoDecoder = IngestVideoDecoder(name, softwareDecoding, VideoListener())
+    private val videoDecoder = createVideoDecoder(VideoListener())
     private val jitter = IngestJitterBuffer()
     private val schedule = IngestDecodeSchedule()
     private val watchdog = IngestNoPictureWatchdog()
@@ -137,16 +138,17 @@ class IngestSource(
     val isEnded: Boolean get() = !isActive
 
     /**
-     * True while this source is active, has a video configuration, has a buffered key frame to
-     * start from (or already started decoding from one), and has received video within
-     * [VIDEO_STALE_NANOS]. Safe to query before the source has ever been shown on a surface.
+     * True while this source is active, has a video configuration, can decode what arrives from a
+     * key frame on without a gap, and has received video within [VIDEO_STALE_NANOS]. After a gap (a
+     * new config, a restarted decoder, an overflow while nothing took units) only a new key frame
+     * makes it true again. Safe to query before the source has ever been shown on a surface.
      */
     val hasUsableVideo: Boolean
         get() {
             if (!isActive) return false
             val now = clock.nanoTime()
             return synchronized(videoLock) {
-                isActive && videoAvailability.isAvailable(now, jitter.hasKeyFrame())
+                isActive && videoAvailability.isAvailable(now, jitter.isWaitingForKeyFrame)
             }
         }
 
@@ -345,7 +347,6 @@ class IngestSource(
         video.clear()
         inFlight.clear()
         watchdog.onRestart()
-        videoAvailability.onRestart()
         newestDecodedPtsNanos = null
         lastDecodedPtsNanos = null
         skipDecodedBeforeNanos = null
@@ -365,7 +366,6 @@ class IngestSource(
         video.clear()
         inFlight.clear()
         watchdog.onRestart()
-        videoAvailability.onRestart()
         newestDecodedPtsNanos = null
         lastDecodedPtsNanos = null
         skipDecodedBeforeNanos = jitter.oldestPtsNanos()
@@ -378,7 +378,6 @@ class IngestSource(
             val unit = jitter.takeDue(limitDtsNanos) ?: return
             inFlight.add(unit.ptsNanos)
             watchdog.onQueued(now)
-            if (unit.isKeyFrame) videoAvailability.onKeyFrameQueuedToDecoder()
             videoDecoder.queue(unit)
         }
     }

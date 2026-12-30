@@ -2,6 +2,7 @@ package io.github.mesmerize08.nexusirl.media.pipeline.ingest
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -123,6 +124,36 @@ class IngestJitterBufferTest {
         assertEquals(0, buffer.size)
         buffer.add(unit(true, 2))
         assertEquals(1, buffer.size)
+    }
+
+    @Test
+    fun waitsForAKeyFrameOnlyAfterAGap() {
+        val buffer = IngestJitterBuffer(maxFrames = 4)
+        assertTrue(buffer.isWaitingForKeyFrame)
+        buffer.add(unit(true, 0))
+        assertFalse(buffer.isWaitingForKeyFrame)
+        // Taken for decoding: what follows still continues from it.
+        buffer.takeDue(Long.MAX_VALUE)
+        assertFalse(buffer.isWaitingForKeyFrame)
+        for (i in 1L..4L) buffer.add(unit(false, i))
+        assertFalse(buffer.isWaitingForKeyFrame)
+        // One too many: the units between the decoder's last one and the next are gone.
+        buffer.add(unit(false, 5))
+        assertTrue(buffer.isWaitingForKeyFrame)
+        buffer.add(unit(false, 6))
+        assertTrue(buffer.isWaitingForKeyFrame)
+        buffer.add(unit(true, 7))
+        assertFalse(buffer.isWaitingForKeyFrame)
+        // An overflow that keeps the last GOP, and a skipped backlog, both go on from a key frame.
+        for (i in 8L..10L) buffer.add(unit(false, i))
+        buffer.takeDue(7)
+        buffer.add(unit(true, 11))
+        buffer.add(unit(false, 12))
+        assertFalse(buffer.isWaitingForKeyFrame)
+        assertEquals(11, buffer.oldestDtsNanos())
+        buffer.add(unit(true, 13))
+        buffer.dropBeforeNewestKeyFrameDue(13)
+        assertFalse(buffer.isWaitingForKeyFrame)
     }
 
     @Test

@@ -1,6 +1,7 @@
 package io.github.mesmerize08.nexusirl.media.pipeline.ingest
 
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -14,23 +15,23 @@ class IngestVideoAvailabilityTest {
     fun audioOnlyAndConfigOnlyAreNotAvailable() {
         val jitter = IngestJitterBuffer()
         val availability = IngestVideoAvailability()
-        assertFalse(availability.isAvailable(0L, jitter.hasKeyFrame()))
+        assertFalse(availability.isAvailable(0L, jitter.isWaitingForKeyFrame))
 
         // Config received, still no video frames.
         availability.onVideoConfig()
-        assertFalse(availability.isAvailable(1_000_000_000L, jitter.hasKeyFrame()))
+        assertFalse(availability.isAvailable(1_000_000_000L, jitter.isWaitingForKeyFrame))
 
         // Inter-frame before any key frame is dropped by jitter buffer -> still not available.
         jitter.add(unit(isKeyFrame = false, ptsSec = 1.0))
         availability.onVideoUnit(1_000_000_000L)
-        assertFalse(jitter.hasKeyFrame())
-        assertFalse(availability.isAvailable(1_000_000_000L, jitter.hasKeyFrame()))
+        assertTrue(jitter.isWaitingForKeyFrame)
+        assertFalse(availability.isAvailable(1_000_000_000L, jitter.isWaitingForKeyFrame))
 
         // Delayed first key frame arrives -> now available!
         jitter.add(unit(isKeyFrame = true, ptsSec = 2.0))
         availability.onVideoUnit(2_000_000_000L)
-        assertTrue(jitter.hasKeyFrame())
-        assertTrue(availability.isAvailable(2_000_000_000L, jitter.hasKeyFrame()))
+        assertFalse(jitter.isWaitingForKeyFrame)
+        assertTrue(availability.isAvailable(2_000_000_000L, jitter.isWaitingForKeyFrame))
     }
 
     @Test
@@ -47,16 +48,15 @@ class IngestVideoAvailabilityTest {
             val now = (tSec * 1e9).toLong()
             jitter.add(unit(isKeyFrame = false, ptsSec = tSec))
             availability.onVideoUnit(now)
-            assertTrue(availability.isAvailable(now, jitter.hasKeyFrame()), "Flipped inactive off-air at frame $frame")
+            assertTrue(availability.isAvailable(now, jitter.isWaitingForKeyFrame), "Flipped inactive off-air at frame $frame")
         }
 
         // Now selected on air: decoder consumes the keyframe from jitter buffer.
         val first = jitter.takeDue(Long.MAX_VALUE)!!
         assertTrue(first.isKeyFrame)
-        availability.onKeyFrameQueuedToDecoder()
         // Drain remaining P-frames so jitter holds no keyframe at all.
         while (jitter.takeDue(Long.MAX_VALUE) != null) {}
-        assertFalse(jitter.hasKeyFrame())
+        assertEquals(0, jitter.size)
 
         // Another 30 s of P-frames only (no new keyframe): must NEVER flip inactive!
         for (frame in 751..1500) {
@@ -65,7 +65,7 @@ class IngestVideoAvailabilityTest {
             jitter.add(unit(isKeyFrame = false, ptsSec = tSec))
             availability.onVideoUnit(now)
             jitter.takeDue(Long.MAX_VALUE)
-            assertTrue(availability.isAvailable(now, jitter.hasKeyFrame()), "Flipped inactive on-air at frame $frame")
+            assertTrue(availability.isAvailable(now, jitter.isWaitingForKeyFrame), "Flipped inactive on-air at frame $frame")
         }
     }
 
@@ -78,19 +78,18 @@ class IngestVideoAvailabilityTest {
         availability.onVideoUnit(1_000_000_000L)
 
         // At exact 5 s boundary: still available.
-        assertTrue(availability.isAvailable(6_000_000_000L, jitter.hasKeyFrame()))
+        assertTrue(availability.isAvailable(6_000_000_000L, jitter.isWaitingForKeyFrame))
         // Past 5 s with no incoming video (e.g. audio-only stall): unavailable.
-        assertFalse(availability.isAvailable(6_000_000_001L, jitter.hasKeyFrame()))
+        assertFalse(availability.isAvailable(6_000_000_001L, jitter.isWaitingForKeyFrame))
 
         // Fresh keyframe arrives at t=10 s -> recovers.
         jitter.add(unit(isKeyFrame = true, ptsSec = 10.0))
         availability.onVideoUnit(10_000_000_000L)
-        assertTrue(availability.isAvailable(10_500_000_000L, jitter.hasKeyFrame()))
+        assertTrue(availability.isAvailable(10_500_000_000L, jitter.isWaitingForKeyFrame))
 
-        // Codec restart clears decoder-started state until a new keyframe arrives.
+        // A codec restart needs a new keyframe.
         jitter.clear()
-        availability.onRestart()
-        assertFalse(availability.isAvailable(10_500_000_000L, jitter.hasKeyFrame()))
+        assertFalse(availability.isAvailable(10_500_000_000L, jitter.isWaitingForKeyFrame))
     }
 
     @Test

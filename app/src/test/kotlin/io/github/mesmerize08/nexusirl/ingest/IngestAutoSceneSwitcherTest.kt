@@ -37,13 +37,12 @@ class IngestAutoSceneSwitcherTest {
             get() {
                 if (isEnded || !hasConfig) return false
                 val last = lastVideoNanos ?: return false
-                return jitter.hasKeyFrame() && nowNanos() - last <= IngestSource.VIDEO_STALE_NANOS
+                return !jitter.isWaitingForKeyFrame && nowNanos() - last <= IngestSource.VIDEO_STALE_NANOS
             }
 
         override fun setVideoConfig(codec: IngestVideoCodec, config: ByteArray) {
             jitter.clear()
             hasConfig = true
-            lastVideoNanos = null
         }
 
         override fun addVideo(isKeyFrame: Boolean, ptsNanos: Long, dtsNanos: Long, data: ByteArray) {
