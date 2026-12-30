@@ -84,4 +84,22 @@ class SettingsStreamTest {
         // Upstream's default: off.
         kotlin.test.assertFalse(SettingsStream().obsWebSocketEnabled)
     }
+
+    @Test
+    fun adaptiveResolutionSettingsFromIos() {
+        val json = """{"streams":[{"name":"S","adaptiveEncoderResolution":true,"adaptiveEncoderResolutionThreashold":2.5}]}"""
+        val database = io.github.mesmerize08.nexusirl.core.codable.SwiftJson.decodeFromString(Database.Serializer, json)
+        val stream = database.streams.single()
+        kotlin.test.assertTrue(stream.adaptiveEncoderResolution)
+        assertEquals(2.5, stream.adaptiveEncoderResolutionThreshold)
+        val written = database.toJson()
+        kotlin.test.assertTrue("\"adaptiveEncoderResolution\":true" in written, written)
+        kotlin.test.assertTrue("\"adaptiveEncoderResolutionThreashold\":2.5" in written, written)
+        // Defaults match Moblin: off, factor 1 (encoded as integer 1).
+        val defaultStream = SettingsStream()
+        kotlin.test.assertFalse(defaultStream.adaptiveEncoderResolution)
+        assertEquals(1.0, defaultStream.adaptiveEncoderResolutionThreshold)
+        val defaultJson = Database(streams = listOf(defaultStream)).toJson()
+        kotlin.test.assertTrue("\"adaptiveEncoderResolutionThreashold\":1" in defaultJson, defaultJson)
+    }
 }

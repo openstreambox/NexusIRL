@@ -440,4 +440,8 @@
     <string name="connection_priorities_help">A connection with high priority will be used more than a connection with low priority if the high priority connection is stable. Unstable connections will get lowest priority regardless of configured priority until they are stable again.</string>
     <string name="connection_priorities_disabled_help">Disabled connections will not be used.</string>
     <string name="connection_priorities_save_first">Save the stream to set its connection priorities.</string>
+    <string name="adaptive_resolution">Adaptive resolution</string>
+    <string name="adaptive_resolution_thresholds">Thresholds</string>
+    <string name="adaptive_resolution_help">Automatically lower resolution when the available bandwidth is low. Generally gives better image quality at low (&lt; 750 Kbps) bitrates.</string>
+    <string name="adaptive_resolution_obs_warning">Warning: OBS typically requires hardware decoding not to crash when enabled.</string>
 </resources>

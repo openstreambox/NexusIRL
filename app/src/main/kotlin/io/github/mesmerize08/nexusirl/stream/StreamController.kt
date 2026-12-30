@@ -485,7 +485,7 @@ object StreamController {
             return null
         }
         // No HEVC encoder (common on low-end SoCs): fall back to H.264 (docs/PORT_PLAN.md §6).
-        val config = if (requested.video.hevc && !EncoderCapabilities.supportsHevc()) {
+        val config = if (requested.video.hevc && !requested.allowSoftwareHevc && !EncoderCapabilities.supportsHevc()) {
             requested.copy(video = requested.video.copy(hevc = false))
         } else {
             requested

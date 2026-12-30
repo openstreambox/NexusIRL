@@ -181,6 +181,13 @@ class RtmpStream(
     private var totalBytesSending = 0L
     private var totalBytesSent = 0L
 
+    /** Must be called on [executor]. */
+    val isPublishing: Boolean
+        get() = state == State.PUBLISHING
+
+    /** Actual bytes written to the TCP socket so far. Must be called on [executor]. */
+    fun getTotalBytesSent(): Long = totalBytesSent
+
     // Outbound media
     private var baseTimeStamp = -1.0
     private var audioTimeStampDelta = 0.0
@@ -188,8 +195,10 @@ class RtmpStream(
     private var prevRebasedAudioTimeStamp: Double? = null
     private var prevRebasedVideoTimeStamp: Double? = null
     private var audioConfig: MpegTsAudioConfig? = null
+    private var sentAudioSequenceHeader: ByteArray? = null
     private var audioSampleRate = 48_000
     private var videoConfig: MpegTsVideoConfig? = null
+    private var sentVideoSequenceHeader: ByteArray? = null
 
     fun setMetadata(metadata: RtmpMetadata) {
         executor.execute { this.metadata = metadata }
@@ -322,6 +331,8 @@ class RtmpStream(
         prevRebasedVideoTimeStamp = null
         videoChunkType = 0
         audioChunkType = 0
+        sentAudioSequenceHeader = null
+        sentVideoSequenceHeader = null
         dataTimeStamps.clear()
     }
 
@@ -361,11 +372,16 @@ class RtmpStream(
         } else {
             Flv.aacSequenceHeader(config)
         }
+        if (sentAudioSequenceHeader?.contentEquals(payload) == true) {
+            return
+        }
+        sentAudioSequenceHeader = payload
         sendAudio(payload, 0)
     }
 
     private fun sendVideoSequenceHeader() {
-        val payload = when (val config = videoConfig ?: return) {
+        val config = videoConfig ?: return
+        val payload = when (config) {
             is MpegTsVideoConfig.Avc -> {
                 val sps = config.sequenceParameterSet ?: return
                 val pps = config.pictureParameterSet ?: return
@@ -378,6 +394,10 @@ class RtmpStream(
                 Flv.hevcExtendedTagHeader(Flv.FRAME_TYPE_KEY, Flv.VIDEO_PACKET_TYPE_SEQUENCE_START) + Flv.makeHvcC(vps, sps, pps)
             }
         }
+        if (sentVideoSequenceHeader?.contentEquals(payload) == true) {
+            return
+        }
+        sentVideoSequenceHeader = payload
         sendVideo(payload, 0)
     }
 

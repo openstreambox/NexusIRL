@@ -134,7 +134,10 @@ class MpegTsWriter(
             is MpegTsVideoConfig.Avc -> ElementaryStreamType.H264
             is MpegTsVideoConfig.Hevc -> ElementaryStreamType.H265
         }
-        videoContinuityCounter = 0
+        // Keep PID 256 continuity intact across mid-stream parameter-set changes (adaptive resolution).
+        if (videoConfig == null) {
+            videoContinuityCounter = 0
+        }
         addStreamSpecificData(data)
         videoConfig = config
         writeProgramIfNeeded()

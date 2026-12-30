@@ -39,6 +39,35 @@ object EncoderCapabilities {
     /** Only a hardware HEVC encoder counts: software ones can't keep up in real time (~20 fps at 720p). */
     fun supportsHevc(): Boolean = best(MediaFormat.MIMETYPE_VIDEO_HEVC)?.hardware == true
 
+    /** Size limits and alignment of the chosen encoder for [mimeType], for adaptive resolution. */
+    fun sizeLimits(mimeType: String): EncoderSizeLimits? {
+        val chosen = best(mimeType) ?: return null
+        val codecInfo = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            .firstOrNull { it.isEncoder && it.name == chosen.name } ?: return null
+        val video = try {
+            codecInfo.getCapabilitiesForType(mimeType).videoCapabilities
+        } catch (e: IllegalArgumentException) {
+            null
+        } ?: return null
+        val widths = video.supportedWidths
+        val heights = video.supportedHeights
+        return EncoderSizeLimits(
+            minWidth = widths.lower,
+            maxWidth = widths.upper,
+            minHeight = heights.lower,
+            maxHeight = heights.upper,
+            widthAlignment = video.widthAlignment,
+            heightAlignment = video.heightAlignment,
+            isSupported = { w, h, fps ->
+                try {
+                    video.areSizeAndRateSupported(w, h, fps.toDouble())
+                } catch (e: IllegalArgumentException) {
+                    false
+                }
+            },
+        )
+    }
+
     private fun describe(info: MediaCodecInfo, type: String): VideoEncoderInfo {
         val capabilities = info.getCapabilitiesForType(type)
         // Null for codecs that are not video encoders (annotated so from Android 17's SDK).

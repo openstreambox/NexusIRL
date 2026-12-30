@@ -251,12 +251,13 @@ class VideoPipeline(
 
     /**
      * Attaches an encoder (going live, or recording) and returns it. [encoderSettings] must match
-     * [settings] in size and rate; codec and bitrate may differ per encoder.
+     * [settings] in frame rate (its size may be smaller for adaptive resolution; the canvas is
+     * scaled on the GPU). Codec and bitrate may differ per encoder.
      */
     fun startEncoder(encoderSettings: VideoEncoderSettings, sink: MediaSink): VideoEncoder? {
         require(
-            encoderSettings.width == settings.width &&
-                encoderSettings.height == settings.height &&
+            encoderSettings.width in 1..settings.width &&
+                encoderSettings.height in 1..settings.height &&
                 encoderSettings.fps == settings.fps,
         ) { "Encoder settings do not match the pipeline" }
         // Creating and starting a codec takes tens of milliseconds, so it happens here and not on
@@ -281,6 +282,35 @@ class VideoPipeline(
             return null
         }
         return encoder
+    }
+
+    /**
+     * Atomically replaces [old] with [new] on the GL thread and releases [old]'s EGL window
+     * surface, without interrupting the preview or any other attached encoder (such as recording).
+     * Returns true when swapped; the caller then releases [old] off the GL thread.
+     */
+    fun swapEncoder(old: VideoEncoder, new: VideoEncoder): Boolean {
+        var swapped = false
+        val ran = runOnGlThread {
+            val egl = egl ?: return@runOnGlThread
+            val index = encoders.indexOfFirst { it.first === old }
+            if (index < 0) {
+                return@runOnGlThread
+            }
+            val newSurface = try {
+                egl.createWindowSurface(new.inputSurface)
+            } catch (e: Exception) {
+                android.util.Log.e(TAG, "Could not attach replacement encoder surface: $e")
+                return@runOnGlThread
+            }
+            val oldSurface = encoders[index].second
+            encoders[index] = new to newSurface
+            new.setStillPicture(stillPicture.isStill)
+            egl.makeNothingCurrent()
+            egl.releaseSurface(oldSurface)
+            swapped = true
+        }
+        return ran && swapped
     }
 
     /**
@@ -1162,11 +1192,12 @@ class VideoPipeline(
         val textureRenderer = textureRenderer ?: return
         val canvasAspect = canvas.width.toFloat() / canvas.height
         for ((encoder, encoderSurface) in encoders) {
+            encoder.onFrameTimestamp?.invoke(presentationNanos)
             if (!encoder.wantsFrame()) {
                 continue
             }
             egl.makeCurrent(encoderSurface)
-            textureRenderer.drawFill(canvas.textureId, settings.width, settings.height, canvasAspect)
+            textureRenderer.drawFill(canvas.textureId, encoder.width, encoder.height, canvasAspect)
             egl.setPresentationTime(encoderSurface, presentationNanos)
             egl.swapBuffers(encoderSurface)
         }

@@ -37,6 +37,10 @@ data class VideoEncoderSettings(
     val rateControl: VideoRateControl = VideoRateControl.VBR,
     /** Holds frames back while the output is over 1.2x the bitrate ([DataRateLimiter]). */
     val limitDataRate: Boolean = false,
+    /** Automatically lower encoding resolution when bitrate drops (upstream `adaptiveResolution`). */
+    val adaptiveResolution: Boolean = false,
+    /** Scales adaptive resolution bitrate thresholds, 1.0..3.0 (upstream `adaptiveEncoderResolutionThreashold`). */
+    val adaptiveResolutionThresholdsFactor: Double = AdaptiveResolutionThresholds.DEFAULT_FACTOR,
 )
 
 /**
@@ -50,6 +54,15 @@ class VideoEncoder(private val settings: VideoEncoderSettings, private val sink:
     val info: VideoEncoderInfo? = EncoderCapabilities.best(mimeType)
     private val codec: MediaCodec = info?.let { MediaCodec.createByCodecName(it.name) } ?: MediaCodec.createEncoderByType(mimeType)
     val inputSurface: Surface
+    val width: Int
+        get() = settings.width
+    val height: Int
+        get() = settings.height
+
+    /** Optional GL-thread hook called before each frame is rendered into this encoder's surface. */
+    @Volatile
+    internal var onFrameTimestamp: ((Long) -> Unit)? = null
+
     private val outputThread: Thread
 
     @Volatile
@@ -123,6 +136,7 @@ class VideoEncoder(private val settings: VideoEncoderSettings, private val sink:
             codec.start()
         } catch (e: Exception) {
             // Hardware encoder instances are few: give this one back before reporting the failure.
+            parameterExecutor.shutdownNow()
             codec.release()
             throw e
         }
@@ -190,6 +204,7 @@ class VideoEncoder(private val settings: VideoEncoderSettings, private val sink:
 
     private fun drain() {
         val info = MediaCodec.BufferInfo()
+        var configSent = false
         while (running) {
             val index = try {
                 codec.dequeueOutputBuffer(info, 10_000)
@@ -205,21 +220,39 @@ class VideoEncoder(private val settings: VideoEncoderSettings, private val sink:
                 buffer.position(info.offset)
                 buffer.get(data)
                 if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+                    configSent = true
                     sink.setVideoConfig(parseConfig(data))
                 } else {
+                    val isSync = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+                    if (!configSent && isSync) {
+                        extractInlineConfig(data)?.let {
+                            configSent = true
+                            sink.setVideoConfig(it)
+                        }
+                    }
                     encodedFrames++
                     dataRateLimiter?.add(System.nanoTime(), appliedBitrate, info.size)
                     sink.writeVideo(
                         data,
                         MediaTime(info.presentationTimeUs, 1_000_000),
                         null,
-                        info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0,
+                        isSync,
                     )
                 }
             }
             codec.releaseOutputBuffer(index, false)
             if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
                 return
+            }
+        }
+    }
+
+    private fun extractInlineConfig(data: ByteArray): MpegTsVideoConfig? {
+        val parsed = parseConfig(data)
+        return when (parsed) {
+            is MpegTsVideoConfig.Avc -> parsed.takeIf { it.sequenceParameterSet != null && it.pictureParameterSet != null }
+            is MpegTsVideoConfig.Hevc -> parsed.takeIf {
+                it.videoParameterSet != null && it.sequenceParameterSet != null && it.pictureParameterSet != null
             }
         }
     }

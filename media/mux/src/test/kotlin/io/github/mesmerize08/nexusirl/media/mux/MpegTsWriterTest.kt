@@ -249,4 +249,38 @@ class MpegTsWriterTest {
         assertTrue(demuxer.continuityErrors.isEmpty(), demuxer.continuityErrors.toString())
         assertEquals((2000.0 * 90000).toLong(), demuxer.pesPackets.first { it.pid == 256 }.pts)
     }
+
+    @Test
+    fun midStreamVideoConfigChangeKeepsContinuityAndUpdatesParameterSets() {
+        val capture = Capture()
+        val writer = MpegTsWriter({ data, audio -> capture.blocks.add(data to audio) })
+        writer.startRunning()
+        writer.setAudioConfig(MpegTsAudioConfig.aacLc(48000, 2))
+        writer.setVideoConfig(MpegTsVideoConfig.Avc(sps, pps))
+        val idr1 = byteArrayOf(0, 0, 0, 1, 0x65) + ByteArray(600) { 1 }
+        val pFrame = byteArrayOf(0, 0, 0, 1, 0x41) + ByteArray(400) { 2 }
+        writer.writeVideo(idr1, MediaTime.fromSeconds(1.0), null, true)
+        writer.writeVideo(pFrame, MediaTime.fromSeconds(1.033), null, false)
+
+        val sps2 = byteArrayOf(0x67, 0x42, 0x00, 0x1E, 0x99.toByte())
+        val pps2 = byteArrayOf(0x68, 0xCE.toByte(), 0x3C, 0x81.toByte())
+        val idr2 = byteArrayOf(0, 0, 0, 1, 0x65) + ByteArray(500) { 3 }
+        writer.setVideoConfig(MpegTsVideoConfig.Avc(sps2, pps2))
+        writer.writeVideo(idr2, MediaTime.fromSeconds(1.066), null, true)
+        // Flush delayed video frames.
+        writer.writeVideo(pFrame, MediaTime.fromSeconds(1.100), null, false)
+        writer.writeVideo(pFrame, MediaTime.fromSeconds(1.133), null, false)
+
+        val demuxer = TestTsDemuxer()
+        demuxer.feed(capture.all)
+        demuxer.finish()
+        assertTrue(demuxer.continuityErrors.isEmpty(), demuxer.continuityErrors.toString())
+        val videoPes = demuxer.pesPackets.filter { it.pid == 256 }
+        assertTrue(videoPes.size >= 3)
+        val nalsAfterSwitch = getNalUnits(videoPes[2].payload).map {
+            videoPes[2].payload.copyOfRange(it.dataOffset(), it.dataOffset() + it.dataLength)
+        }
+        assertTrue(nalsAfterSwitch.any { it.contentEquals(sps2) }, "Missing updated SPS before new key frame")
+        assertTrue(nalsAfterSwitch.any { it.contentEquals(pps2) }, "Missing updated PPS before new key frame")
+    }
 }

@@ -218,11 +218,12 @@ fun StreamEditorScreen(store: SettingsStore, streamId: UUID?, onDone: () -> Unit
         if (stream.codec == StreamCodec.H265_HEVC && !hevcSupported) {
             Text(stringResource(R.string.hevc_fallback_note), style = MaterialTheme.typography.bodySmall)
         }
+        val live = StreamController.status.collectAsState().value.active && stream.enabled
+        AdaptiveResolutionSection(stream, enabled = !live) { stream = it }
         HorizontalDivider()
         // Upstream StreamAudioSettingsView's codec picker; applies from the next go live, so,
         // as upstream, it cannot be changed for the stream that is live.
         Text(stringResource(R.string.audio), style = MaterialTheme.typography.titleMedium)
-        val live = StreamController.status.collectAsState().value.active && stream.enabled
         ChoiceField(
             stringResource(R.string.codec),
             stream.audioCodec,

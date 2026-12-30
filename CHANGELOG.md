@@ -6,6 +6,8 @@ and versions follow [Semantic Versioning](https://semver.org) (0.x: anything may
 ## [Unreleased]
 
 ### Added
+- Adaptive video resolution (Streams → edit → Video → Adaptive resolution, off by default): lowers encoding resolution when the bitrate drops and steps back up after 3 seconds of recovery, while keeping local recordings at full size.
+- Adaptive bitrate for RTMP streams (following each stream's RTMP adaptive bitrate setting).
 - The desktop SRTLA receiver accepts `--bind ADDRESS`. Use `--bind 127.0.0.1` for local tests.
 - `moblin://` setup links can also set up remote control, after a separate confirmation.
 

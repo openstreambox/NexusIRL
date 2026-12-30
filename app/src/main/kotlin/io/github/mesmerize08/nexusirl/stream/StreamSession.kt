@@ -9,10 +9,11 @@ import io.github.mesmerize08.nexusirl.core.clock.SerialExecutor
 import io.github.mesmerize08.nexusirl.core.secrets.Redactor
 import io.github.mesmerize08.nexusirl.media.mux.ts.MpegTsAudioConfig
 import io.github.mesmerize08.nexusirl.media.mux.ts.MpegTsVideoConfig
+import io.github.mesmerize08.nexusirl.media.pipeline.AdaptiveVideoEncoder
 import io.github.mesmerize08.nexusirl.media.pipeline.FanOutSink
 import io.github.mesmerize08.nexusirl.media.pipeline.MediaSink
-import io.github.mesmerize08.nexusirl.media.pipeline.VideoEncoder
 import io.github.mesmerize08.nexusirl.media.pipeline.VideoPipeline
+import io.github.mesmerize08.nexusirl.media.pipeline.VideoSize
 import io.github.mesmerize08.nexusirl.moblink.MoblinkStreamerController
 import io.github.mesmerize08.nexusirl.moblink.MoblinkTunnel
 import io.github.mesmerize08.nexusirl.net.MultiNetworkManager
@@ -20,6 +21,7 @@ import io.github.mesmerize08.nexusirl.settings.StreamUrlSecrets
 import io.github.mesmerize08.nexusirl.transport.abr.AdaptiveBitrateListener
 import io.github.mesmerize08.nexusirl.transport.abr.AdaptiveBitrateSrtBelabox
 import io.github.mesmerize08.nexusirl.transport.abr.AdaptiveBitrateSrtFight
+import io.github.mesmerize08.nexusirl.transport.rtmp.RtmpAdaptiveBitrateDriver
 import io.github.mesmerize08.nexusirl.transport.rtmp.RtmpCode
 import io.github.mesmerize08.nexusirl.transport.rtmp.RtmpMetadata
 import io.github.mesmerize08.nexusirl.transport.rtmp.RtmpStream
@@ -70,6 +72,8 @@ data class StreamStatus(
     val microphone: String = "",
     /** Video encoder in use, e.g. "c2.qti.avc.encoder (HW)". */
     val encoder: String = "",
+    /** Current encoded video resolution label (upstream `currentResolution`, e.g. "480p", "1080p"). */
+    val videoResolution: String = "",
     val detail: String = "",
     /** Media bytes handed to the destination since going live (upstream `streamTotal`). */
     val sentBytes: Long = 0,
@@ -142,7 +146,7 @@ class StreamSession(
     private var lastLimitedFrames = 0L
     private val sentBytes = java.util.concurrent.atomic.AtomicLong()
     private var lastSentBytes = 0L
-    private var encoder: VideoEncoder? = null
+    private var encoder: AdaptiveVideoEncoder? = null
     private val powerManager = context.getSystemService(PowerManager::class.java)
     private val thermalListener = PowerManager.OnThermalStatusChangedListener { thermalStatus ->
         update(status.copy(thermal = ThermalState.fromPowerManager(thermalStatus)))
@@ -178,10 +182,14 @@ class StreamSession(
 
     fun start() {
         log.line("Start ${StreamUrlSecrets.display(url)} $settings")
-        encoder = video.startEncoder(settings, fanOut)
+        encoder = AdaptiveVideoEncoder.start(video, settings, fanOut) { size ->
+            executor.execute { handleResolutionChanged(size) }
+        }
         if (encoder == null) {
             // Keep going (audio still streams) but say why there is no picture.
             status = status.copy(detail = "The video encoder could not start. Try a lower resolution or H.264.")
+        } else {
+            status = status.copy(videoResolution = VideoSize(settings.width, settings.height).shortLabel())
         }
         val encoded = audio.add(fanOut, config.audioFormat, config.audioBitrate)
         audioBitrate = encoded?.bitrate
@@ -245,7 +253,7 @@ class StreamSession(
         done.await(3, TimeUnit.SECONDS)
         powerManager.removeThermalStatusListener(thermalListener)
         audio.remove(fanOut)
-        encoder?.let { video.stopEncoder(it) }
+        encoder?.stop()
         encoder = null
         executor.shutdown()
         // Retry messages no longer apply once the user ended the stream.
@@ -457,7 +465,28 @@ class StreamSession(
             },
         )
         stream.setMetadata(rtmpMetadata())
+        val driver = if (config.rtmpAdaptiveBitrateEnabled) {
+            val setBitrate = AdaptiveBitrateListener { encoder?.setBitrate(it) }
+            val adaptiveBitrate = AdaptiveBitrateSrtFight(
+                targetBitrate,
+                setBitrate,
+                clock,
+                rttMax = 500.0,
+                pifMax = 100.0,
+            )
+            RtmpAdaptiveBitrateDriver(
+                stream,
+                adaptiveBitrate,
+                executor,
+                targetBitrate,
+                limitByTransportBitrate = config.limitAdaptiveBitrateByTransportBitrate,
+                isEncoderStill = { encoder?.stillPicture == true },
+            )
+        } else {
+            null
+        }
         stream.connect()
+        driver?.start()
         return object : Destination {
             override fun setAudioConfig(config: MpegTsAudioConfig, sampleRate: Int) = stream.setAudioConfig(config, sampleRate)
 
@@ -473,9 +502,17 @@ class StreamSession(
             override fun writeVideo(accessUnit: ByteArray, presentationTimeStamp: MediaTime, decodeTimeStamp: MediaTime?, isSync: Boolean) =
                 stream.writeVideo(accessUnit, presentationTimeStamp, decodeTimeStamp, isSync)
 
-            override fun stop() = stream.disconnect()
+            override fun stop() {
+                driver?.stop()
+                stream.disconnect()
+            }
 
             override fun rttMs(): Double = stream.info.stats.rttMs
+
+            override fun setTargetBitrate(bitrate: Long): Boolean {
+                driver?.setTargetBitrate(bitrate)
+                return driver != null
+            }
         }
     }
 
@@ -588,6 +625,15 @@ class StreamSession(
         audioBitrate = audioBitrate?.toLong(),
         audioSampleRate = audioBitrate?.let { 48_000.0 },
     )
+
+    private fun handleResolutionChanged(size: VideoSize) {
+        if (stopped) {
+            return
+        }
+        val label = size.shortLabel()
+        log.line("Resolution ${size.width}x${size.height} ($label)")
+        update(status.copy(videoResolution = label))
+    }
 
     private fun report(message: String) {
         update(status.copy(detail = REDACTOR.redact(message)))
