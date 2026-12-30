@@ -105,6 +105,7 @@ class AdaptiveVideoEncoderTest {
     private class FakeHost(
         private val failSizes: Set<VideoSize> = emptySet(),
         private val shouldFailCreate: (VideoSize) -> Boolean = { false },
+        private val isShortOfCodecs: () -> Boolean = { false },
         private val silentSizes: Set<VideoSize> = emptySet(),
         private val onCreate: ((VideoSize, FakeManagedEncoder) -> Unit)? = null,
         private val onAttach: ((FakeManagedEncoder) -> Boolean)? = null,
@@ -135,6 +136,9 @@ class AdaptiveVideoEncoderTest {
         override fun createReplacement(settings: VideoEncoderSettings, sink: MediaSink): AdaptiveVideoEncoder.ManagedEncoder {
             val size = VideoSize(settings.width, settings.height)
             createdSizes += size
+            if (isShortOfCodecs()) {
+                throw IOException("Simulated codec shortage")
+            }
             if (size in failSizes || shouldFailCreate(size)) {
                 throw IllegalStateException("Simulated MediaCodec configure failure for $size")
             }
@@ -334,6 +338,38 @@ class AdaptiveVideoEncoderTest {
         assertEquals("encoder", nullIfShort { "encoder" })
         assertEquals(null, nullIfShort<String> { throw IOException("no component") })
         assertFailsWith<IllegalArgumentException> { nullIfShort<String> { throw IllegalArgumentException("size") } }
+    }
+
+    /** As when a camera's decoder holds the last codec for a while. */
+    @Test
+    fun aCodecShortageDoesNotRuleOutTheSize() {
+        val clock = FakeHostClock()
+        val wanted = VideoSize(640, 360)
+        var short = true
+        val host = FakeHost(isShortOfCodecs = { short })
+        val settings = VideoEncoderSettings(width = 1280, height = 720, fps = 30, bitrate = 3_000_000, adaptiveResolution = true)
+        val encoder = AdaptiveVideoEncoder.startForTest(
+            settings = settings,
+            host = host,
+            sizeLimits = null,
+            sink = VerifyingSink(),
+            clock = clock,
+            initialRetryBackoffNanos = 10_000_000_000L,
+        )
+        assertNotNull(encoder)
+
+        encoder.setBitrate(200_000)
+        encoder.onFrameTimestamp(10_000_000_000L)
+        assertTrue(waitUntil { wanted in host.createdSizes })
+        Thread.sleep(50)
+        assertEquals(VideoSize(1280, 720), encoder.currentSize)
+
+        short = false
+        clock.advanceMillis(10_000)
+        encoder.onFrameTimestamp(20_000_000_000L)
+        assertTrue(waitUntil { encoder.currentSize == wanted }, "size ${encoder.currentSize}, tried: ${host.createdSizes}")
+        encoder.stop()
+        assertEquals(0, host.liveCodecs.get())
     }
 
     /** As when a camera that is slow to open leaves every encoder without frames for the whole hand-over. */

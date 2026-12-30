@@ -63,7 +63,7 @@ class AdaptiveVideoEncoder private constructor(
 
         fun startInitial(settings: VideoEncoderSettings, sink: MediaSink): ManagedEncoder?
 
-        /** Throws when the encoder cannot be made, null when that takes too long or codecs are short just now. */
+        /** Throws when the encoder cannot be made, null when that takes too long. */
         fun createReplacement(settings: VideoEncoderSettings, sink: MediaSink): ManagedEncoder?
 
         /** False if [encoder] is not attached in time; it still has to be given to [stop]. */
@@ -335,7 +335,7 @@ class AdaptiveVideoEncoder private constructor(
             )
             var failed = false
             val replacement = try {
-                host.createReplacement(candidateSettings, candidateSink)
+                nullIfShort { host.createReplacement(candidateSettings, candidateSink) }
             } catch (e: Exception) {
                 failed = true
                 null
@@ -599,7 +599,7 @@ class AdaptiveVideoEncoder private constructor(
             pipeline.startEncoder(settings, sink)?.let(::RealManagedEncoder)
 
         override fun createReplacement(settings: VideoEncoderSettings, sink: MediaSink): ManagedEncoder? =
-            nullIfShort { pipeline.createEncoder(settings, sink) }?.let(::RealManagedEncoder)
+            pipeline.createEncoder(settings, sink)?.let(::RealManagedEncoder)
 
         override fun attach(encoder: ManagedEncoder): Boolean = pipeline.attachEncoder((encoder as RealManagedEncoder).delegate)
 
