@@ -163,15 +163,24 @@ class SettingsStoreDjiTest {
             "rtmp://live.exampleKEY/plain-key-666" to "rtmp://live.example/live/dji-key-555/plain-key-666",
             "live.example/plain-key-666KEY" to "live.example/plain-key-666/live/dji-key-555",
             "srt://plain-key-666:x@live.exampleKEY" to "srt://plain-key-666:x@live.example/live/dji-key-555",
-            "rtmp://GONElive.example/plain-key-666" to "rtmp://live.example",
+            // A placeholder can hold the host itself, or the '@' that makes the text before it user info.
+            "rtmp://HOSTplain-key-666" to "rtmp://live.example/plain-key-666",
+            "rtmp://plain-key-666ATHOST" to "rtmp://plain-key-666@live.example/x",
+            "rtmp://GONEplain-key-666" to "",
+            "rtmp://plain-key-666GONE" to "",
+            "rtmp://GONElive.example/plain-key-666" to "",
             "rtmp://USERlive.example:1935KEY" to complete,
         )
         for ((template, plain) in cases) {
             val file = File(directory, "mixed-${UUID.randomUUID()}.json")
-            val store = SettingsStore(file, InMemorySecretStore())
+            val secrets = InMemorySecretStore()
+            val store = SettingsStore(file, secrets)
             store.import(document(complete))
-            val (user, key) = SecretRef.findAll(store.current.djiDevices.devices.single().customRtmpUrl).map { it.placeholder }
+            val before = store.current.djiDevices.devices.single().customRtmpUrl
+            val (user, key) = SecretRef.findAll(before).map { it.placeholder }
             val imported = template.replace("USER", user).replace("KEY", key)
+                .replace("ATHOST", secrets.put("@live.example/x").placeholder)
+                .replace("HOST", secrets.put("live.example/").placeholder)
                 .replace("GONE", "{secret:00000000-0000-0000-0000-000000000000}")
             store.import(document(imported))
             for (text in listOf(file.readText(), store.exportJson(includeSecrets = false))) {
@@ -181,6 +190,7 @@ class SettingsStoreDjiTest {
             }
             val stored = store.current.djiDevices.devices.single().customRtmpUrl
             assertEquals(plain, store.resolve(stored), template)
+            if (plain == complete) assertEquals(before, stored, "references are kept")
             assertTrue("\"$plain\"" in store.exportJson(includeSecrets = true), template)
             // Saving again changes nothing.
             store.update { it.copy(remoteControl = it.remoteControl.copy()) }

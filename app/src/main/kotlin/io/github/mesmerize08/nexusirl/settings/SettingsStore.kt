@@ -141,7 +141,7 @@ class SettingsStore(private val file: File, private val secrets: SecretStore) {
 
     /**
      * Moves every credential in [database], wherever it is, into the secret store. Values that
-     * already hold a placeholder stay as they are, except DJI addresses with plain text beside it.
+     * already hold a placeholder stay as they are, except DJI addresses (see [protectUrlOrWhole]).
      * A secret [previous] already held keeps its reference: editors save the plain values back, and
      * a new reference would look like a change (reconnecting OBS, for one).
      */
@@ -152,19 +152,25 @@ class SettingsStore(private val file: File, private val secrets: SecretStore) {
             refs.mapNotNull { ref -> secrets.get(ref)?.let { value -> value to ref } }.toMap()
         }
         fun store(secret: String) = (previousRefs[secret] ?: secrets.put(secret)).placeholder
+
+        /**
+         * Protects the resolved address again, keeping its references, since a placeholder's position
+         * does not say what it holds: a key beside one that ends in `/` looks like a host. Without
+         * one of its secrets the address is useless and nothing tells its host from a key: drop it.
+         */
         fun protectUrlOrWhole(value: String): String {
-            // An imported address may mix placeholders with a plain-text key: protect it as a whole again.
-            val plain = if (StreamUrlSecrets.containsPlaceholder(value)) resolveOrPublicPart(value) else value
+            val ownRefs = SecretRef.findAll(value).associateBy { secrets.get(it) ?: return "" }
+            fun keepOrStore(secret: String) = ownRefs[secret]?.placeholder ?: store(secret)
+            val plain = resolve(value)
             return when {
                 plain.isEmpty() -> ""
-                StreamUrls.validateRtmp(plain) == null -> StreamUrlSecrets.protect(plain, ::store)
-                else -> store(plain)
+                StreamUrls.validateRtmp(plain) == null -> StreamUrlSecrets.protect(plain, ::keepOrStore)
+                else -> keepOrStore(plain)
             }
         }
         val protected = SettingsCredentials.map(tree) { kind, value ->
             when {
-                kind == CredentialKind.URL_OR_WHOLE ->
-                    if (StreamUrlSecrets.isFullyProtectedRtmp(value)) value else protectUrlOrWhole(value)
+                kind == CredentialKind.URL_OR_WHOLE -> protectUrlOrWhole(value)
                 value.isEmpty() || SecretRef.findAll(value).isNotEmpty() -> value
                 kind == CredentialKind.WHOLE -> store(value)
                 kind == CredentialKind.URL -> StreamUrlSecrets.protect(value, ::store)

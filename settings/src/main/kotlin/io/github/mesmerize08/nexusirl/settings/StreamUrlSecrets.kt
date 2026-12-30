@@ -9,12 +9,7 @@ package io.github.mesmerize08.nexusirl.settings
  * SecretStore. Only `scheme://host[:port]` is ever shown on screen.
  */
 object StreamUrlSecrets {
-    private const val PLACEHOLDER = """\{secret:[0-9a-fA-F-]{36}\}"""
-    private val placeholder = Regex(PLACEHOLDER)
-    private val protectedRtmp = Regex(
-        """$PLACEHOLDER|rtmps?://(?:$PLACEHOLDER)?(?:\[[0-9a-fA-F:.]+\]|[A-Za-z0-9._-]+)(?::\d{1,5})?(?:$PLACEHOLDER)?""",
-        RegexOption.IGNORE_CASE,
-    )
+    private val placeholder = Regex("""\{secret:[0-9a-fA-F-]{36}\}""")
 
     /** Splits [url] into its public prefix and secret remainder (empty when there is none). */
     fun split(url: String): Pair<String, String> {
@@ -42,12 +37,6 @@ object StreamUrlSecrets {
     fun display(url: String): String = publicPart(url)
 
     fun containsPlaceholder(url: String): Boolean = placeholder.containsMatchIn(url)
-
-    /**
-     * True when nothing but an RTMP scheme, host and port is left in plain text around the
-     * placeholders of [value], or when it is a single placeholder.
-     */
-    fun isFullyProtectedRtmp(value: String): Boolean = containsPlaceholder(value) && protectedRtmp.matches(value)
 
     /**
      * Replaces the secret part of [url] with a placeholder produced by [store] (which saves the

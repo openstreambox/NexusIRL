@@ -204,6 +204,11 @@ class MainActivity : ComponentActivity() {
         StreamController.ensureQuickButtons(this)
         StreamController.ensureBitratePresets(this)
         StreamController.setUiVisible(this, true)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Not in onStart: a permission dialog only pauses the activity, whichever screen asked.
         DjiController.onAppForeground(this)
     }
 

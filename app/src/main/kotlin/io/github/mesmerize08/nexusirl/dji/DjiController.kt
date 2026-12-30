@@ -116,7 +116,7 @@ object DjiController {
         autoStartDevices()
     }
 
-    /** Called when the activity enters the foreground so restored permissions can resume retries. */
+    /** Called when the activity resumes, also after a permission dialog, so waiting cameras can start. */
     fun onAppForeground(context: Context) {
         start(context)
         val active = coordinator ?: return
