@@ -27,6 +27,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import io.github.mesmerize08.nexusirl.R
+import io.github.mesmerize08.nexusirl.ingest.IngestController
 import io.github.mesmerize08.nexusirl.stream.StreamController
 import io.github.mesmerize08.nexusirl.stream.StreamState
 import io.github.mesmerize08.nexusirl.stream.StreamStatus
@@ -38,6 +39,7 @@ import java.util.Locale
 private val LIVE_RED = Color(0xFFE53935)
 private val WAITING_AMBER = Color(0xFFFFB300)
 private val GOOD_GREEN = Color(0xFF43A047)
+private val INGEST_BLUE = Color(0xFF1565C0)
 
 /** "1:02:03" or "2:03". */
 fun formatUptime(seconds: Long): String {
@@ -69,6 +71,7 @@ private fun Badge(text: String, color: Color) {
 @Composable
 fun LiveStatusBar(status: StreamStatus) {
     val recording by StreamController.recording.collectAsState()
+    val ingest by IngestController.state.collectAsState()
     var recordingSeconds by remember { mutableLongStateOf(0L) }
     LaunchedEffect(recording) {
         while (recording != null) {
@@ -85,6 +88,13 @@ fun LiveStatusBar(status: StreamStatus) {
                 StreamState.IDLE, StreamState.STOPPED -> Badge(stringResource(R.string.status_ready), Color.DarkGray)
             }
             recording?.let { Badge("● REC " + formatUptime(recordingSeconds), LIVE_RED) }
+            if (ingest.running) {
+                val count = ingest.connectedStreamIds.size
+                Badge(
+                    stringResource(R.string.status_rtmp_server, count),
+                    if (count > 0) GOOD_GREEN else INGEST_BLUE,
+                )
+            }
             if (status.thermal != ThermalState.NORMAL) {
                 Badge(
                     stringResource(R.string.status_thermal, status.thermal.name.lowercase()),

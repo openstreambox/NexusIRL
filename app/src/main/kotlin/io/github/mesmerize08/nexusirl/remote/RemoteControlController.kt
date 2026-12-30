@@ -13,6 +13,7 @@ import androidx.core.graphics.scale
 import io.github.mesmerize08.nexusirl.BuildConfig
 import io.github.mesmerize08.nexusirl.R
 import io.github.mesmerize08.nexusirl.chat.ChatController
+import io.github.mesmerize08.nexusirl.ingest.IngestController
 import io.github.mesmerize08.nexusirl.obs.ObsController
 import io.github.mesmerize08.nexusirl.remotecontrol.RemoteControlAssistantStreamerState
 import io.github.mesmerize08.nexusirl.remotecontrol.RemoteControlAudioInfo
@@ -418,11 +419,16 @@ object RemoteControlController {
         val topLeft = RemoteControlStatusTopLeft(
             // The stream name only: never the URL or key (docs/PORT_PLAN.md §9.4).
             stream = stream?.let { RemoteControlStatusItem(it.name) },
-            // Upstream `statusCameraText`: the selected scene's camera, "None" for a scene without one.
-            camera = if (selectedScene(database)?.camera == SceneCamera.NONE) {
-                RemoteControlStatusItem("None")
-            } else {
-                camera.current?.let { RemoteControlStatusItem(it.label) }
+            // Upstream `statusCameraText`: the selected scene's camera, "None" or "<name> (RTMP)".
+            camera = when (val scene = selectedScene(database)) {
+                null -> camera.current?.let { RemoteControlStatusItem(it.label) }
+                else -> when (scene.camera) {
+                    SceneCamera.NONE -> RemoteControlStatusItem("None")
+                    SceneCamera.RTMP -> RemoteControlStatusItem(
+                        database?.rtmpServer?.streams?.firstOrNull { it.id == scene.rtmpCameraId }?.camera ?: "RTMP",
+                    )
+                    SceneCamera.BACK, SceneCamera.FRONT -> camera.current?.let { RemoteControlStatusItem(it.label) }
+                }
             },
             mic = status.microphone.takeIf { it.isNotEmpty() }?.let { RemoteControlStatusItem(it) },
             zoom = RemoteControlStatusItem("%.1f".format(camera.zoom)),
@@ -462,6 +468,7 @@ object RemoteControlController {
                 RemoteControlStatusTopRightBondingConnection(it.name, it.usage, it.rtt)
             },
             recording = StreamController.recording.value?.let { RemoteControlStatusItem("Recording") },
+            rtmpServer = IngestController.remoteStatusText()?.let { RemoteControlStatusItem(it) },
         )
         return RemoteControlResponse.GetStatus(general, topLeft, topRight)
     }

@@ -46,6 +46,7 @@ class SettingsIngestsTest {
         assertTrue(scene.overrideMic)
         assertEquals("$id 0", scene.micId)
         assertEquals("RTMP", scene.cameraPosition)
+        assertEquals(SceneCamera.RTMP, scene.camera)
         val out = Database.fromJson(json).toJson()
         assertTrue("\"rtmpCameraId\":\"$id\"" in out, out)
         assertTrue("\"overrideMic\":true" in out, out)
@@ -65,6 +66,13 @@ class SettingsIngestsTest {
         assertEquals("Not a number", IngestValidators.port("-1"))
         assertEquals("Not a number", IngestValidators.port(""))
         assertNull(IngestValidators.port("1935"))
+        assertEquals("Empty", IngestValidators.streamKey("   ", emptyList()))
+        assertEquals("Already in use", IngestValidators.streamKey("abc", listOf("abc")))
+        assertNull(IngestValidators.streamKey("xyz", listOf("abc")))
+        assertTrue(IngestValidators.isWeakStreamKey("1"))
+        assertTrue(IngestValidators.isWeakStreamKey("1234567"))
+        assertFalse(IngestValidators.isWeakStreamKey("12345678"))
+        assertFalse(IngestValidators.isWeakStreamKey(""))
     }
 
     @Test
@@ -76,7 +84,13 @@ class SettingsIngestsTest {
     }
 
     @Test
-    fun streamCamera() {
-        assertEquals("GoPro (RTMP)", SettingsRtmpServerStream(name = "GoPro").camera)
+    fun streamCameraAndMicIdAndUrl() {
+        val stream = SettingsRtmpServerStream(id = java.util.UUID.fromString(id), name = "GoPro")
+        assertEquals("GoPro (RTMP)", stream.camera)
+        assertEquals("$id 0", stream.micId)
+        assertEquals("rtmp://192.168.1.10:1935/live/secret", SettingsRtmpServer.publishUrl("192.168.1.10", 1935, "secret"))
+        assertEquals("rtmp://[fe80::1]:1935/live/secret", SettingsRtmpServer.publishUrl("fe80::1", 1935, "secret"))
+        assertEquals("rtmp://192.168.1.10:1935/live/••••••", SettingsRtmpServer.maskedPublishUrl("192.168.1.10", 1935))
+        assertEquals("rtmp://[fe80::1]:1935/live/••••••", SettingsRtmpServer.maskedPublishUrl("fe80::1", 1935))
     }
 }

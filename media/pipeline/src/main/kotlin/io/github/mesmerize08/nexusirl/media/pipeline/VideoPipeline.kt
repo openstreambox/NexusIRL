@@ -152,6 +152,12 @@ class VideoPipeline(
     private var ingestSource: IngestSource? = null
     private var ingestTexture: SurfaceOverlay? = null
 
+    /**
+     * An ingest scene is selected with no publisher connected yet: keep the built-in camera
+     * released and render black (decision 6). GL thread only.
+     */
+    private var cameraHeldOff = false
+
     /** The ingest texture holds a picture of the source (GL thread only). */
     private var ingestLatched = false
 
@@ -237,11 +243,12 @@ class VideoPipeline(
             texture.setOnFrameAvailableListener({ handleFrameAvailable() }, glHandler)
             running = true
             lastCameraId = cameraId
-            // A source shown before start: the camera is never opened (decision 6).
+            // A source shown before start (or an ingest scene waiting for a publisher): the camera
+            // is never opened (decision 6).
             val ingest = ingestSource
             if (ingest != null) {
                 attachIngest(ingest)
-            } else {
+            } else if (!cameraHeldOff) {
                 startCamera(texture, cameraId)
             }
             nextTickNanos = System.nanoTime()
@@ -326,7 +333,7 @@ class VideoPipeline(
             val egl = egl
             val canvas = composed
             val textureRenderer = textureRenderer
-            if (egl == null || canvas == null || textureRenderer == null || !(hasFrame || ingestTexture != null)) {
+            if (egl == null || canvas == null || textureRenderer == null || !(hasFrame || ingestTexture != null || cameraHeldOff)) {
                 snapshotExecutor.execute { onDone(null) }
                 return@post
             }
@@ -457,8 +464,8 @@ class VideoPipeline(
      */
     fun switchCamera(cameraId: String, force: Boolean = false) {
         glHandler.post {
-            // The camera is released while an ingest source is shown (decision 6).
-            if (ingestSource != null) {
+            // The camera is released while an ingest scene is selected (decision 6).
+            if (ingestSource != null || cameraHeldOff) {
                 return@post
             }
             // The user chose a camera: stop waiting for a lost one.
@@ -500,7 +507,7 @@ class VideoPipeline(
         old.release {
             glHandler.post {
                 cameraClosing = false
-                if (running && surfaceTexture === texture && ingestSource == null) {
+                if (running && surfaceTexture === texture && ingestSource == null && !cameraHeldOff) {
                     startCamera(texture, nextCameraId)
                 }
             }
@@ -620,7 +627,7 @@ class VideoPipeline(
     /** Opens the current camera again, e.g. after the camera permission was granted. */
     fun restartCamera() {
         glHandler.post {
-            if (ingestSource != null) {
+            if (ingestSource != null || cameraHeldOff) {
                 return@post
             }
             val texture = surfaceTexture ?: return@post
@@ -758,21 +765,38 @@ class VideoPipeline(
      * same source takes it over (the source moves its decoder to the new surface). Given before
      * [start], the camera is never opened.
      */
-    fun showIngestSource(source: IngestSource?, cameraIdWhenNull: String? = null) {
+    fun showIngestSource(source: IngestSource?, cameraIdWhenNull: String? = null, keepCameraReleased: Boolean = false) {
         glHandler.post {
-            if (source === ingestSource) {
+            if (source === ingestSource && (source != null || cameraHeldOff == keepCameraReleased)) {
                 return@post
             }
             if (egl == null) {
-                // Not started yet: start() attaches it.
+                // Not started yet: start() attaches it or leaves the camera off.
                 ingestSource = source
+                cameraHeldOff = source == null && keepCameraReleased
                 return@post
             }
             if (source != null) {
+                cameraHeldOff = false
                 attachIngest(source)
                 return@post
             }
             detachIngest()
+            if (keepCameraReleased) {
+                cameraHeldOff = true
+                stopCameraRecovery()
+                cameraStarting = false
+                val texture = surfaceTexture
+                if (texture != null) {
+                    cameraSource?.let { closeCamera(texture, it) }
+                }
+                hasFrame = false
+                transitionStartNanos = null
+                // The last composed picture may show the camera: no snapshot until the next one.
+                composed = null
+                return@post
+            }
+            cameraHeldOff = false
             val texture = surfaceTexture ?: return@post
             replaceCamera(texture, cameraIdWhenNull ?: lastCameraId)
         }
@@ -867,8 +891,8 @@ class VideoPipeline(
         // The latest camera image is now in the texture; the frame timer outputs it.
         texture.updateTexImage()
         texture.getTransformMatrix(textureMatrix)
-        // A late image of a camera closing for an ingest source: kept in the texture, not shown.
-        if (ingestSource != null) {
+        // A late image of a camera closing for an ingest scene: kept in the texture, not shown.
+        if (ingestSource != null || cameraHeldOff) {
             return
         }
         val captureNanos = toHostClock(texture.timestamp)
@@ -912,6 +936,9 @@ class VideoPipeline(
         val ingestTexture = ingestTexture
         if (ingest != null && ingestTexture != null) {
             renderIngest(ingest, ingestTexture, now)
+        } else if (cameraHeldOff) {
+            // Same host-clock domain as renderIngest (no camera delivery lag).
+            render(frameClock.next(now), black = true)
         } else if (!hasFrame) {
             // Camera frames arrive some time after capture (about 85 ms on a Galaxy S26 Ultra) and
             // keep their capture time; stamping black frames "now" would make every camera frame

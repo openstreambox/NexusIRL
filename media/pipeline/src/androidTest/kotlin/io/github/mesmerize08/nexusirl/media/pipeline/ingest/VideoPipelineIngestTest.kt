@@ -12,12 +12,14 @@ import io.github.mesmerize08.nexusirl.core.clock.MediaTime
 import io.github.mesmerize08.nexusirl.media.mux.ts.MpegTsAudioConfig
 import io.github.mesmerize08.nexusirl.media.mux.ts.MpegTsVideoConfig
 import io.github.mesmerize08.nexusirl.media.pipeline.MediaSink
+import io.github.mesmerize08.nexusirl.media.pipeline.Overlay
 import io.github.mesmerize08.nexusirl.media.pipeline.SceneSwitchTransitionKind
 import io.github.mesmerize08.nexusirl.media.pipeline.VideoEncoderSettings
 import io.github.mesmerize08.nexusirl.media.pipeline.VideoPipeline
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -288,6 +290,12 @@ class VideoPipelineIngestTest {
         val rendered = source.lastRenderedPtsNanos
         val frames = sink.frames.get()
         Thread.sleep(600)
+        // Reopening the emulated camera after an ingest source can take >600 ms before its
+        // capture-time frames pass the ingest timeline's last PTS.
+        val moreFramesDeadline = System.nanoTime() + 2_000_000_000
+        while (sink.frames.get() <= frames + 5 && System.nanoTime() < moreFramesDeadline) {
+            Thread.sleep(50)
+        }
         assertEquals("source still driven after detaching", rendered, source.lastRenderedPtsNanos)
         // With a usable camera its frames (or black until its first) keep coming as well.
         assertTrue("no frames encoded after detaching", sink.frames.get() > frames + 5)
@@ -350,6 +358,71 @@ class VideoPipelineIngestTest {
         assertTrue("top left is dark: $topLeft", topLeft > 0.7)
         assertTrue("flipped: bottom left $bottomLeft", bottomLeft < 0.15)
         assertTrue("mirrored: top right $topRight", topRight < 0.15)
+    }
+
+    /** An RTMP scene with no publisher connected yet keeps the built-in camera released and shows black. */
+    @Test
+    fun keepCameraReleasedShowsBlackThenAcceptsSource() {
+        val stream = TestEncoder.encode(IngestVideoCodec.H264, WIDTH, HEIGHT, frames = 90)
+        val pipeline = pipeline()
+        pipeline.showIngestSource(null, keepCameraReleased = true)
+        pipeline.start()
+        Thread.sleep(300)
+        assertNull("camera opened while held off", pipeline.camera)
+        val darkSnap = pipeline.snapshot()
+        assertNotNull("snapshot must work while camera is held off", darkSnap)
+        val dark = darkSnap.luminance()
+        assertTrue("not black while waiting for publisher: $dark", dark < 0.02)
+
+        val source = source()
+        pipeline.showIngestSource(source, keepCameraReleased = true)
+        source.feed(stream)
+        val bright = pipeline.awaitLuminance(LATENCY / 1_000_000 + 1500) { it > 0.2 }
+        assertTrue("picture did not appear: $bright", bright > 0.2)
+
+        pipeline.showIngestSource(null, keepCameraReleased = true)
+        val darkAgain = pipeline.awaitLuminance(1000) { it < 0.02 }
+        assertTrue("not black after publisher left: $darkAgain", darkAgain < 0.02)
+        assertNull("camera opened after publisher left", pipeline.camera)
+    }
+
+    /** A None scene never opens the camera on start/recreation and still snapshots black + widgets. */
+    @Test
+    fun noneSceneKeepsCameraClosedAndSnapshotsBlackPlusWidgets() {
+        val pipeline = pipeline()
+        pipeline.showCamera = false
+        pipeline.showIngestSource(null, keepCameraReleased = true)
+        pipeline.start()
+        val widgetBitmap = Bitmap.createBitmap(160, 90, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
+        pipeline.setOverlays(
+            listOf(
+                Overlay(
+                    id = "widget",
+                    bitmap = widgetBitmap,
+                    x = 0f,
+                    y = 0f,
+                    width = (WIDTH / 2).toFloat(),
+                    height = (HEIGHT / 2).toFloat(),
+                ),
+            ),
+        )
+        val deadline = System.nanoTime() + 2_000_000_000L
+        var snap: Bitmap? = null
+        while (System.nanoTime() < deadline) {
+            val candidate = pipeline.snapshot()
+            if (candidate != null && candidate.luminance(16, WIDTH / 2 - 16, 16, HEIGHT / 2 - 16) > 0.7) {
+                snap = candidate
+                break
+            }
+            Thread.sleep(50)
+        }
+        assertNull("camera must never open for a None scene", pipeline.camera)
+        assertTrue("unexpected camera errors: $errors", errors.isEmpty())
+        assertNotNull("None scene snapshot must return black + widgets bitmap", snap)
+        val widgetLum = snap.luminance(16, WIDTH / 2 - 16, 16, HEIGHT / 2 - 16)
+        val blackLum = snap.luminance(WIDTH / 2 + 16, WIDTH - 16, HEIGHT / 2 + 16, HEIGHT - 16)
+        assertTrue("widget overlay missing in snapshot: $widgetLum", widgetLum > 0.7)
+        assertTrue("background not black in snapshot: $blackLum", blackLum < 0.02)
     }
 
     private companion object {

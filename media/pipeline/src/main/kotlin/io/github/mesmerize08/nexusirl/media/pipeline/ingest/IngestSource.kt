@@ -123,6 +123,10 @@ class IngestSource(
     var hasVideo = false
         private set
 
+    /** Total number of decoded frames rendered to the surface (for fresh-frame checks). */
+    private val renderedFrames = java.util.concurrent.atomic.AtomicLong()
+    val renderedFrameCount: Long get() = renderedFrames.get()
+
     /** The decoded picture size (cropped) as the decoder last reported it; null until known. */
     @Volatile
     var videoSize: Size? = null
@@ -266,6 +270,7 @@ class IngestSource(
             if (!videoDecoder.release(frame, render = true)) return@synchronized false
             if (outputNanos - (frame.ptsNanos + driftNanos) > frameIntervalNanos) schedule.onLate()
             lastRenderedPtsNanos = frame.ptsNanos
+            renderedFrames.incrementAndGet()
             hasVideo = true
             true
         }
@@ -297,6 +302,9 @@ class IngestSource(
         synchronized(endLock) {}
         shutdown()
     }
+
+    /** Ends this source with [reason] as if a decoder failed (test hook for reconnect proofs). */
+    fun simulateFailureForTest(reason: String = "Simulated decoder failure") = end(reason)
 
     // Video helpers: called with videoLock held.
 
@@ -476,6 +484,9 @@ class IngestSource(
         private val registry = IngestDecodingRegistry(MAX_DECODING)
 
         /** Sources that hold one of the [MAX_DECODING] places. */
+        val decodingSourceCount: Int get() = registry.count
+
+        /** Sources that hold one of the [MAX_DECODING] places (for module tests). */
         internal val decodingSources: Int get() = registry.count
     }
 }

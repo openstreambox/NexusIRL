@@ -68,6 +68,7 @@ class RtmpServer(
     private var executorThread: Thread? = null
 
     private val workerNumber = AtomicInteger()
+    private val nextSessionId = AtomicLong()
 
     // One more than the limit, which `clients` enforces: a worker that has just left `clients`
     // may not be back in the pool yet when the next connection is admitted.
@@ -180,8 +181,9 @@ class RtmpServer(
         // or not yet run (and dropped, as running is false).
         val stopPublishers = {
             for (id in publishers.keys.toList()) {
-                if (publishers.remove(id) != null) {
-                    notifyListener { listener.onPublishStop(id, SERVER_STOP) }
+                val removed = publishers.remove(id)
+                if (removed != null) {
+                    notifyListener { listener.onPublishStop(id, removed.sessionId, SERVER_STOP) }
                 }
             }
         }
@@ -212,6 +214,18 @@ class RtmpServer(
     fun connectedStreamIds(): Set<UUID> = publishers.keys.toSet()
 
     fun numberOfClients(): Int = synchronized(lock) { clients.size }
+
+    /**
+     * Closes the active publisher of [streamId] only if its session id is still [sessionId], so a
+     * late disconnect after decoder failure never affects a newer publisher on the same key.
+     */
+    fun disconnectPublisher(streamId: UUID, sessionId: Long, reason: String) {
+        val client = publishers[streamId] ?: return
+        if (client.sessionId != sessionId) {
+            return
+        }
+        client.requestClose(reason)
+    }
 
     /** The most media bytes all clients together had waiting for the listener (for tests). */
     internal fun peakQueuedMediaBytes(): Long = peakQueuedMediaBytes.get()
@@ -372,10 +386,10 @@ class RtmpServer(
         val old = publishers.put(id, client)
         if (old != null && old !== client) {
             log("rtmp-server: Client ${old.address} replaced by ${client.address}: $SAME_STREAM_KEY")
-            notifyListener { listener.onPublishStop(id, SAME_STREAM_KEY) }
+            notifyListener { listener.onPublishStop(id, old.sessionId, SAME_STREAM_KEY) }
             old.requestClose(SAME_STREAM_KEY)
         }
-        notifyListener { listener.onPublishStart(id) }
+        notifyListener { listener.onPublishStart(id, client.sessionId) }
     }
 
     /** A throwing listener is logged, so the calls after it still happen. */
@@ -396,6 +410,7 @@ class RtmpServer(
     }
 
     private inner class Client(val socket: Socket) : RtmpServerSession.Events {
+        val sessionId: Long = nextSessionId.incrementAndGet()
         val address: InetAddress = socket.inetAddress
         private val acceptedAt = clock.nanoTime()
 
@@ -584,7 +599,7 @@ class RtmpServer(
             val id = streamId ?: return
             executor.execute {
                 if (publishers.remove(id, this)) {
-                    listener.onPublishStop(id, reason)
+                    listener.onPublishStop(id, sessionId, reason)
                 }
             }
         }

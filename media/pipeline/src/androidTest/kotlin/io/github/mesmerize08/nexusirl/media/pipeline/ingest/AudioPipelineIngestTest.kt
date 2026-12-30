@@ -368,13 +368,16 @@ class AudioPipelineIngestTest {
     }
 
     /**
-     * A source that throws an Error kills the output thread: the microphone (or its silence)
-     * takes over at once, and asking for the same source again restarts the output.
+     * A source that throws an Error kills the output thread: silence takes over at once without
+     * opening the hardware microphone, [AudioPipeline.onIngestOutputEnded] fires, and asking for
+     * the same source again restarts the output.
      */
     @Test
     fun deadOutputGivesTheMicrophoneBack() {
         val sink = RecordingSink()
         val pipeline = pipeline(sink)
+        val endedCallbacks = AtomicInteger()
+        pipeline.onIngestOutputEnded = { endedCallbacks.incrementAndGet() }
         pipeline.start()
         Thread.sleep(500)
         assumeTrue("the microphone (or its silence) delivered nothing", sink.frames.size >= 5)
@@ -388,6 +391,9 @@ class AudioPipelineIngestTest {
         Thread.sleep(500)
         assertEquals(1, calls.get())
         assertTrue("the dead output thread is still there", ingestThreads().isEmpty())
+        assertTrue("hardware microphone must stay closed after ingest output dies", !pipeline.isHardwareMicrophoneOpen)
+        assertEquals("expected onIngestOutputEnded callback", 1, endedCallbacks.get())
+        assertEquals("level meter must drop to silence", -160f, pipeline.levelDbfs)
         assertNoOverlap(encoderInputs, 21_333)
         val pts = sink.frames.map { it.second }
         assertNoOverlap(pts, 21_333)
@@ -399,6 +405,23 @@ class AudioPipelineIngestTest {
         Thread.sleep(300)
         assertTrue("the same source again did not restart: ${calls.get()} calls", calls.get() >= 10)
         assertEquals(1, ingestThreads().size)
+    }
+
+    /** Starting without a hardware mic or switching to ingest silence never opens AudioRecord. */
+    @Test
+    fun ingestSilenceNeverOpensHardwareMicrophone() {
+        val sink = RecordingSink()
+        val pipeline = pipeline(sink)
+        pipeline.start(openMicrophone = false)
+        pipeline.useIngestSilence()
+        Thread.sleep(500)
+        assertTrue("hardware microphone opened while on ingest silence", !pipeline.isHardwareMicrophoneOpen)
+        assertEquals(-160f, pipeline.levelDbfs)
+        val frames = sink.frames.toList()
+        assertTrue("expected silent encoded frames, got ${frames.size}", frames.size >= 15)
+        pipeline.stop()
+        val chunks = decode(sink, frames)
+        assertTrue("expected decoded silent chunks", chunks.size >= 10 && chunks.none { it.first.loud() })
     }
 
     @Test

@@ -7,6 +7,16 @@ and versions follow [Semantic Versioning](https://semver.org) (0.x: anything may
 
 ### Added
 - Chat read aloud (Chat settings → Text to speech), as in Moblin: read incoming Twitch, Kick, YouTube and forwarded chat messages using Android's on-device voices, with per-language voice selection, rate, volume, username reading, pause between messages, subscribers-only, shared-chat, spam/link/command/mention/repeated-text filters, Bluetooth-speaker-only mode, Pause TTS and Skip current TTS quick buttons, and skip/clear queue controls.
+- RTMP server ingest, as in Moblin (RTMP server): receive H.264/HEVC video and AAC audio over
+  Wi-Fi or hotspot from an action camera, drone or second phone, pick any configured RTMP stream
+  as a scene's camera (releasing the built-in camera while selected) or as a network microphone
+  (manually, via auto-switch, or through a scene's microphone override), see a status badge while
+  the server runs and status in remote control (`topRight.rtmpServer`), and copy Wi-Fi publish
+  URLs. Off by default and never enabled by settings imports; keys stay in encrypted storage and
+  are never logged.
+  Cameras are never let in over mobile data, and its address is never shown. With several network
+  microphones, the order of an imported Moblin microphone list decides; otherwise the newest stream
+  comes first. A phone microphone that is busy after a network one is tried again every 3 seconds.
 - The desktop SRTLA receiver accepts `--bind ADDRESS`. Use `--bind 127.0.0.1` for local tests.
 - `moblin://` setup links can also set up remote control, after a separate confirmation.
 - Recordings are written to storage about once a second, so a crash, power loss or full disk costs

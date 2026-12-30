@@ -41,6 +41,9 @@ object SecretUnlock {
     /** Whether a field still holding [savedValue] (the saved, real value) must be unlocked first. */
     fun needsUnlock(savedValue: String, unlocked: Boolean): Boolean = !unlocked && StreamUrlSecrets.split(savedValue).second.isNotEmpty()
 
+    /** Whether a saved raw secret (such as an RTMP server stream key) must be unlocked first. */
+    fun needsUnlockSecret(savedSecret: String, unlocked: Boolean): Boolean = !unlocked && savedSecret.isNotEmpty()
+
     /** Calls [onUnlocked] on the main thread once the user has proven it is them. */
     fun authenticate(context: Context, onUnlocked: () -> Unit) {
         val deviceSecure = context.getSystemService(KeyguardManager::class.java)?.isDeviceSecure == true

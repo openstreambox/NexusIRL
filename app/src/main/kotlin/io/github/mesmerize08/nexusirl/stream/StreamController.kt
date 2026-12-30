@@ -14,6 +14,8 @@ import io.github.mesmerize08.nexusirl.chat.ChatSpeechController
 import io.github.mesmerize08.nexusirl.core.secrets.KeystoreSecretStore
 import io.github.mesmerize08.nexusirl.core.secrets.MissingSecretException
 import io.github.mesmerize08.nexusirl.effects.TextVariables
+import io.github.mesmerize08.nexusirl.ingest.IngestController
+import io.github.mesmerize08.nexusirl.ingest.IngestMicSelector
 import io.github.mesmerize08.nexusirl.location.LocationController
 import io.github.mesmerize08.nexusirl.media.pipeline.CameraFactors
 import io.github.mesmerize08.nexusirl.media.pipeline.CameraInfo
@@ -35,6 +37,7 @@ import io.github.mesmerize08.nexusirl.scene.BrowserWidgets
 import io.github.mesmerize08.nexusirl.scene.LutLoader
 import io.github.mesmerize08.nexusirl.scene.MapWidgets
 import io.github.mesmerize08.nexusirl.scene.SceneEngine
+import io.github.mesmerize08.nexusirl.settings.Database
 import io.github.mesmerize08.nexusirl.settings.QuickButtonType
 import io.github.mesmerize08.nexusirl.settings.SceneCamera
 import io.github.mesmerize08.nexusirl.settings.SceneSwitchTransition
@@ -282,6 +285,7 @@ object StreamController {
         ensureBundledLuts(context)
         applyQuickButtons(context)
         setTorch(false)
+        IngestController.onSettingsChanged(context)
         refreshScene(context)
         // Imported LUT files may reuse ids.
         LutLoader.clearCache()
@@ -374,7 +378,7 @@ object StreamController {
         val wanted = when (scene.camera) {
             SceneCamera.FRONT -> cameras.firstOrNull { it.isFront }
             SceneCamera.BACK -> cameras.firstOrNull { !it.isFront }
-            SceneCamera.NONE -> null
+            SceneCamera.NONE, SceneCamera.RTMP -> null
         }
         val force = settings(context).current.forceSceneSwitchTransition
         if (wanted != null && (force || wanted.id != mutableCamera.value.current?.id)) {
@@ -382,13 +386,22 @@ object StreamController {
         }
     }
 
+    /** The scene currently in effect: selected enabled scene, else first enabled scene. */
+    fun effectiveScene(database: Database): SettingsScene? = IngestMicSelector.effectiveScene(database.scenes, mutableSelectedSceneId.value)
+
     /** Pushes the selected scene (or the first enabled one) and its widgets to the compositor. */
     fun refreshScene(context: Context): SettingsScene? {
         val database = settings(context).current
-        val enabled = database.scenes.filter { it.enabled }
-        val scene = enabled.firstOrNull { it.id == mutableSelectedSceneId.value } ?: enabled.firstOrNull()
+        val scene = effectiveScene(database)
         mutableSelectedSceneId.value = scene?.id
+        Microphones.syncEffectiveScene(scene)
         pipeline?.showCamera = scene?.camera != SceneCamera.NONE
+        val wantedCamera = when (scene?.camera) {
+            SceneCamera.FRONT -> mutableCamera.value.cameras.firstOrNull { it.isFront }?.id ?: cameraId
+            SceneCamera.BACK -> mutableCamera.value.cameras.firstOrNull { !it.isFront }?.id ?: cameraId
+            else -> cameraId
+        }
+        IngestController.applySceneToPipeline(pipeline, scene, wantedCamera)
         scenes(context).setScene(scene, database.widgets)
         val browserWidgetIds = scene?.widgets.orEmpty().map { it.widgetId }.toSet()
         browsers(
@@ -435,9 +448,20 @@ object StreamController {
     val audioChannels: Int
         get() = sharedAudio?.channels ?: 1
 
+    /** Channels new ingest sources must output so they match [SharedAudio]'s pipeline (spec §11). */
+    fun audioChannelsTarget(context: Context): Int =
+        sharedAudio?.activeChannels ?: if (settings(context).current.audio.preferStereoMic) 2 else 1
+
+    /** Called by [IngestController] when a publisher starts, stops or ends. Main thread. */
+    fun onIngestChanged(context: Context) {
+        refreshScene(context)
+        sharedAudio?.refreshIngest()
+    }
+
     private fun audio(context: Context): SharedAudio = sharedAudio ?: SharedAudio(
         context,
         stereo = { settings(context).current.audio.preferStereoMic },
+        videoDelayNanos = { 1_000_000_000L / (pipeline?.settings?.fps ?: 30) },
         control = captureControl::post,
     ).also {
         sharedAudio = it
@@ -533,6 +557,7 @@ object StreamController {
         obsStream?.let(ObsController::onGoLive)
         // Upstream starts looking up the YouTube live video when going live.
         ChatController.fetchYouTubeVideoId()
+        IngestController.updateLifecycle(context, uiVisible = uiVisible, live = isLive, recording = activeRecording != null)
         updateForegroundService(context)
         return null
     }
@@ -645,6 +670,7 @@ object StreamController {
         val active = ActiveRecording()
         activeRecording = active
         mutableRecording.value = RecordingState(name, SystemClock.elapsedRealtime())
+        IngestController.updateLifecycle(context, uiVisible = uiVisible, live = isLive, recording = activeRecording != null)
         updateForegroundService(context)
         val appContext = context.applicationContext
         val files = recordingFiles(context)
@@ -834,6 +860,7 @@ object StreamController {
 
     private fun afterCaptureEnded(context: Context) {
         updateForegroundService(context)
+        IngestController.updateLifecycle(context, uiVisible = uiVisible, live = isLive, recording = activeRecording != null)
         if (isCapturing) {
             return
         }
@@ -890,6 +917,7 @@ object StreamController {
     @SuppressLint("StaticFieldLeak") // Holds only the application context.
     private var pipeline: VideoPipeline? = null
     private var uiVisible = false
+    internal val isUiVisibleForTest: Boolean get() = uiVisible
     private var cameraId: String? = null
     private val mutableCamera = MutableStateFlow(CameraUiState())
     val camera: StateFlow<CameraUiState> = mutableCamera
@@ -914,6 +942,7 @@ object StreamController {
     fun setUiVisible(context: Context, visible: Boolean) {
         android.util.Log.d(TAG, "UI visible $visible, live ${session != null}, recording ${activeRecording != null}")
         uiVisible = visible
+        IngestController.updateLifecycle(context, uiVisible = visible, live = isLive, recording = activeRecording != null)
         if (visible) {
             refreshPreview(context)
         } else if (!isCapturing) {
@@ -963,11 +992,15 @@ object StreamController {
         created.displayRotationDegrees = displayRotationDegrees
         created.stabilization = settings(context).current.videoStabilizationMode != VideoStabilizationMode.OFF
         created.torchLevel = TorchStrength.clamp(settings(context).current.torchLevel)
+        // Spec §11: attach RTMP/None before start() so the built-in camera is never opened.
+        val currentScene = effectiveScene(settings(context).current)
+        IngestController.attachToNewPipeline(created, currentScene)
         created.start(cameraId)
         previewSurface?.let { created.setPreviewSurface(it) }
         pipeline = created
         scenes(context).setPipeline(created)
         refreshScene(context)
+        sharedAudio?.refreshIngest()
         applyEffects(context)
         refreshLuts(context)
         if (mutableCamera.value.cameras.isEmpty()) {

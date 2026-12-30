@@ -1,13 +1,10 @@
 package io.github.mesmerize08.nexusirl.media.pipeline
 
-import android.annotation.SuppressLint
-import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTimestamp
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
-import android.media.MediaRecorder
 import io.github.mesmerize08.nexusirl.core.clock.MediaTime
 import io.github.mesmerize08.nexusirl.media.pipeline.ingest.BufferedAudioClock
 import io.github.mesmerize08.nexusirl.media.pipeline.ingest.IngestSource
@@ -28,26 +25,55 @@ class AudioPipeline(
     /** 1 (mono) or 2 (stereo). */
     val channels: Int = 1,
 ) {
-    private val channelMask = if (channels == 2) AudioFormat.CHANNEL_IN_STEREO else AudioFormat.CHANNEL_IN_MONO
-    private var record: AudioRecord? = null
-    private var captureThread: Thread? = null
+    /** The one microphone capture and silence loop running now; written with [switchLock] held. */
+    @Volatile
+    private var microphone: MicrophoneCapture? = null
+    private var silence: SilenceLoop? = null
     private val encoders = CopyOnWriteArrayList<Encoder>()
 
     @Volatile
     private var running = false
 
-    /** Serialises [switchIngest] calls. */
+    /** Opens the hardware microphone, null when it is busy or not allowed (replaced in tests). */
+    @Volatile
+    internal var openRecorder: () -> MicrophoneRecorder? = { AndroidMicrophoneRecorder.open(sampleRate, channels) }
+
+    /** Waits for the silence loop's next chunk (replaced in tests). */
+    @Volatile
+    internal var silenceWait: (nanos: Long) -> Unit = { Thread.sleep(it / 1_000_000, (it % 1_000_000).toInt()) }
+
+    /** Serialises [switchIngest], [start] and [stop] calls. */
     private val switchLock = Any()
 
     /**
-     * Held while one chunk is gained, measured and fed, so the microphone and the ingest output
-     * never feed at once and a switch takes effect between two chunks.
+     * Held while one chunk is gained, measured and fed, so the microphone, silence loop and
+     * ingest output never feed at once and a switch takes effect between two chunks.
      */
     private val feedLock = Any()
 
     /** The ingest audio sent instead of the microphone; written with [feedLock] held. */
     @Volatile
     private var ingestOutput: IngestOutput? = null
+
+    /**
+     * When true (a network microphone or silence is selected), hardware capture never feeds and
+     * [microphone] stays closed; if [ingestOutput] is null or ends on its own, [silence] sends
+     * silence instead of falling back to the phone's microphone. Guarded by [feedLock].
+     */
+    @Volatile
+    private var suppressHardwareMicrophone = false
+
+    /** Called when an active [IngestOutput] thread ends unexpectedly on its own. */
+    @Volatile
+    var onIngestOutputEnded: (() -> Unit)? = null
+
+    /** True while the hardware [AudioRecord] is currently open. */
+    val isHardwareMicrophoneOpen: Boolean
+        get() = microphone != null
+
+    /** True while an [IngestOutput] thread is currently alive and feeding. */
+    val isIngestOutputRunning: Boolean
+        get() = ingestOutput?.isAlive == true
 
     /**
      * Where the chunk fed last ends, from either source (guarded by [feedLock]). Microphone audio
@@ -72,7 +98,7 @@ class AudioPipeline(
     /** Routes capture to [device] (null: system default). Works while recording. */
     fun setPreferredDevice(device: android.media.AudioDeviceInfo?) {
         preferredDevice = device
-        record?.setPreferredDevice(device)
+        microphone?.setPreferredDevice(device)
     }
 
     /** False when the microphone could not be opened and silence is sent instead. */
@@ -85,32 +111,107 @@ class AudioPipeline(
     var levelDbfs = -160f
         private set
 
-    @SuppressLint("MissingPermission")
-    fun start() {
-        val minimum = AudioRecord.getMinBufferSize(sampleRate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
-        val record = AudioRecord(
-            MediaRecorder.AudioSource.CAMCORDER,
-            sampleRate,
-            channelMask,
-            AudioFormat.ENCODING_PCM_16BIT,
-            max(minimum, sampleRate * channels * 2 / 10),
-        )
+    /**
+     * Starts audio capture. When [openMicrophone] is false (a network microphone is selected),
+     * no hardware [AudioRecord] is opened; the silence loop runs as fallback until a hardware
+     * microphone is explicitly selected.
+     */
+    fun start(openMicrophone: Boolean = true) {
+        synchronized(switchLock) {
+            running = true
+            if (openMicrophone) {
+                synchronized(feedLock) { suppressHardwareMicrophone = false }
+                ensureHardwareRunning()
+            } else {
+                synchronized(feedLock) {
+                    suppressHardwareMicrophone = true
+                    if (ingestOutput == null) levelDbfs = -160f
+                }
+                ensureSilenceRunning()
+            }
+        }
+    }
+
+    /**
+     * Tries again to open a hardware microphone that was busy or not allowed when capture switched
+     * to it. True when it is open now; until then silence goes on.
+     */
+    fun retryHardwareMicrophone(): Boolean = synchronized(switchLock) {
+        if (!running || suppressHardwareMicrophone) {
+            return false
+        }
+        switchToHardware()
+        if (microphone != null) {
+            stopSilence()
+        }
+        microphone != null
+    }
+
+    /** Opens the hardware microphone if it is not open; sends silence when there is none. */
+    private fun ensureHardwareRunning() {
+        if (microphone != null) {
+            return
+        }
         // No permission, or the microphone is busy: send silence so the stream stays valid (MPEG-TS
         // output needs an audio track, and many RTMP ingests reject video-only streams).
-        val microphone = record.takeIf { it.state == AudioRecord.STATE_INITIALIZED } ?: run {
-            record.release()
-            null
+        val recorder = openRecorder()
+        if (recorder == null) {
+            microphoneAvailable = false
+            ensureSilenceRunning()
+            return
         }
-        microphoneAvailable = microphone != null
-        microphone?.let { mic -> preferredDevice?.let { mic.setPreferredDevice(it) } }
-        this.record = microphone
-        running = true
-        captureThread = if (microphone != null) {
-            microphone.startRecording()
-            Thread({ capture(microphone) }, "audio-capture")
-        } else {
-            Thread({ silence() }, "audio-silence")
-        }.apply { start() }
+        startCapture(recorder, mustRecord = false)
+    }
+
+    /**
+     * [ensureHardwareRunning] while capture already runs: whatever fails counts as a microphone
+     * that is not available, also one that opens but does not record because another app has it.
+     */
+    private fun switchToHardware() {
+        if (microphone == null) {
+            try {
+                openRecorder()?.let { startCapture(it, mustRecord = true) }
+            } catch (e: Throwable) {
+                // Throwable: a thread that cannot start throws OutOfMemoryError.
+                android.util.Log.w(TAG, "The microphone could not be opened: $e")
+            }
+        }
+        if (microphone == null) {
+            microphoneAvailable = false
+            ensureSilenceRunning()
+        }
+    }
+
+    private fun startCapture(recorder: MicrophoneRecorder, mustRecord: Boolean) {
+        val capture = MicrophoneCapture(recorder)
+        try {
+            preferredDevice?.let { recorder.setPreferredDevice(it) }
+            recorder.start()
+            check(!mustRecord || recorder.isRecording) { "The microphone is busy" }
+            microphoneAvailable = true
+            microphone = capture
+            capture.start()
+        } catch (e: Throwable) {
+            microphone = null
+            capture.releaseUnstarted()
+            throw e
+        }
+    }
+
+    private fun stopHardware() {
+        microphone?.stop()
+        microphone = null
+    }
+
+    private fun ensureSilenceRunning() {
+        if (silence == null) {
+            silence = SilenceLoop().apply { start() }
+        }
+    }
+
+    private fun stopSilence() {
+        silence?.stop()
+        silence = null
     }
 
     /**
@@ -140,10 +241,11 @@ class AudioPipeline(
     }
 
     /**
-     * Sends [source]'s audio to the encoders instead of the microphone; null goes back to the
-     * microphone. The output for time t is the source's chunk for t - [videoDelayNanos], so it
-     * lines up with a picture shown that much after its selection time (the video pipeline's
-     * one-frame latch lag). The source must have [channels] channels. [stop] forgets the source.
+     * Sends [source]'s audio to the encoders instead of the microphone (and closes any open
+     * hardware [AudioRecord]); null opens and goes back to the hardware microphone. The output for
+     * time t is the source's chunk for t - [videoDelayNanos], so it lines up with a picture shown
+     * that much after its selection time (the video pipeline's one-frame latch lag). The source
+     * must have [channels] channels. [stop] forgets the source.
      *
      * @param videoDelayNanos the VIDEO PIPELINE's frame interval, 1e9 / its fps (the latch lag of
      *   the picture the audio goes with); ignored with a null [source].
@@ -152,103 +254,112 @@ class AudioPipeline(
         require(source == null || source.outputChannels == channels) {
             "The ingest source has ${source?.outputChannels} audio channels, the pipeline $channels"
         }
-        switchIngest(source, videoDelayNanos, source?.let { it::audioChunk })
+        switchIngest(source, videoDelayNanos, source?.let { it::audioChunk }, holdHardwareOff = source != null)
+    }
+
+    /**
+     * Sends silence without opening the hardware microphone (used while a network microphone is
+     * selected whose source is missing, ended or has another channel count, or when no microphone
+     * is selected).
+     */
+    fun useIngestSilence() {
+        switchIngest(null, 0L, null, holdHardwareOff = true)
     }
 
     /** [useIngestAudio] with any chunk provider (for tests). */
     internal fun useIngestChunks(chunks: ((outputNanos: Long) -> ShortArray?)?, videoDelayNanos: Long = 0) {
-        switchIngest(chunks, videoDelayNanos, chunks)
+        switchIngest(chunks, videoDelayNanos, chunks, holdHardwareOff = chunks != null)
     }
 
-    private fun switchIngest(key: Any?, videoDelayNanos: Long, chunks: ((Long) -> ShortArray?)?) {
+    private fun switchIngest(key: Any?, videoDelayNanos: Long, chunks: ((Long) -> ShortArray?)?, holdHardwareOff: Boolean) {
         synchronized(switchLock) {
             val old = ingestOutput
-            if (old?.key === key && (old == null || (old.videoDelayNanos == videoDelayNanos && old.isAlive))) {
+            val sameOutput = old?.key === key && (old == null || (old.videoDelayNanos == videoDelayNanos && old.isAlive))
+            val hardwareReady = !running || holdHardwareOff || microphone != null || !microphoneAvailable
+            if (sameOutput && suppressHardwareMicrophone == holdHardwareOff && hardwareReady) {
                 return
             }
             val output = if (key != null && chunks != null) IngestOutput(key, videoDelayNanos, chunks) else null
+            if (running) {
+                if (holdHardwareOff) {
+                    // Ready before the swap so silence covers null sources or a dead output thread.
+                    ensureSilenceRunning()
+                } else {
+                    // Open hardware capture before stopping the old ingest output to avoid a gap.
+                    switchToHardware()
+                }
+            }
             // Replaced in one step: the old output cannot feed any more, and either the new one
-            // feeds next or (null) the microphone does from its next read. Nothing in between.
+            // feeds next, or silence does (holdHardwareOff), or the hardware microphone does.
             synchronized(feedLock) {
+                suppressHardwareMicrophone = holdHardwareOff
                 ingestOutput = output
                 if (output == null) resetSilentLevel()
             }
             old?.stop()
+            if (running) {
+                if (holdHardwareOff) {
+                    stopHardware()
+                } else if (microphone != null) {
+                    stopSilence()
+                }
+            }
             try {
                 output?.start()
             } catch (e: Throwable) {
-                // A thread that cannot start (OutOfMemoryError): back to the microphone.
-                synchronized(feedLock) { if (ingestOutput === output) ingestOutput = null }
+                // A thread that cannot start (OutOfMemoryError): silence takes over (holdHardwareOff).
+                synchronized(feedLock) {
+                    if (ingestOutput === output) {
+                        ingestOutput = null
+                        resetSilentLevel()
+                    }
+                }
                 throw e
             }
         }
     }
 
-    /** The no-microphone silence does not measure: do not leave a source's level up (feedLock held). */
+    /** Silence does not measure: do not leave a source's level up (feedLock held). */
     private fun resetSilentLevel() {
-        if (!microphoneAvailable) levelDbfs = -160f
+        if (suppressHardwareMicrophone || !microphoneAvailable) levelDbfs = -160f
     }
 
     private fun framesToNanos(frames: Int) = frames * 1_000_000_000L / sampleRate
 
     fun stop() {
-        switchIngest(null, 0, null)
-        running = false
-        captureThread?.join(1_000)
-        record?.run {
-            stop()
-            release()
-        }
-        record = null
-        encoders.forEach { it.release() }
-        encoders.clear()
-    }
-
-    private fun capture(record: AudioRecord) {
-        val chunkFrames = 1024
-        val pcm = ShortArray(chunkFrames * channels)
-        val timestamp = AudioTimestamp()
-        var framesRead = 0L
-        val clock = MicrophoneClock(sampleRate) { android.util.Log.i(TAG, it) }
-        var windowStart = System.nanoTime()
-        var windowFrames = 0L
-        while (running) {
-            val read = record.read(pcm, 0, pcm.size)
-            if (read < 0) {
-                // E.g. ERROR_DEAD_OBJECT after the audio device went away: don't spin.
-                Thread.sleep(20)
-                continue
+        synchronized(switchLock) {
+            running = false
+            val old = ingestOutput
+            synchronized(feedLock) {
+                ingestOutput = null
+                suppressHardwareMicrophone = false
+                microphone?.active = false
+                silence?.active = false
             }
-            if (read == 0) {
-                continue
-            }
-            val frames = read / channels
-            val pts = clock.next(presentationTimeNanos(record, timestamp, framesRead), frames)
-            framesRead += frames
-            windowFrames += frames
-            val now = System.nanoTime()
-            if (now - windowStart >= 1_000_000_000) {
-                val dropped = encoders.joinToString { "${it.format} ${it.droppedChunks}" }
-                android.util.Log.d(
-                    "AudioPipeline",
-                    "Captured ${windowFrames * 1_000_000_000L / (now - windowStart)} frames/s, dropped chunks $dropped",
-                )
-                windowStart = now
-                windowFrames = 0
-            }
-            feedFromMicrophone(pcm, read, pts, measure = true)
+            old?.stop()
+            stopHardware()
+            stopSilence()
+            encoders.forEach { it.release() }
+            encoders.clear()
         }
     }
 
     /**
-     * Feeds a microphone chunk (or the no-microphone silence), unless ingest audio is sent instead.
-     * The frames before the end of the chunk fed last are cut off (a chunk entirely before it is
-     * skipped), so chunks never overlap: after ingest audio, and when the microphone's time was
-     * re-anchored back on its clock.
+     * Feeds a microphone chunk (or silence), unless ingest audio is sent instead. Hardware capture
+     * never feeds while [suppressHardwareMicrophone] is true. The frames before the end of the
+     * chunk fed last are cut off (a chunk entirely before it is skipped), so chunks never overlap:
+     * after ingest audio, and when the microphone's time was re-anchored back on its clock.
+     * A [feeder] stopped meanwhile never feeds, however late its thread gets here.
      */
-    private fun feedFromMicrophone(pcm: ShortArray, count: Int, pts: Long, measure: Boolean) {
+    private fun feedFromMicrophone(feeder: Feeder, pcm: ShortArray, count: Int, pts: Long, measure: Boolean, isSilence: Boolean) {
         synchronized(feedLock) {
-            if (ingestOutput != null) {
+            if (!feeder.active || ingestOutput != null) {
+                return
+            }
+            if (!isSilence && suppressHardwareMicrophone) {
+                return
+            }
+            if (isSilence && !suppressHardwareMicrophone && microphoneAvailable) {
                 return
             }
             var samples = pcm
@@ -274,6 +385,9 @@ class AudioPipeline(
 
     private companion object {
         const val TAG = "AudioPipeline"
+
+        /** How long a stopped microphone or silence thread is waited for. */
+        const val STOP_TIMEOUT_MILLIS = 1_000L
 
         /** Ingest output: frames per chunk (spec §5). */
         const val INGEST_CHUNK_FRAMES = 1024
@@ -322,12 +436,17 @@ class AudioPipeline(
                 // Nothing may escape this thread.
                 android.util.Log.e(TAG, "Ingest audio output stopped", e)
             } finally {
-                // Ended on its own (a failure): the microphone, or its silence, takes over at once.
+                // Ended on its own (a failure): silence takes over at once while hardware stays closed.
+                var endedUnexpectedly = false
                 synchronized(feedLock) {
                     if (ingestOutput === this) {
                         ingestOutput = null
                         resetSilentLevel()
+                        endedUnexpectedly = active
                     }
+                }
+                if (endedUnexpectedly) {
+                    onIngestOutputEnded?.invoke()
                 }
             }
         }
@@ -369,28 +488,136 @@ class AudioPipeline(
         }
     }
 
-    /** Silence in real time on the host clock, for when there is no microphone. */
-    private fun silence() {
-        val chunkFrames = 1024
-        val chunkNanos = chunkFrames * 1_000_000_000L / sampleRate
-        val pcm = ShortArray(chunkFrames * channels)
-        val start = System.nanoTime()
-        var chunks = 0L
-        levelDbfs = -160f
-        while (running) {
-            val pts = start + chunks * chunkNanos
-            val wait = pts + chunkNanos - System.nanoTime()
-            if (wait > 0) {
-                Thread.sleep(wait / 1_000_000, (wait % 1_000_000).toInt())
+    /**
+     * One thread that feeds until it is stopped. It belongs to a single start: capture that starts
+     * again gets a new one, so a thread that was slow to stop can neither feed nor run on.
+     */
+    private abstract inner class Feeder(name: String) {
+        protected val thread = Thread({ run() }, name)
+
+        /** Never true again once false; [stop] clears it with [feedLock] held. */
+        @Volatile
+        var active = true
+
+        fun start() = thread.start()
+
+        open fun stop() {
+            synchronized(feedLock) { active = false }
+            thread.join(STOP_TIMEOUT_MILLIS)
+        }
+
+        protected abstract fun run()
+    }
+
+    /** Hardware microphone capture. Its thread releases [recorder], when it is done with it. */
+    private inner class MicrophoneCapture(private val recorder: MicrophoneRecorder) : Feeder("audio-capture") {
+        /** Guarded by itself: only one thread stops, changes or releases the recorder at a time. */
+        private val recorderLock = Any()
+        private var released = false
+
+        fun setPreferredDevice(device: android.media.AudioDeviceInfo?) = withRecorder { it.setPreferredDevice(device) }
+
+        /** Stops the recorder first, which ends a read that would block for long. */
+        override fun stop() {
+            synchronized(feedLock) { active = false }
+            stopRecorder()
+            super.stop()
+        }
+
+        /** For a capture whose thread never ran. */
+        fun releaseUnstarted() {
+            active = false
+            stopRecorder()
+            releaseRecorder()
+        }
+
+        override fun run() {
+            try {
+                capture()
+            } finally {
+                releaseRecorder()
             }
-            chunks++
-            feedFromMicrophone(pcm, pcm.size, pts, measure = false)
+        }
+
+        private fun stopRecorder() = withRecorder {
+            try {
+                it.stop()
+            } catch (_: IllegalStateException) {
+                // Already stopped.
+            }
+        }
+
+        private fun releaseRecorder() = withRecorder {
+            released = true
+            it.release()
+        }
+
+        private inline fun withRecorder(use: (MicrophoneRecorder) -> Unit) = synchronized(recorderLock) {
+            if (!released) {
+                use(recorder)
+            }
+        }
+
+        private fun capture() {
+            val chunkFrames = 1024
+            val pcm = ShortArray(chunkFrames * channels)
+            val timestamp = AudioTimestamp()
+            var framesRead = 0L
+            val clock = MicrophoneClock(sampleRate) { android.util.Log.i(TAG, it) }
+            var windowStart = System.nanoTime()
+            var windowFrames = 0L
+            while (active) {
+                val read = recorder.read(pcm)
+                if (read < 0) {
+                    // E.g. ERROR_DEAD_OBJECT after the audio device went away: don't spin.
+                    Thread.sleep(20)
+                    continue
+                }
+                if (read == 0) {
+                    continue
+                }
+                val frames = read / channels
+                val pts = clock.next(presentationTimeNanos(recorder, timestamp, framesRead), frames)
+                framesRead += frames
+                windowFrames += frames
+                val now = System.nanoTime()
+                if (now - windowStart >= 1_000_000_000) {
+                    val dropped = encoders.joinToString { "${it.format} ${it.droppedChunks}" }
+                    android.util.Log.d(
+                        "AudioPipeline",
+                        "Captured ${windowFrames * 1_000_000_000L / (now - windowStart)} frames/s, dropped chunks $dropped",
+                    )
+                    windowStart = now
+                    windowFrames = 0
+                }
+                feedFromMicrophone(this, pcm, read, pts, measure = true, isSilence = false)
+            }
+        }
+    }
+
+    /** Silence in real time on the host clock, for when no hardware microphone is active. */
+    private inner class SilenceLoop : Feeder("audio-silence") {
+        override fun run() {
+            val chunkFrames = 1024
+            val chunkNanos = chunkFrames * 1_000_000_000L / sampleRate
+            val pcm = ShortArray(chunkFrames * channels)
+            val start = System.nanoTime()
+            var chunks = 0L
+            while (active) {
+                val pts = start + chunks * chunkNanos
+                val wait = pts + chunkNanos - System.nanoTime()
+                if (wait > 0) {
+                    silenceWait(wait)
+                }
+                chunks++
+                feedFromMicrophone(this, pcm, pcm.size, pts, measure = false, isSilence = true)
+            }
         }
     }
 
     /** PTS of the first frame of the next read, from AudioRecord's monotonic timestamp. */
-    private fun presentationTimeNanos(record: AudioRecord, timestamp: AudioTimestamp, framesRead: Long): Long =
-        if (record.getTimestamp(timestamp, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS) {
+    private fun presentationTimeNanos(recorder: MicrophoneRecorder, timestamp: AudioTimestamp, framesRead: Long): Long =
+        if (recorder.readTimestamp(timestamp)) {
             timestamp.nanoTime + (framesRead - timestamp.framePosition) * 1_000_000_000L / sampleRate
         } else {
             // Fallback: the buffer just read ends roughly now.

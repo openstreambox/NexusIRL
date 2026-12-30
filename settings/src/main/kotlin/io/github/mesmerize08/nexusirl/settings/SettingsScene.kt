@@ -253,7 +253,7 @@ data class SettingsSceneWidget(
 }
 
 /** The camera a scene shows, simplified from upstream `SettingsSceneCameraPosition`. */
-enum class SceneCamera { BACK, FRONT, NONE }
+enum class SceneCamera { BACK, FRONT, NONE, RTMP }
 
 /** Upstream `SettingsScene` (v1 subset). */
 @KeepGeneratedSerializer
@@ -276,11 +276,12 @@ data class SettingsScene(
 ) : SwiftPreserving {
     object Serializer : SwiftPreservingSerializer<SettingsScene>(generatedSerializer())
 
-    /** Upstream back positions (incl. multi-camera) use the back camera; ingest sources are not supported yet. */
+    /** Upstream back positions (incl. multi-camera) use the back camera. */
     val camera: SceneCamera
         get() = when (cameraPosition) {
             "Front" -> SceneCamera.FRONT
             "None" -> SceneCamera.NONE
+            "RTMP" -> SceneCamera.RTMP
             else -> SceneCamera.BACK
         }
 }

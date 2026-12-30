@@ -43,6 +43,7 @@ import io.github.mesmerize08.nexusirl.R
 import io.github.mesmerize08.nexusirl.scene.SceneEngine
 import io.github.mesmerize08.nexusirl.settings.HorizontalAlignment
 import io.github.mesmerize08.nexusirl.settings.MoblinSettingsUrl.Companion.makeUniqueName
+import io.github.mesmerize08.nexusirl.settings.SceneCamera
 import io.github.mesmerize08.nexusirl.settings.SceneSwitchTransition
 import io.github.mesmerize08.nexusirl.settings.SettingsScene
 import io.github.mesmerize08.nexusirl.settings.SettingsSceneWidget
@@ -52,6 +53,7 @@ import io.github.mesmerize08.nexusirl.settings.SettingsWidgetChat
 import io.github.mesmerize08.nexusirl.settings.SettingsWidgetMap
 import io.github.mesmerize08.nexusirl.settings.WidgetAlignment
 import io.github.mesmerize08.nexusirl.settings.WidgetType
+import io.github.mesmerize08.nexusirl.stream.Microphones
 import io.github.mesmerize08.nexusirl.stream.StreamController
 import java.io.File
 import java.util.UUID
@@ -103,8 +105,13 @@ fun ScenesScreen(store: SettingsStore, onEdit: (UUID) -> Unit, onWidgets: () -> 
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable { onEdit(scene.id) }) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(scene.name, style = MaterialTheme.typography.titleMedium)
+                    val cameraLabel = if (scene.camera == SceneCamera.RTMP) {
+                        database.rtmpServer.streams.firstOrNull { it.id == scene.rtmpCameraId }?.camera ?: scene.cameraPosition
+                    } else {
+                        scene.cameraPosition
+                    }
                     Text(
-                        "${scene.cameraPosition} · ${scene.widgets.size} ${stringResource(R.string.widgets).lowercase()}",
+                        "$cameraLabel · ${scene.widgets.size} ${stringResource(R.string.widgets).lowercase()}",
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
@@ -136,7 +143,26 @@ fun SceneEditorScreen(store: SettingsStore, sceneId: UUID, onEditWidget: (UUID) 
     var layoutOf by remember { mutableStateOf<UUID?>(null) }
 
     fun update(transform: (SettingsScene) -> SettingsScene) {
-        store.update { db -> db.copy(scenes = db.scenes.map { if (it.id == sceneId) transform(it) else it }) }
+        store.update { db ->
+            db.copy(scenes = db.scenes.map { if (it.id == sceneId) transform(it) else it })
+        }
+    }
+
+    val cameraOptions = remember(database.rtmpServer.streams) {
+        CAMERAS.map { Pair<String, UUID?>(it, null) to it } +
+            database.rtmpServer.streams.map { Pair<String, UUID?>("RTMP", it.id) to it.camera }
+    }
+    val selectedCameraOption = if (scene.camera == SceneCamera.RTMP) {
+        cameraOptions.firstOrNull { it.first.second == scene.rtmpCameraId }?.first ?: ("Back" to null)
+    } else {
+        (scene.cameraPosition.takeIf { it in CAMERAS } ?: "Back") to null
+    }
+    val connectedMics by Microphones.mics.collectAsState()
+    val micOptions = remember(database.rtmpServer.streams, connectedMics) {
+        val network = database.rtmpServer.streams.map { it.micId to it.camera }
+        val networkIds = network.map { it.first }.toSet()
+        val hardware = connectedMics.filter { it.id !in networkIds }.map { it.id to it.name }
+        network + hardware
     }
 
     Page(
@@ -153,11 +179,36 @@ fun SceneEditorScreen(store: SettingsStore, sceneId: UUID, onEditWidget: (UUID) 
         )
         ChoiceField(
             label = stringResource(R.string.camera),
-            value = scene.cameraPosition.takeIf { it in CAMERAS } ?: "Back",
-            options = CAMERAS,
-            display = { it },
-            onChange = { camera -> update { it.copy(cameraPosition = camera) } },
+            value = selectedCameraOption,
+            options = cameraOptions.map { it.first },
+            display = { choice -> cameraOptions.firstOrNull { it.first == choice }?.second ?: choice.first },
+            onChange = { (position, rtmpId) ->
+                update { current ->
+                    if (rtmpId != null) {
+                        current.copy(cameraPosition = "RTMP", rtmpCameraId = rtmpId)
+                    } else {
+                        current.copy(cameraPosition = position)
+                    }
+                }
+            },
         )
+        SwitchRow(stringResource(R.string.override_mic), scene.overrideMic) { on ->
+            update { current ->
+                val defaultMic = if (on && current.micId.isEmpty()) micOptions.firstOrNull()?.first.orEmpty() else current.micId
+                current.copy(overrideMic = on, micId = defaultMic)
+            }
+        }
+        if (scene.overrideMic && micOptions.isNotEmpty()) {
+            val selectedMicId = scene.micId.takeIf { id -> micOptions.any { it.first == id } } ?: micOptions.first().first
+            ChoiceField(
+                label = stringResource(R.string.microphone),
+                value = selectedMicId,
+                options = micOptions.map { it.first },
+                display = { id -> micOptions.firstOrNull { it.first == id }?.second ?: id },
+                onChange = { micId -> update { it.copy(micId = micId) } },
+            )
+            Text(stringResource(R.string.override_mic_help), style = MaterialTheme.typography.bodySmall)
+        }
         HorizontalDivider()
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
             Text(stringResource(R.string.widgets), style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
