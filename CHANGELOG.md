@@ -9,6 +9,11 @@ and versions follow [Semantic Versioning](https://semver.org) (0.x: anything may
 - Chat read aloud (Chat settings → Text to speech), as in Moblin: read incoming Twitch, Kick, YouTube and forwarded chat messages using Android's on-device voices, with per-language voice selection, rate, volume, username reading, pause between messages, subscribers-only, shared-chat, spam/link/command/mention/repeated-text filters, Bluetooth-speaker-only mode, Pause TTS and Skip current TTS quick buttons, and skip/clear queue controls.
 - The desktop SRTLA receiver accepts `--bind ADDRESS`. Use `--bind 127.0.0.1` for local tests.
 - `moblin://` setup links can also set up remote control, after a separate confirmation.
+- Recordings are written to storage about once a second, so a crash, power loss or full disk costs
+  only the last few seconds, and the file still plays and seeks. A recording left unfinished is
+  repaired and saved on the next launch, without holding up going live or a new recording. A full
+  disk or storage that is too slow stops the recording with a notice while a live stream keeps
+  running. When no video arrives, the recording goes on with sound only and says so.
 
 ### Fixed
 - The picture no longer falls behind the sound on a phone that misses frames.

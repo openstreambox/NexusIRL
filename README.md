@@ -58,9 +58,8 @@ Not ported yet: ingest servers (RTMP, SRT and RIST input), WHIP, face and backgr
 VTuber widgets and YouTube sign-in. The [port plan](docs/PORT_PLAN.md) lists everything with its
 status.
 
-**Known limitation:** a recording becomes playable only when recording stops normally. If the app
-is closed by force, crashes or the battery runs out while recording, that recording is lost (the
-stream itself is not affected). Crash-safe recording is planned.
+**Recordings survive a crash:** if the app is closed by force, crashes or the battery runs out while
+recording, only the last few seconds are lost. The app saves the rest the next time it is opened.
 
 ## Install
 

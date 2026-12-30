@@ -120,6 +120,8 @@
     <string name="recording_failed">Recording failed: nothing was recorded.</string>
     <string name="recording_cut_short">Recording saved to Movies/NexusIRL, but it stops early: writing the file failed (is storage full?)</string>
     <string name="recording_not_finished">Recording failed: the file could not be finished (is storage full?)</string>
+    <string name="recording_still_saving">Storage is slow: the recording is still being saved.</string>
+    <string name="recording_sound_only">No video: recording sound only.</string>
     <string name="snapshot_saved">Snapshot saved to Pictures/NexusIRL.</string>
     <string name="snapshot_failed">Snapshot failed: no camera frame yet.</string>
     <string name="camera_settings">Camera settings</string>
