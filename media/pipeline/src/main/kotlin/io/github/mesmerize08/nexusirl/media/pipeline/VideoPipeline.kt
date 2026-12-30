@@ -551,7 +551,8 @@ class VideoPipeline(
             if (camerasManagedBySecondCamera) {
                 // Also when nothing changed: it replaces an older target that still waits.
                 ensureSecondCamera().reconcile(desiredMainCameraId(), forceMainReopen = force, retryLostMain = true)
-            } else if (changed) {
+            } else if (changed || (closingCamera == null && cameraSource?.current == null)) {
+                // Also when the wanted camera never got as far as opening: picking it tries again.
                 replaceCamera(texture)
             }
         }

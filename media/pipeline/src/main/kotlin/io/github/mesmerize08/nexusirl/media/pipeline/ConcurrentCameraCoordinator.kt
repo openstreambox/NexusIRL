@@ -201,6 +201,10 @@ class ConcurrentCameraCoordinator(
         if (pairKey != suppressedFailure?.key) {
             suppressedFailure = null
         }
+        if (mainAwaitingExternalRecovery && target.retryLostMain) {
+            // Another app held the cameras, so the pair failed for that reason: try it again too.
+            suppressedFailure = null
+        }
         if (target.forceMainReopen || target.retryLostMain || target.mainCameraId != lastLostMainId) {
             mainAwaitingExternalRecovery = false
             lastLostMainId = null

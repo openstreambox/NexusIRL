@@ -669,6 +669,25 @@ class ConcurrentCameraCoordinatorTest {
     }
 
     @Test
+    fun insetComesBackWithTheMainCameraAfterAnotherAppHeldBoth() {
+        val backend = RealisticFakeBackend()
+        val coordinator = ConcurrentCameraCoordinator(backFrontCaps, backend)
+        val target = CameraTarget("1", "0", canvas720p)
+        coordinator.setTarget(target)
+        assertEquals("0", coordinator.activeInsetId)
+
+        backend.failOpenRecoverableIds += setOf("0", "1")
+        backend.openHandles.first { it.slot == CameraSlot.MAIN }.simulateLost()
+        repeat(2) { coordinator.setTarget(target.copy(retryLostMain = true)) }
+        assertNull(coordinator.activeMainId)
+
+        backend.failOpenRecoverableIds.clear()
+        coordinator.setTarget(target.copy(retryLostMain = true))
+        assertEquals("1", coordinator.activeMainId)
+        assertEquals("0", coordinator.activeInsetId)
+    }
+
+    @Test
     fun retryLeavesARunningMainCameraAlone() {
         val backend = RealisticFakeBackend()
         val coordinator = ConcurrentCameraCoordinator(backFrontCaps, backend)
