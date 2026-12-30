@@ -111,6 +111,7 @@ data class Database(
     val torchLevel: SFloat = 1f,
     val rtmpServer: SettingsRtmpServer = SettingsRtmpServer(),
     val ingestsSoftwareVideoDecoding: Boolean = false,
+    val autoSceneSwitchers: SettingsAutoSceneSwitchers = SettingsAutoSceneSwitchers(),
     @Transient override var extra: JsonObject = JsonObject(emptyMap()),
 ) : SwiftPreserving {
     object Serializer : SwiftPreservingSerializer<Database>(generatedSerializer())

@@ -34,6 +34,7 @@ import io.github.mesmerize08.nexusirl.moblink.MoblinkController
 import io.github.mesmerize08.nexusirl.moblink.MoblinkStreamerController
 import io.github.mesmerize08.nexusirl.moblink.MoblinkTunnel
 import io.github.mesmerize08.nexusirl.obs.ObsController
+import io.github.mesmerize08.nexusirl.scene.AutoSceneSwitcherController
 import io.github.mesmerize08.nexusirl.scene.BrowserWidgets
 import io.github.mesmerize08.nexusirl.scene.LutLoader
 import io.github.mesmerize08.nexusirl.scene.MapWidgets
@@ -287,6 +288,7 @@ object StreamController {
         applyQuickButtons(context)
         setTorch(false)
         IngestController.onSettingsChanged(context)
+        AutoSceneSwitcherController.onSettingsImported(context)
         refreshScene(context)
         // Imported LUT files may reuse ids.
         LutLoader.clearCache()
@@ -457,6 +459,7 @@ object StreamController {
     fun onIngestChanged(context: Context) {
         refreshScene(context)
         sharedAudio?.refreshIngest()
+        AutoSceneSwitcherController.onIngestChanged(context)
     }
 
     private fun audio(context: Context): SharedAudio = sharedAudio ?: SharedAudio(
@@ -559,6 +562,7 @@ object StreamController {
         // Upstream starts looking up the YouTube live video when going live.
         ChatController.fetchYouTubeVideoId()
         IngestController.updateLifecycle(context, uiVisible = uiVisible, live = isLive, recording = activeRecording != null)
+        AutoSceneSwitcherController.updateLifecycle(context, uiVisible = uiVisible, live = isLive, recording = activeRecording != null)
         updateForegroundService(context)
         return null
     }
@@ -673,6 +677,7 @@ object StreamController {
         activeRecording = active
         mutableRecording.value = RecordingState(name, SystemClock.elapsedRealtime())
         IngestController.updateLifecycle(context, uiVisible = uiVisible, live = isLive, recording = activeRecording != null)
+        AutoSceneSwitcherController.updateLifecycle(context, uiVisible = uiVisible, live = isLive, recording = activeRecording != null)
         updateForegroundService(context)
         val appContext = context.applicationContext
         val files = recordingFiles(context)
@@ -863,6 +868,7 @@ object StreamController {
     private fun afterCaptureEnded(context: Context) {
         updateForegroundService(context)
         IngestController.updateLifecycle(context, uiVisible = uiVisible, live = isLive, recording = activeRecording != null)
+        AutoSceneSwitcherController.updateLifecycle(context, uiVisible = uiVisible, live = isLive, recording = activeRecording != null)
         if (isCapturing) {
             return
         }
@@ -945,6 +951,7 @@ object StreamController {
         android.util.Log.d(TAG, "UI visible $visible, live ${session != null}, recording ${activeRecording != null}")
         uiVisible = visible
         IngestController.updateLifecycle(context, uiVisible = visible, live = isLive, recording = activeRecording != null)
+        AutoSceneSwitcherController.updateLifecycle(context, uiVisible = visible, live = isLive, recording = activeRecording != null)
         if (visible) {
             refreshPreview(context)
         } else if (!isCapturing) {

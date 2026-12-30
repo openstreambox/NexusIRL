@@ -1,0 +1,194 @@
+// Port of Moblin/Various/Model/ModelAutoSceneSwitcher.swift and
+// Moblin/Various/Model/ModelScene.swift (`isSceneVideoSourceActive`) @6c649424f.
+package io.github.mesmerize08.nexusirl.scene
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import io.github.mesmerize08.nexusirl.core.clock.HostClock
+import io.github.mesmerize08.nexusirl.ingest.IngestController
+import io.github.mesmerize08.nexusirl.settings.Database
+import io.github.mesmerize08.nexusirl.settings.SceneCamera
+import io.github.mesmerize08.nexusirl.settings.SettingsScene
+import io.github.mesmerize08.nexusirl.settings.SettingsStore
+import io.github.mesmerize08.nexusirl.stream.StreamController
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import java.util.UUID
+
+/**
+ * Thin Android controller connecting [AutoSceneSwitcher] to [StreamController], [IngestController],
+ * [SettingsStore] and a once-per-second main-thread tick.
+ *
+ * Lifecycle: ticks while a switcher is selected AND the app is visible, live or recording (so
+ * background streaming keeps switching scenes and leaving disconnected RTMP cameras, while an
+ * idle backgrounded app does not spin a timer).
+ *
+ * Call from the main thread.
+ */
+object AutoSceneSwitcherController {
+    private const val TAG = "AutoSceneSwitcher"
+    private const val TICK_MILLIS = 1_000L
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+
+    @SuppressLint("StaticFieldLeak") // Application context only.
+    private var appContext: Context? = null
+    private var store: SettingsStore? = null
+    private var switcher: AutoSceneSwitcher? = null
+    private var started = false
+
+    private var uiVisible = false
+    private var live = false
+    private var recording = false
+    private var ticking = false
+
+    private val mutableCurrentSwitcherId = MutableStateFlow<UUID?>(null)
+    val currentSwitcherId: StateFlow<UUID?> = mutableCurrentSwitcherId
+
+    private val mutableActiveSwitcherName = MutableStateFlow<String?>(null)
+
+    /** Name of the active switcher for the status row, or null when off or missing. */
+    val activeSwitcherName: StateFlow<String?> = mutableActiveSwitcherName
+
+    private val isRunningAllowed: Boolean
+        get() = uiVisible || live || recording
+
+    fun start(context: Context) {
+        if (started) {
+            return
+        }
+        started = true
+        val app = context.applicationContext
+        appContext = app
+        val settingsStore = StreamController.settings(app)
+        store = settingsStore
+        val engine = AutoSceneSwitcher(
+            clock = HostClock.system,
+            readSwitchers = { settingsStore.current.autoSceneSwitchers },
+            readScenes = { settingsStore.current.scenes },
+            isSceneVideoSourceActive = { sceneId -> isSceneVideoSourceActive(settingsStore.current.scenes, sceneId) },
+            selectScene = { sceneId -> StreamController.selectScene(app, sceneId) },
+            selectedSceneId = { StreamController.selectedSceneId.value },
+            log = { message -> Log.i(TAG, message) },
+        )
+        switcher = engine
+        syncState(settingsStore.current)
+        scope.launch {
+            settingsStore.database.collect { database ->
+                engine.onSettingsChanged()
+                syncState(database)
+            }
+        }
+    }
+
+    /** Selects [id] as the active switcher (or null to turn off) and persists it. */
+    fun setSwitcher(context: Context, id: UUID?) {
+        start(context)
+        val settingsStore = store ?: return
+        switcher?.setSwitcher(id)
+        settingsStore.update { db ->
+            if (db.autoSceneSwitchers.switcherId == id) {
+                db
+            } else {
+                db.copy(autoSceneSwitchers = db.autoSceneSwitchers.copy(switcherId = id))
+            }
+        }
+        syncState(settingsStore.current)
+    }
+
+    /** Deletes switcher [id], turning auto switching off if it was the selected one. */
+    fun deleteSwitcher(context: Context, id: UUID) {
+        start(context)
+        val settingsStore = store ?: return
+        settingsStore.update { db ->
+            val remaining = db.autoSceneSwitchers.switchers.filterNot { it.id == id }
+            val nextId = if (db.autoSceneSwitchers.switcherId == id) null else db.autoSceneSwitchers.switcherId
+            db.copy(autoSceneSwitchers = db.autoSceneSwitchers.copy(switcherId = nextId, switchers = remaining))
+        }
+        syncState(settingsStore.current)
+    }
+
+    /** Updates app visibility / capture state (main thread). */
+    fun updateLifecycle(context: Context, uiVisible: Boolean, live: Boolean, recording: Boolean) {
+        start(context)
+        this.uiVisible = uiVisible
+        this.live = live
+        this.recording = recording
+        updateTicker()
+    }
+
+    /** Called after settings are replaced by an import (main thread). */
+    fun onSettingsImported(context: Context) {
+        start(context)
+        switcher?.onSettingsChanged(reset = true)
+        store?.current?.let(::syncState)
+    }
+
+    /** Called by [StreamController.onIngestChanged] when an RTMP publisher starts, stops or ends. */
+    fun onIngestChanged(context: Context) {
+        start(context)
+        if (isRunningAllowed) {
+            switcher?.onVideoSourceDisconnected()
+        }
+    }
+
+    /**
+     * Matches Moblin's `isSceneVideoSourceActive`: phone cameras and "None" count as active.
+     *
+     * For RTMP scenes we query [IngestController.isStreamConnected] rather than `isStreamReady`:
+     * NexusIRL decodes an [io.github.mesmerize08.nexusirl.media.pipeline.ingest.IngestSource]
+     * lazily only after its scene is shown in `VideoPipeline`, so `isStreamReady` stays false
+     * while another scene is on air. `isStreamConnected` reflects an active, non-ended publisher
+     * and drops immediately on disconnect or decoder failure.
+     */
+    internal fun isSceneVideoSourceActive(scenes: List<SettingsScene>, sceneId: UUID): Boolean {
+        val scene = scenes.firstOrNull { it.enabled && it.id == sceneId } ?: return false
+        return when (scene.camera) {
+            SceneCamera.BACK, SceneCamera.FRONT, SceneCamera.NONE -> true
+            SceneCamera.RTMP -> IngestController.isStreamConnected(scene.rtmpCameraId)
+        }
+    }
+
+    private fun syncState(database: Database) {
+        val id = switcher?.currentSwitcherId
+        mutableCurrentSwitcherId.value = id
+        mutableActiveSwitcherName.value = id?.let { selectedId ->
+            database.autoSceneSwitchers.switchers.firstOrNull { it.id == selectedId }?.name
+        }
+        updateTicker()
+    }
+
+    private val tickRunnable = object : Runnable {
+        override fun run() {
+            if (!AutoSceneSwitcher.shouldTick(switcher?.currentSwitcherId, uiVisible, live, recording)) {
+                ticking = false
+                return
+            }
+            switcher?.update()
+            if (ticking && AutoSceneSwitcher.shouldTick(switcher?.currentSwitcherId, uiVisible, live, recording)) {
+                mainHandler.postDelayed(this, TICK_MILLIS)
+            } else {
+                ticking = false
+            }
+        }
+    }
+
+    private fun updateTicker() {
+        val shouldTick = AutoSceneSwitcher.shouldTick(switcher?.currentSwitcherId, uiVisible, live, recording)
+        if (shouldTick && !ticking) {
+            ticking = true
+            mainHandler.postDelayed(tickRunnable, TICK_MILLIS)
+        } else if (!shouldTick && ticking) {
+            ticking = false
+            mainHandler.removeCallbacks(tickRunnable)
+        }
+    }
+}
