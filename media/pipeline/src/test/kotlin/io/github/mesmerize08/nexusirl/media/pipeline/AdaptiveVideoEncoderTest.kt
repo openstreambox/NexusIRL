@@ -46,9 +46,6 @@ class AdaptiveVideoEncoderTest {
         override var onFrameTimestamp: ((Long) -> Unit)? = null
 
         @Volatile
-        override var pausedForCutover: Boolean = false
-
-        @Volatile
         var released = false
             private set
 
@@ -96,7 +93,7 @@ class AdaptiveVideoEncoderTest {
             sink.writeVideo(byteArrayOf(width.toByte(), height.toByte()), MediaTime(ptsUs, 1_000_000), null, isSync)
         }
 
-        override fun release() {
+        fun release() {
             if (!released) {
                 released = true
                 onReleased(this)
@@ -112,6 +109,7 @@ class AdaptiveVideoEncoderTest {
         private val onAttach: ((FakeManagedEncoder) -> Boolean)? = null,
         private val autoEmitOnAttach: Boolean = true,
     ) : AdaptiveVideoEncoder.Host {
+        override val cleanup = EncoderCleanup()
         private val nextId = AtomicInteger(1)
         val liveCodecs = AtomicInteger(0)
         val peakLiveCodecs = AtomicInteger(0)
@@ -158,23 +156,22 @@ class AdaptiveVideoEncoderTest {
             return true
         }
 
-        override fun stop(encoder: AdaptiveVideoEncoder.ManagedEncoder) {
+        override fun stop(encoder: AdaptiveVideoEncoder.ManagedEncoder): Boolean {
             val fake = encoder as FakeManagedEncoder
             attached.remove(fake)
             fake.release()
+            return true
         }
 
-        /** Simulates one GL pipeline frame delivered to ALL currently attached non-paused encoders. */
+        /** Simulates one GL pipeline frame delivered to all attached encoders. */
         fun pumpFrame(presentationNanos: Long) {
             val ptsUs = presentationNanos / 1_000L
             for (enc in attached.toList()) {
                 enc.onFrameTimestamp?.invoke(presentationNanos)
             }
             for (enc in attached.toList()) {
-                if (!enc.pausedForCutover) {
-                    val sync = !enc.keyFrameEmitted || enc.keyFrameRequests.getAndSet(0) > 0
-                    enc.emitFrame(ptsUs, isSync = sync)
-                }
+                val sync = !enc.keyFrameEmitted || enc.keyFrameRequests.getAndSet(0) > 0
+                enc.emitFrame(ptsUs, isSync = sync)
             }
         }
 
@@ -304,11 +301,9 @@ class AdaptiveVideoEncoderTest {
         // While 160p is attached and silent, old 720p encoder still produces output without a gap.
         host.pumpFrame(10_033_333_000L)
         host.pumpFrame(10_066_666_000L)
-        assertTrue(sink.frames.size >= framesBefore + 2, "Old encoder must keep flowing during switch")
+        assertTrue(waitUntil { sink.frames.size >= framesBefore + 3 }, "Old encoder must keep flowing during switch")
 
-        // After the 100 ms timeout, 160p is rolled back, marked failed, and fallback 360p attaches;
-        // pumping two frames lets 360p warm up (pausing old on duplicate PTS) and cut over on a
-        // fresh key frame at the next tick with zero duplicate timestamps.
+        // After the 100 ms timeout, 160p is rolled back, marked failed, and fallback 360p attaches.
         assertTrue(waitUntil(2_000) { host.createdSizes.contains(VideoSize(640, 360)) })
         assertTrue(waitUntil(2_000) { host.attached.any { it.width == 640 } })
         host.pumpFrame(10_200_000_000L)
@@ -401,7 +396,7 @@ class AdaptiveVideoEncoderTest {
         }.apply { start() }
 
         // While attach() is still blocked (even past 1 s), stop() must NOT return early leaving it attached.
-        Thread.sleep(150)
+        Thread.sleep(1_200)
         assertEquals(1L, stopReturned.count, "stop() must wait for slow attach to finish")
 
         releaseAttach.countDown()

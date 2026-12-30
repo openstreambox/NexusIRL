@@ -292,12 +292,14 @@ class AdaptiveResolutionEncoderTest {
         val pipeline = VideoPipeline(context, settings)
         pipeline.showCamera = false
         pipeline.start()
+        var running: AdaptiveVideoEncoder? = null
         try {
             val sink = CaptureSink()
             val streamEncoder = AdaptiveVideoEncoder.start(pipeline, settings, sink) ?: run {
                 Log.i(TAG, "HEVC encoder unavailable on this device; skipping HEVC gap measurement")
                 return
             }
+            running = streamEncoder
             assertTrue(waitUntil(5_000) { sink.frames.size >= 5 })
             val measureStartIdx = sink.frames.size
             val measureStartNs = System.nanoTime()
@@ -309,7 +311,11 @@ class AdaptiveResolutionEncoderTest {
             val downCompleted = waitUntil(5_000) { streamEncoder.switchCount.get() >= 1 }
             Thread.sleep(500)
             streamEncoder.setBitrate(2_000_000)
-            val upCompleted = downCompleted && waitUntil(7_000) { streamEncoder.switchCount.get() >= 2 }
+            // Up is wanted after 3 s. On a busy computer the software encoder may be too late for that
+            // attempt; the next one is 10 s later.
+            val upStartNs = System.nanoTime()
+            val upCompleted = downCompleted && waitUntil(20_000) { streamEncoder.switchCount.get() >= 2 }
+            val upSeconds = (System.nanoTime() - upStartNs) / 1e9
             Thread.sleep(300)
 
             val allFrames = sink.frames.toList()
@@ -325,12 +331,13 @@ class AdaptiveResolutionEncoderTest {
             }
 
             reportMetric(
-                "HEVC hand-over trace: preFps=%.1f downCompleted=%b downPtsGap=%s upCompleted=%b upPtsGap=%s limit=%.1fms status=%s"
+                "HEVC hand-over trace: preFps=%.1f downCompleted=%b downPtsGap=%s upCompleted=%b upAfter=%.1fs upPtsGap=%s limit=%.1fms status=%s"
                     .format(
                         preSwitchFps,
                         downCompleted,
                         downGapMs?.let { "%.1fms".format(it) } ?: "n/a",
                         upCompleted,
+                        upSeconds,
                         upGapMs?.let { "%.1fms".format(it) } ?: "n/a",
                         maxAllowedGapMs,
                         if (preSwitchFps >= 20.0) "verified" else "unproven_sw_below_20fps",
@@ -355,8 +362,9 @@ class AdaptiveResolutionEncoderTest {
                     upGapMs <= maxAllowedGapMs,
                 )
             }
-            streamEncoder.stop()
         } finally {
+            // Also after a failed check, or its codec is still there in the next test.
+            running?.stop()
             pipeline.stop()
         }
     }

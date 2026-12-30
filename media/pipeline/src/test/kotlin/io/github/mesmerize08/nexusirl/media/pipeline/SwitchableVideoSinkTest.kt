@@ -1,12 +1,11 @@
 package io.github.mesmerize08.nexusirl.media.pipeline
 
+import io.github.mesmerize08.nexusirl.core.clock.FakeHostClock
 import io.github.mesmerize08.nexusirl.core.clock.MediaTime
 import io.github.mesmerize08.nexusirl.media.mux.ts.MpegTsAudioConfig
 import io.github.mesmerize08.nexusirl.media.mux.ts.MpegTsVideoConfig
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
-import kotlin.test.assertTrue
 
 class SwitchableVideoSinkTest {
     private sealed interface Event {
@@ -40,7 +39,7 @@ class SwitchableVideoSinkTest {
     fun noOldSizeFrameAfterNewHeaderAndMonotonicTimestamps() {
         val downstream = RecordingSink()
         val cutovers = ArrayList<Int>()
-        val switchSink = SwitchableVideoSink(downstream) { cutovers += it }
+        val switchSink = SwitchableVideoSink(downstream, onCutover = { cutovers += it })
 
         val enc1 = switchSink.sinkFor(1)
         val enc2 = switchSink.sinkFor(2)
@@ -116,43 +115,80 @@ class SwitchableVideoSinkTest {
     }
 
     @Test
-    fun staleWarmKeyFrameAtDuplicatePtsRequestsFreshKeyFrameInsteadOfEmittingDuplicate() {
+    fun keyFrameAtATimestampStillHeldReplacesItWithoutGapOrDuplicate() {
         val downstream = RecordingSink()
-        val cutovers = ArrayList<Int>()
-        val staleRequests = ArrayList<Int>()
-        val switchSink = SwitchableVideoSink(
-            downstream = downstream,
-            onCutover = { cutovers += it },
-            onStaleWarmKeyFrame = { staleRequests += it },
-        )
-
+        val switchSink = SwitchableVideoSink(downstream, clock = FakeHostClock())
         val enc1 = switchSink.sinkFor(1)
         val enc2 = switchSink.sinkFor(2)
-
         enc1.setVideoConfig(cfg(1))
-        enc1.writeVideo(byteArrayOf(1), pts(1_000_000), null, true)
+        enc1.writeVideo(byteArrayOf(1), pts(0), null, true)
+
+        switchSink.beginHandover()
+        for (frame in 1L..4L) {
+            enc1.writeVideo(byteArrayOf(1), pts(frame * 33_000), null, false)
+        }
+        // The new encoder was fed from frame 2 on and is only now done with it.
         enc2.setVideoConfig(cfg(2))
-        // Replacement finishes the same frame timestamp that enc1 already emitted: must NOT emit a
-        // duplicate frame or cut over yet; must request a fresh key frame on the next tick.
-        enc2.writeVideo(byteArrayOf(2), pts(1_000_000), null, true)
-        assertEquals(emptyList(), cutovers)
-        assertEquals(listOf(2), staleRequests)
+        enc2.writeVideo(byteArrayOf(2), pts(66_000), null, true)
+        enc2.writeVideo(byteArrayOf(2), pts(99_000), null, false)
+        enc2.writeVideo(byteArrayOf(2), pts(132_000), null, false)
 
-        // Fresh key frame on the next tick cuts over cleanly with its exact rising timestamp.
-        enc2.writeVideo(byteArrayOf(2), pts(1_033_333), null, true)
+        assertEquals(
+            listOf(
+                Event.Config(1),
+                Event.Frame(1, 0, true),
+                Event.Frame(1, 33_000, false),
+                Event.Config(2),
+                Event.Frame(2, 66_000, true),
+                Event.Frame(2, 99_000, false),
+                Event.Frame(2, 132_000, false),
+            ),
+            downstream.events,
+        )
+    }
 
-        assertEquals(listOf(2), cutovers)
-        val frames = downstream.events.filterIsInstance<Event.Frame>()
-        assertEquals(2, frames.size)
-        assertEquals(1_000_000L, frames[0].ptsUs)
-        assertEquals(1_033_333L, frames[1].ptsUs)
+    @Test
+    fun liveOutputIsNeverHeldLongerThanTheLimit() {
+        val downstream = RecordingSink()
+        val clock = FakeHostClock()
+        val requests = ArrayList<Int>()
+        val switchSink = SwitchableVideoSink(downstream, clock = clock, requestKeyFrame = { requests += it })
+        val enc1 = switchSink.sinkFor(1)
+        val enc2 = switchSink.sinkFor(2)
+        fun frames() = downstream.events.filterIsInstance<Event.Frame>().map { it.ptsUs }
+        enc1.setVideoConfig(cfg(1))
+        switchSink.beginHandover()
+        enc1.writeVideo(byteArrayOf(1), pts(1_000), null, true)
+        clock.advanceMillis(199)
+        switchSink.releaseOverdue()
+        assertEquals(emptyList(), frames())
+        clock.advanceMillis(1)
+        switchSink.releaseOverdue()
+        assertEquals(listOf(1_000L), frames(), "held for more than 200 ms")
+
+        // Too late: another key frame is asked for, and gets more time.
+        enc2.setVideoConfig(cfg(2))
+        enc2.writeVideo(byteArrayOf(2), pts(1_000), null, true)
+        assertEquals(listOf(2), requests)
+        enc1.writeVideo(byteArrayOf(1), pts(34_000), null, false)
+        clock.advanceMillis(499)
+        switchSink.releaseOverdue()
+        assertEquals(listOf(1_000L), frames())
+        clock.advanceMillis(1)
+        switchSink.releaseOverdue()
+        assertEquals(listOf(1_000L, 34_000L), frames(), "held for more than 500 ms")
+
+        // The replacement works, so its size is worth another try later.
+        enc1.writeVideo(byteArrayOf(1), pts(67_000), null, false)
+        assertEquals(SwitchableVideoSink.Handover.LATE, switchSink.abandon(2))
+        assertEquals(listOf(1_000L, 34_000L, 67_000L), frames(), "a failed hand-over must not lose frames")
     }
 
     @Test
     fun abandonedGenerationLateKeyFrameNeverCutsOver() {
         val downstream = RecordingSink()
         val cutovers = ArrayList<Int>()
-        val switchSink = SwitchableVideoSink(downstream) { cutovers += it }
+        val switchSink = SwitchableVideoSink(downstream, onCutover = { cutovers += it })
 
         val enc1 = switchSink.sinkFor(1)
         val enc2 = switchSink.sinkFor(2)
@@ -162,7 +198,7 @@ class SwitchableVideoSinkTest {
         enc2.setVideoConfig(cfg(2))
 
         // Replacement timed out before delivering a key frame -> abandon generation 2.
-        assertTrue(switchSink.abandon(2))
+        assertEquals(SwitchableVideoSink.Handover.NOT_READY, switchSink.abandon(2))
 
         // Late key frame and config from generation 2 must never cut over or reach downstream.
         enc2.writeVideo(byteArrayOf(2), pts(1_033_333), null, true)
@@ -184,7 +220,7 @@ class SwitchableVideoSinkTest {
     }
 
     @Test
-    fun abandonAfterCutoverReturnsFalseAndKeepsNewGeneration() {
+    fun abandonAfterCutoverSaysSoAndKeepsNewGeneration() {
         val downstream = RecordingSink()
         val switchSink = SwitchableVideoSink(downstream)
 
@@ -196,8 +232,8 @@ class SwitchableVideoSinkTest {
         enc2.setVideoConfig(cfg(2))
         enc2.writeVideo(byteArrayOf(2), pts(1_033_333), null, true)
 
-        // Cutover already happened -> abandon must report false and leave generation 2 active.
-        assertFalse(switchSink.abandon(2))
+        // Cutover already happened -> abandon must report that and leave generation 2 active.
+        assertEquals(SwitchableVideoSink.Handover.CUT_OVER, switchSink.abandon(2))
         enc2.writeVideo(byteArrayOf(2), pts(1_066_666), null, false)
         assertEquals(3, downstream.events.filterIsInstance<Event.Frame>().size)
     }

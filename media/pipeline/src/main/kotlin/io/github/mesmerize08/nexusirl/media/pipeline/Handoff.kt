@@ -5,18 +5,19 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Runs work on another thread and waits for it, so the caller always knows whether it ran.
+ * Runs work on another thread and waits for it, but never longer than the caller can afford.
  *
  * [run] posts [block] with [post] and waits up to [timeoutNanos]. If the other thread has not
- * started it by then (it is stalled), the work is cancelled and never runs: the caller can safely
- * undo its side of the work. Once started, the work is waited for to the end.
+ * started it by then (it is stalled), the work is cancelled and never runs. If it hangs inside the
+ * work, its effects may still come: the caller undoes them with work posted afterwards, which runs
+ * after it.
  */
 internal object Handoff {
     private const val PENDING = 0
     private const val STARTED = 1
     private const val CANCELLED = 2
 
-    /** True if [block] ran; false if it was cancelled or could not be posted. */
+    /** True if [block] ran to its end; false if it was cancelled, still runs or could not be posted. */
     fun run(post: (Runnable) -> Boolean, timeoutNanos: Long, block: () -> Unit): Boolean {
         val state = AtomicInteger(PENDING)
         val done = CountDownLatch(1)
@@ -38,11 +39,7 @@ internal object Handoff {
         if (done.await(timeoutNanos, TimeUnit.NANOSECONDS)) {
             return true
         }
-        if (state.compareAndSet(PENDING, CANCELLED)) {
-            return false
-        }
-        // Started just now or still running: its effects must be known, so wait for the end.
-        done.await()
-        return true
+        state.compareAndSet(PENDING, CANCELLED)
+        return done.count == 0L
     }
 }

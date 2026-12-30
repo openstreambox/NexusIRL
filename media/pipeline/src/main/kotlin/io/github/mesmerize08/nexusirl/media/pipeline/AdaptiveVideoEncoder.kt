@@ -18,10 +18,14 @@ import java.util.concurrent.atomic.AtomicLong
  * with no extra threads and never switches. When enabled, a single background thread prepares each
  * replacement encoder and attaches it alongside the current encoder so the pipeline feeds both.
  * The old encoder stays active (keeping output, bitrate, and frame callback) until the replacement
- * delivers usable parameter sets and a key frame through [SwitchableVideoSink]. Only after cutover
+ * delivers all its parameter sets and a key frame through [SwitchableVideoSink]. Only after cutover
  * is the replacement published and the old encoder detached and released. If cutover does not
  * happen within [cutoverTimeoutMs] (default 2 s), the replacement generation is abandoned, detached
- * and released, that size is marked failed, and the working encoder continues without a gap.
+ * and released, and the working encoder continues without a gap. That size is marked failed, or
+ * only put off for a while if the replacement worked and just came too late.
+ *
+ * Codec calls may hang. No call here waits for one without limit, and no replacement is started
+ * while [EncoderCleanup] still has an encoder to release, so the stream never has more than two.
  *
  * Any other encoder attached to the same [VideoPipeline] (such as MP4 recording) keeps its own
  * encoder and full canvas resolution untouched.
@@ -46,24 +50,29 @@ class AdaptiveVideoEncoder private constructor(
         val encodedFrames: Long
         val limitedFrames: Long
         var onFrameTimestamp: ((Long) -> Unit)?
-        var pausedForCutover: Boolean
 
         fun setBitrate(bitrate: Long)
 
         fun requestKeyFrame()
-
-        fun release()
     }
 
     internal interface Host {
+        val cleanup: EncoderCleanup
+
         fun startInitial(settings: VideoEncoderSettings, sink: MediaSink): ManagedEncoder?
 
-        fun createReplacement(settings: VideoEncoderSettings, sink: MediaSink): ManagedEncoder
+        /** Throws when the encoder cannot be made, null when that takes too long. */
+        fun createReplacement(settings: VideoEncoderSettings, sink: MediaSink): ManagedEncoder?
 
+        /** False if [encoder] is not attached in time; it still has to be given to [stop]. */
         fun attach(encoder: ManagedEncoder): Boolean
 
-        fun stop(encoder: ManagedEncoder)
+        /** Detaches and releases [encoder]; false if that is not finished yet ([cleanup]). */
+        fun stop(encoder: ManagedEncoder): Boolean
     }
+
+    /** A size to try again from [retryAtNanos] on, and how long to wait should it fail once more. */
+    private class Postponed(val retryAtNanos: Long, val nextBackoffNanos: Long)
 
     private val configuredSize = VideoSize(settings.width, settings.height)
     private val thresholds = AdaptiveResolutionThresholds.fromFactor(settings.adaptiveResolutionThresholdsFactor)
@@ -79,8 +88,10 @@ class AdaptiveVideoEncoder private constructor(
     private val switchSink = if (settings.adaptiveResolution) {
         SwitchableVideoSink(
             downstream = downstream,
+            hevc = settings.hevc,
+            clock = clock,
+            requestKeyFrame = { generation -> requestReplacementKeyFrame(generation) },
             onCutover = { generation -> onSinkCutover(generation) },
-            onStaleWarmKeyFrame = { generation -> onStaleWarmKeyFrame(generation) },
         )
     } else {
         null
@@ -94,8 +105,7 @@ class AdaptiveVideoEncoder private constructor(
 
     // Guarded by [stateLock].
     private val failedSizes = HashSet<VideoSize>()
-    private var configuredSizeRetryAtNanos = 0L
-    private var configuredSizeBackoffNanos = initialRetryBackoffNanos
+    private val postponedSizes = HashMap<VideoSize, Postponed>()
     private var attachRetryAtNanos = 0L
     private var attachBackoffNanos = initialRetryBackoffNanos
     private var requestedBitrate: Long = settings.bitrate
@@ -166,7 +176,10 @@ class AdaptiveVideoEncoder private constructor(
     }
 
     fun requestKeyFrame() {
-        synchronized(stateLock) { activeEncoder }?.requestKeyFrame()
+        // During a switch either encoder may be the live one a moment from now, whatever is
+        // published here, so both are asked.
+        val encoders = synchronized(stateLock) { listOfNotNull(activeEncoder, pendingEncoder) }
+        encoders.forEach { it.requestKeyFrame() }
     }
 
     /** Called on the GL thread for each frame; never blocks. */
@@ -188,28 +201,30 @@ class AdaptiveVideoEncoder private constructor(
             presentationTimeSeconds = presentationNanos / 1e9,
         )
         val shouldSchedule = synchronized(stateLock) {
-            if (stopped) {
-                false
-            } else {
-                desiredSize = desired
-                val now = clock.nanoTime()
-                if (now < attachRetryAtNanos) {
-                    false
-                } else {
-                    val resolved = resolveSizeLocked(desired, now)
-                    resolved != null && resolved != currentSize
-                }
-            }
+            desiredSize = desired
+            canSwitchLocked()
         }
         if (shouldSchedule) {
             scheduleSwitch()
         }
     }
 
+    /** Whether another size is wanted and may be tried now. */
+    private fun canSwitchLocked(): Boolean {
+        val now = clock.nanoTime()
+        if (stopped || now < attachRetryAtNanos || host.cleanup.pending) {
+            return false
+        }
+        val resolved = resolveSizeLocked(desiredSize, now)
+        return resolved != null && resolved != currentSize
+    }
+
     private fun resolveSizeLocked(requested: VideoSize, nowNanos: Long): VideoSize? {
         val rejected = HashSet(failedSizes)
-        if (nowNanos < configuredSizeRetryAtNanos) {
-            rejected.add(configuredSize)
+        for ((size, postponed) in postponedSizes) {
+            if (nowNanos < postponed.retryAtNanos) {
+                rejected.add(size)
+            }
         }
         val limits = sizeLimits
         if (limits != null) {
@@ -227,10 +242,14 @@ class AdaptiveVideoEncoder private constructor(
         return fallback.resolve(requested, configuredSize, settings.fps, rejected)
     }
 
-    private fun recordSizeFailureLocked(size: VideoSize, nowNanos: Long) {
-        if (size == configuredSize) {
-            configuredSizeRetryAtNanos = nowNanos + configuredSizeBackoffNanos
-            configuredSizeBackoffNanos = minOf(configuredSizeBackoffNanos * 2, MAX_RETRY_BACKOFF_NANOS)
+    /**
+     * Rules [size] out for good, or with [onlyTiming] for a while: the encoder can do it then, it
+     * was just too slow this time. The configured size has worked before, so it is always retried.
+     */
+    private fun recordSizeFailureLocked(size: VideoSize, nowNanos: Long, onlyTiming: Boolean) {
+        if (onlyTiming || size == configuredSize) {
+            val backoff = postponedSizes[size]?.nextBackoffNanos ?: initialRetryBackoffNanos
+            postponedSizes[size] = Postponed(nowNanos + backoff, minOf(backoff * 2, MAX_RETRY_BACKOFF_NANOS))
         } else {
             failedSizes.add(size)
         }
@@ -279,15 +298,7 @@ class AdaptiveVideoEncoder private constructor(
             }
         } finally {
             switchScheduled.set(false)
-            val reschedule = synchronized(stateLock) {
-                if (stopped) {
-                    false
-                } else {
-                    val now = clock.nanoTime()
-                    now >= attachRetryAtNanos &&
-                        resolveSizeLocked(desiredSize, now).let { it != null && it != currentSize }
-                }
-            }
+            val reschedule = synchronized(stateLock) { canSwitchLocked() }
             if (reschedule) {
                 scheduleSwitch()
             }
@@ -302,7 +313,7 @@ class AdaptiveVideoEncoder private constructor(
                     return false
                 }
                 val now = clock.nanoTime()
-                if (now < attachRetryAtNanos) {
+                if (now < attachRetryAtNanos || host.cleanup.pending) {
                     return false
                 }
                 val old = activeEncoder ?: return false
@@ -320,15 +331,21 @@ class AdaptiveVideoEncoder private constructor(
                 height = target.height,
                 bitrate = startBitrate,
             )
+            var failed = false
             val replacement = try {
                 host.createReplacement(candidateSettings, candidateSink)
             } catch (e: Exception) {
+                failed = true
+                null
+            }
+            if (replacement == null) {
+                switchSink.abandon(generation)
                 candidate = synchronized(stateLock) {
                     if (stopped) {
                         return false
                     }
                     val now = clock.nanoTime()
-                    recordSizeFailureLocked(target, now)
+                    recordSizeFailureLocked(target, now, onlyTiming = !failed)
                     resolveSizeLocked(target, now)?.takeIf { it != target && it != currentSize }
                 }
                 continue
@@ -350,12 +367,14 @@ class AdaptiveVideoEncoder private constructor(
             }
             if (!canAttach) {
                 switchSink.abandon(generation)
-                replacement.release()
+                host.stop(replacement)
                 return false
             }
 
+            switchSink.beginHandover()
             val attached = host.attach(replacement)
-            if (!attached) {
+            // An attach that was given up on may still have gone through and handed over since.
+            if (!attached && switchSink.abandon(generation) != SwitchableVideoSink.Handover.CUT_OVER) {
                 synchronized(stateLock) {
                     pendingEncoder = null
                     pendingGeneration = 0
@@ -364,8 +383,7 @@ class AdaptiveVideoEncoder private constructor(
                         recordAttachFailureLocked(clock.nanoTime())
                     }
                 }
-                switchSink.abandon(generation)
-                replacement.release()
+                host.stop(replacement)
                 return false
             }
 
@@ -389,18 +407,13 @@ class AdaptiveVideoEncoder private constructor(
 
             // Wait for the replacement to emit usable headers and a key frame while the old encoder
             // keeps feeding the stream uninterrupted.
-            try {
-                cutoverLatch.await(cutoverTimeoutMs, TimeUnit.MILLISECONDS)
-            } catch (e: InterruptedException) {
-                Thread.currentThread().interrupt()
-            }
+            awaitCutover(cutoverLatch, switchSink)
 
-            // Atomically decide winner against SwitchableVideoSink: if abandon() returns false,
-            // cutover already happened and cannot be rolled back.
-            val abandoned = switchSink.abandon(generation)
-            if (abandoned) {
+            // Atomically decide winner against SwitchableVideoSink: a cutover that already happened
+            // cannot be rolled back.
+            val handover = switchSink.abandon(generation)
+            if (handover != SwitchableVideoSink.Handover.CUT_OVER) {
                 candidate = synchronized(stateLock) {
-                    old.pausedForCutover = false
                     pendingEncoder = null
                     pendingGeneration = 0
                     pendingCutoverLatch = null
@@ -408,7 +421,7 @@ class AdaptiveVideoEncoder private constructor(
                         null
                     } else {
                         val now = clock.nanoTime()
-                        recordSizeFailureLocked(target, now)
+                        recordSizeFailureLocked(target, now, handover == SwitchableVideoSink.Handover.LATE)
                         resolveSizeLocked(target, now)?.takeIf { it != target && it != currentSize }
                     }
                 }
@@ -433,10 +446,7 @@ class AdaptiveVideoEncoder private constructor(
                     priorLimitedFrames.addAndGet(old.limitedFrames)
                     activeEncoder = replacement
                     currentSize = target
-                    if (target == configuredSize) {
-                        configuredSizeBackoffNanos = initialRetryBackoffNanos
-                        configuredSizeRetryAtNanos = 0L
-                    }
+                    postponedSizes.remove(target)
                     replacement.setBitrate(requestedBitrate)
                     switchCount.incrementAndGet()
                     true
@@ -465,61 +475,57 @@ class AdaptiveVideoEncoder private constructor(
         latch?.countDown()
     }
 
-    private fun onStaleWarmKeyFrame(generation: Int) {
-        val replacement = synchronized(stateLock) {
-            if (stopped || generation != pendingGeneration) {
-                return
+    private fun awaitCutover(latch: CountDownLatch, sink: SwitchableVideoSink) {
+        val end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(cutoverTimeoutMs)
+        try {
+            while (true) {
+                val left = end - System.nanoTime()
+                if (left <= 0 || latch.await(minOf(left, HOLD_CHECK_INTERVAL_NANOS), TimeUnit.NANOSECONDS)) {
+                    return
+                }
+                sink.releaseOverdue()
             }
-            activeEncoder?.pausedForCutover = true
-            pendingEncoder
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
         }
+    }
+
+    private fun requestReplacementKeyFrame(generation: Int) {
+        val replacement = synchronized(stateLock) { pendingEncoder.takeIf { generation == pendingGeneration } }
         replacement?.requestKeyFrame()
     }
 
-    fun stop() {
-        val latch = synchronized(stateLock) {
+    /**
+     * Ends the encoder, and a switch under way with it. True once nothing of it is left; false if a
+     * codec or the GL thread hangs: the rest is then cleaned up when it no longer does, and
+     * [EncoderCleanup.pending] until then.
+     */
+    fun stop(): Boolean {
+        val (encoder, latch) = synchronized(stateLock) {
             stopped = true
-            activeEncoder?.onFrameTimestamp = null
-            pendingCutoverLatch
+            val active = activeEncoder
+            active?.onFrameTimestamp = null
+            activeEncoder = null
+            active to pendingCutoverLatch
         }
         switchSink?.abandonAll()
         latch?.countDown()
-        switchExecutor?.let { executor ->
-            executor.shutdown()
-            // Wait until any in-flight attach/switch finishes and cleans up its replacement so
-            // nothing remains attached or alive when stop() returns.
-            var interrupted = false
-            while (true) {
-                try {
-                    if (executor.awaitTermination(1, TimeUnit.SECONDS)) {
-                        break
-                    }
-                } catch (e: InterruptedException) {
-                    interrupted = true
-                }
-            }
-            if (interrupted) {
-                Thread.currentThread().interrupt()
-            }
+        val encoderStopped = encoder == null || host.stop(encoder)
+        val executor = switchExecutor ?: return encoderStopped
+        // A switch under way sees [stopped] at its next step and cleans up its replacement itself.
+        executor.shutdown()
+        val switchEnded = host.cleanup.run("video-encoder-switch-end", SWITCH_END_TIMEOUT_NANOS) {
+            executor.awaitTermination(Long.MAX_VALUE, TimeUnit.NANOSECONDS)
         }
-        val toStop = synchronized(stateLock) {
-            val list = listOfNotNull(activeEncoder, pendingEncoder)
-            activeEncoder = null
-            pendingEncoder = null
-            pendingGeneration = 0
-            pendingCutoverLatch = null
-            list
-        }
-        for (encoder in toStop) {
-            encoder.onFrameTimestamp = null
-            host.stop(encoder)
-        }
+        return encoderStopped && switchEnded && !host.cleanup.pending
     }
 
     companion object {
         const val DEFAULT_CUTOVER_TIMEOUT_MS = 2_000L
         const val DEFAULT_INITIAL_RETRY_BACKOFF_NANOS = 10_000_000_000L
         private const val MAX_RETRY_BACKOFF_NANOS = 320_000_000_000L
+        private const val HOLD_CHECK_INTERVAL_NANOS = 50_000_000L
+        private const val SWITCH_END_TIMEOUT_NANOS = 5_000_000_000L
 
         /** Starts a stream encoder on [pipeline] (adaptive when [settings.adaptiveResolution] is true). */
         fun start(
@@ -578,28 +584,23 @@ class AdaptiveVideoEncoder private constructor(
             set(value) {
                 delegate.onFrameTimestamp = value
             }
-        override var pausedForCutover: Boolean
-            get() = delegate.pausedForCutover
-            set(value) {
-                delegate.pausedForCutover = value
-            }
 
         override fun setBitrate(bitrate: Long) = delegate.setBitrate(bitrate)
 
         override fun requestKeyFrame() = delegate.requestKeyFrame()
-
-        override fun release() = delegate.release()
     }
 
     private class PipelineHost(private val pipeline: VideoPipeline) : Host {
+        override val cleanup: EncoderCleanup get() = pipeline.encoderCleanup
+
         override fun startInitial(settings: VideoEncoderSettings, sink: MediaSink): ManagedEncoder? =
             pipeline.startEncoder(settings, sink)?.let(::RealManagedEncoder)
 
-        override fun createReplacement(settings: VideoEncoderSettings, sink: MediaSink): ManagedEncoder =
-            RealManagedEncoder(VideoEncoder(settings, sink))
+        override fun createReplacement(settings: VideoEncoderSettings, sink: MediaSink): ManagedEncoder? =
+            pipeline.createEncoder(settings, sink)?.let(::RealManagedEncoder)
 
         override fun attach(encoder: ManagedEncoder): Boolean = pipeline.attachEncoder((encoder as RealManagedEncoder).delegate)
 
-        override fun stop(encoder: ManagedEncoder) = pipeline.stopEncoder((encoder as RealManagedEncoder).delegate)
+        override fun stop(encoder: ManagedEncoder): Boolean = pipeline.stopEncoder((encoder as RealManagedEncoder).delegate)
     }
 }

@@ -164,6 +164,12 @@ class VideoPipeline(
     private var oesRectRenderer: OesRectRenderer? = null
     private var surfaceTexture: SurfaceTexture? = null
 
+    /** Tells whether an encoder that was stopped is still waiting for its release. */
+    internal var encoderCleanup = EncoderCleanup.shared
+
+    /** Replaced in tests, to make an encoder that hangs. */
+    internal var encoderFactory: (VideoEncoderSettings, MediaSink) -> VideoEncoder = ::VideoEncoder
+
     /** Attached encoders and their EGL surfaces (GL thread only). */
     private val encoders = mutableListOf<Pair<VideoEncoder, EGLSurface>>()
     private val liveEncoderSurfaces = AtomicInteger(0)
@@ -213,6 +219,11 @@ class VideoPipeline(
         const val TAG = "VideoPipeline"
         const val BLACK_FRAME_LAG_NANOS = 250_000_000L
         const val GL_HANDOFF_TIMEOUT_NANOS = 3_000_000_000L
+
+        // Codec calls take well under a second unless the codec or the GL thread hangs.
+        const val ENCODER_CREATE_TIMEOUT_NANOS = 5_000_000_000L
+        const val ENCODER_STOP_TIMEOUT_NANOS = 5_000_000_000L
+        const val ENCODER_CLEANUP_WAIT_NANOS = 3_000_000_000L
         const val CAMERA_RECOVERY_INTERVAL_NANOS = 2_000_000_000L
     }
 
@@ -258,7 +269,8 @@ class VideoPipeline(
     /**
      * Attaches an encoder (going live, or recording) and returns it. [encoderSettings] must match
      * [settings] in frame rate (its size may be smaller for adaptive resolution; the canvas is
-     * scaled on the GPU). Codec and bitrate may differ per encoder.
+     * scaled on the GPU). Codec and bitrate may differ per encoder. Null when the codec fails or
+     * hangs, or when an earlier encoder still cannot be released.
      */
     fun startEncoder(encoderSettings: VideoEncoderSettings, sink: MediaSink): VideoEncoder? {
         require(
@@ -266,27 +278,42 @@ class VideoPipeline(
                 encoderSettings.height in 1..settings.height &&
                 encoderSettings.fps == settings.fps,
         ) { "Encoder settings do not match the pipeline" }
-        // Creating and starting a codec takes tens of milliseconds, so it happens here and not on
-        // the GL thread, where it would hold up the frame timer and leave gaps in the output.
-        // An unsupported size, profile or bitrate makes MediaCodec throw.
-        val encoder = try {
-            VideoEncoder(encoderSettings, sink)
-        } catch (e: Exception) {
-            android.util.Log.e(TAG, "Video encoder failed: $e")
+        if (!encoderCleanup.awaitNone(ENCODER_CLEANUP_WAIT_NANOS)) {
+            android.util.Log.e(TAG, "No new video encoder: an earlier one is still being released")
             return null
         }
+        // An unsupported size, profile or bitrate makes MediaCodec throw.
+        val encoder = try {
+            createEncoder(encoderSettings, sink)
+        } catch (e: Exception) {
+            android.util.Log.e(TAG, "Video encoder failed: $e")
+            null
+        } ?: return null
         if (!attachEncoder(encoder)) {
-            encoder.release()
+            stopEncoder(encoder)
             return null
         }
         return encoder
     }
 
     /**
+     * Creates an encoder without attaching it, or returns null when that takes too long. Creating
+     * and starting a codec takes tens of milliseconds, so it does not happen on the GL thread,
+     * where it would hold up the frame timer and leave gaps in the output.
+     */
+    internal fun createEncoder(encoderSettings: VideoEncoderSettings, sink: MediaSink): VideoEncoder? = encoderCleanup.create(
+        name = "video-encoder-create",
+        timeoutNanos = ENCODER_CREATE_TIMEOUT_NANOS,
+        make = { encoderFactory(encoderSettings, sink) },
+        discard = { it.release() },
+    )
+
+    /**
      * Attaches an already-started [encoder] to the GL thread without disturbing the preview or
      * other encoders (such as an active stream encoder during adaptive-resolution hand-over, or
      * recording). Returns true when attached; false if EGL is unavailable, surface creation fails,
-     * or the GL thread did not run in time (nothing is attached in that case).
+     * or the GL thread did not finish in time. Give it to [stopEncoder] then, as a GL thread that
+     * hangs may still attach it later.
      */
     fun attachEncoder(encoder: VideoEncoder): Boolean {
         var attached = false
@@ -307,31 +334,35 @@ class VideoPipeline(
     }
 
     /**
-     * Detaches and releases [encoder]; the preview and other encoders keep running. The codec is
-     * released on the calling thread, as stopping it waits for its output.
+     * Detaches and releases [encoder]; the preview and other encoders keep running. True once that
+     * is done; false if it still goes on after a few seconds, or when called on the GL or the UI
+     * thread, which never wait for it. [encoderCleanup] tells when it is over.
      */
-    fun stopEncoder(encoder: VideoEncoder) {
-        val detach: () -> Unit = {
-            encoders.firstOrNull { it.first === encoder }?.let { entry ->
-                encoders.remove(entry)
-                egl?.makeNothingCurrent()
-                egl?.releaseSurface(entry.second)
-                liveEncoderSurfaces.decrementAndGet()
+    fun stopEncoder(encoder: VideoEncoder): Boolean {
+        val detached = java.util.concurrent.CountDownLatch(1)
+        val detach = Runnable {
+            try {
+                encoders.firstOrNull { it.first === encoder }?.let { entry ->
+                    encoders.remove(entry)
+                    egl?.makeNothingCurrent()
+                    egl?.releaseSurface(entry.second)
+                    liveEncoderSurfaces.decrementAndGet()
+                }
+            } finally {
+                detached.countDown()
             }
         }
-        if (runOnGlThread(detach)) {
-            encoder.release()
-            return
-        }
-        // The GL thread is stalled: detach when it runs again, and only then release the codec
-        // (off that thread, as releasing waits for the output). Released while still attached,
-        // the GL thread would keep drawing into a dead surface.
-        val posted = glHandler.post {
-            detach()
-            Thread({ encoder.release() }, "video-encoder-release").start()
-        }
-        if (!posted) {
+        val onGlThread = Thread.currentThread() === glThread
+        if (onGlThread) {
+            detach.run()
+        } else if (!glHandler.post(detach)) {
             // The GL thread has ended: nothing draws into the encoder any more.
+            detached.countDown()
+        }
+        val mayWait = !onGlThread && Looper.myLooper() != Looper.getMainLooper()
+        return encoderCleanup.run("video-encoder-release", if (mayWait) ENCODER_STOP_TIMEOUT_NANOS else 0) {
+            // Released while still attached, the GL thread would keep drawing into a dead surface.
+            detached.await()
             encoder.release()
         }
     }
@@ -626,8 +657,8 @@ class VideoPipeline(
     }
 
     /**
-     * Runs [block] on the GL thread and waits for it. False when the GL thread did not start it
-     * within 3 s (or has ended): [block] then never runs, so callers know which state they are in.
+     * Runs [block] on the GL thread and waits for it. False when the GL thread did not finish it
+     * within 3 s (or has ended), see [Handoff].
      */
     private fun runOnGlThread(block: () -> Unit): Boolean {
         if (Thread.currentThread() === glThread) {
@@ -1263,7 +1294,8 @@ class VideoPipeline(
                 for ((encoder, surface) in encoders) {
                     egl.releaseSurface(surface)
                     liveEncoderSurfaces.decrementAndGet()
-                    encoder.release()
+                    // Not here: a codec that hangs would keep everything below from being released.
+                    encoderCleanup.run("video-encoder-release", 0) { encoder.release() }
                 }
                 renderer?.release()
                 textureRenderer?.release()
