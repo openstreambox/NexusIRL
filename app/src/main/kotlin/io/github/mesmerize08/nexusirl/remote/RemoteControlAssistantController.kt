@@ -182,6 +182,7 @@ object RemoteControlAssistantController {
             view.copy(
                 state = old.copy(
                     scene = state.scene ?: old.scene,
+                    autoSceneSwitcher = state.autoSceneSwitcher ?: old.autoSceneSwitcher,
                     zoom = state.zoom ?: old.zoom,
                     streaming = state.streaming ?: old.streaming,
                     recording = state.recording ?: old.recording,

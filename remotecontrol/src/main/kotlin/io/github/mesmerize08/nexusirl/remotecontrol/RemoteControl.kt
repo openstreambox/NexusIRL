@@ -80,6 +80,8 @@ sealed interface RemoteControlRequest {
 
     @Serializable data class SetScene(val id: SUuid) : RemoteControlRequest
 
+    @Serializable data class SetAutoSceneSwitcher(val id: SUuid? = null) : RemoteControlRequest
+
     @Serializable data class SetMic(val id: String) : RemoteControlRequest
 
     @Serializable data class SetBitratePreset(val id: SUuid) : RemoteControlRequest
@@ -127,6 +129,7 @@ sealed interface RemoteControlRequest {
             swiftCase("setDebugLogging", SetDebugLogging.serializer()),
             swiftCase("setStream", SetStream.serializer()),
             swiftCase("setScene", SetScene.serializer()),
+            swiftCase("setAutoSceneSwitcher", SetAutoSceneSwitcher.serializer()),
             swiftCase("setMic", SetMic.serializer()),
             swiftCase("setBitratePreset", SetBitratePreset.serializer()),
             swiftCase("setSrtConnectionPriority", SetSrtConnectionPriority.serializer()),
@@ -244,6 +247,9 @@ data class RemoteControlSettingsStream(val id: SUuid, val name: String)
 data class RemoteControlSettingsScene(val id: SUuid, val name: String)
 
 @Serializable
+data class RemoteControlSettingsAutoSceneSwitcher(val id: SUuid, val name: String)
+
+@Serializable
 data class RemoteControlSettingsBitratePreset(val id: SUuid, val bitrate: Long)
 
 @Serializable
@@ -263,10 +269,14 @@ data class RemoteControlSettingsSrt(
 data class RemoteControlSettings(
     val streams: List<RemoteControlSettingsStream>,
     val scenes: List<RemoteControlSettingsScene>,
+    val autoSceneSwitchers: List<RemoteControlSettingsAutoSceneSwitcher>? = null,
     val bitratePresets: List<RemoteControlSettingsBitratePreset> = emptyList(),
     val mics: List<RemoteControlSettingsMic> = emptyList(),
     val srt: RemoteControlSettingsSrt = RemoteControlSettingsSrt(false, emptyList()),
 )
+
+@Serializable
+data class RemoteControlStateAutoSceneSwitcher(val id: SUuid? = null)
 
 @Serializable
 data class RemoteControlZoomPreset(val id: SUuid, val name: String)
@@ -275,6 +285,7 @@ data class RemoteControlZoomPreset(val id: SUuid, val name: String)
 @Serializable
 data class RemoteControlAssistantStreamerState(
     val scene: SUuid? = null,
+    val autoSceneSwitcher: RemoteControlStateAutoSceneSwitcher? = null,
     val mic: String? = null,
     val bitrate: SUuid? = null,
     val zoom: SFloat? = null,

@@ -28,6 +28,8 @@ interface RemoteControlStreamerDelegate {
 
     fun setScene(id: UUID) {}
 
+    fun setAutoSceneSwitcher(id: UUID?) {}
+
     fun setMic(id: String) {}
 
     fun setBitratePreset(id: UUID) {}
@@ -256,6 +258,7 @@ fun RemoteControlStreamerDelegate.handle(request: RemoteControlRequest): Pair<Re
         RemoteControlRequest.GetSettings -> data = RemoteControlResponse.GetSettings(getSettings())
         is RemoteControlRequest.SetStream -> setStream(request.id)
         is RemoteControlRequest.SetScene -> setScene(request.id)
+        is RemoteControlRequest.SetAutoSceneSwitcher -> setAutoSceneSwitcher(request.id)
         is RemoteControlRequest.SetMic -> setMic(request.id)
         is RemoteControlRequest.SetBitratePreset -> setBitratePreset(request.id)
         is RemoteControlRequest.SetRecord -> setRecord(request.on)

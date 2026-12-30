@@ -22,6 +22,7 @@ import io.github.mesmerize08.nexusirl.remotecontrol.RemoteControlChatMessage
 import io.github.mesmerize08.nexusirl.remotecontrol.RemoteControlFilter
 import io.github.mesmerize08.nexusirl.remotecontrol.RemoteControlResponse
 import io.github.mesmerize08.nexusirl.remotecontrol.RemoteControlSettings
+import io.github.mesmerize08.nexusirl.remotecontrol.RemoteControlSettingsAutoSceneSwitcher
 import io.github.mesmerize08.nexusirl.remotecontrol.RemoteControlSettingsBitratePreset
 import io.github.mesmerize08.nexusirl.remotecontrol.RemoteControlSettingsMic
 import io.github.mesmerize08.nexusirl.remotecontrol.RemoteControlSettingsScene
@@ -29,6 +30,7 @@ import io.github.mesmerize08.nexusirl.remotecontrol.RemoteControlSettingsSrt
 import io.github.mesmerize08.nexusirl.remotecontrol.RemoteControlSettingsSrtConnectionPriority
 import io.github.mesmerize08.nexusirl.remotecontrol.RemoteControlSettingsStream
 import io.github.mesmerize08.nexusirl.remotecontrol.RemoteControlStartStatusFilter
+import io.github.mesmerize08.nexusirl.remotecontrol.RemoteControlStateAutoSceneSwitcher
 import io.github.mesmerize08.nexusirl.remotecontrol.RemoteControlStatusGeneral
 import io.github.mesmerize08.nexusirl.remotecontrol.RemoteControlStatusGeneralFlame
 import io.github.mesmerize08.nexusirl.remotecontrol.RemoteControlStatusItem
@@ -39,6 +41,7 @@ import io.github.mesmerize08.nexusirl.remotecontrol.RemoteControlStatusTopRightB
 import io.github.mesmerize08.nexusirl.remotecontrol.RemoteControlStreamer
 import io.github.mesmerize08.nexusirl.remotecontrol.RemoteControlStreamerDelegate
 import io.github.mesmerize08.nexusirl.remotecontrol.RemoteControlWeb
+import io.github.mesmerize08.nexusirl.scene.AutoSceneSwitcherController
 import io.github.mesmerize08.nexusirl.settings.Database
 import io.github.mesmerize08.nexusirl.settings.QuickButtonType
 import io.github.mesmerize08.nexusirl.settings.SceneCamera
@@ -219,7 +222,8 @@ object RemoteControlController {
                 StreamController.selectedSceneId,
                 settings.database,
             ) { _, _, _, _, _ -> }
-                .combine(Microphones.selected) { _, _ -> state() }
+                .combine(Microphones.selected) { _, _ -> }
+                .combine(AutoSceneSwitcherController.currentSwitcherId) { _, _ -> state() }
                 .distinctUntilChanged().collect(::onStateChanged)
         }
     }
@@ -376,6 +380,7 @@ object RemoteControlController {
         val camera = StreamController.camera.value
         return RemoteControlAssistantStreamerState(
             scene = StreamController.selectedSceneId.value,
+            autoSceneSwitcher = RemoteControlStateAutoSceneSwitcher(AutoSceneSwitcherController.currentSwitcherId.value),
             mic = Microphones.selected.value?.id,
             // Upstream: the preset matching the stream's bitrate, if any.
             bitrate = store?.current?.let { database ->
@@ -478,6 +483,8 @@ object RemoteControlController {
         return RemoteControlSettings(
             streams = database?.streams.orEmpty().map { RemoteControlSettingsStream(it.id, it.name) },
             scenes = database?.scenes.orEmpty().filter { it.enabled }.map { RemoteControlSettingsScene(it.id, it.name) },
+            autoSceneSwitchers = database?.autoSceneSwitchers?.switchers.orEmpty()
+                .map { RemoteControlSettingsAutoSceneSwitcher(it.id, it.name) },
             bitratePresets = database?.bitratePresets.orEmpty().map { RemoteControlSettingsBitratePreset(it.id, it.bitrate) },
             mics = Microphones.mics.value.map { RemoteControlSettingsMic(it.id, it.name) },
             srt = remoteControlSrtSettings(database?.selectedStream),
@@ -661,6 +668,8 @@ object RemoteControlController {
         }
 
         override fun setScene(id: UUID) = main { StreamController.selectScene(it, id) }
+
+        override fun setAutoSceneSwitcher(id: UUID?) = main { AutoSceneSwitcherController.setSwitcher(it, id) }
 
         override fun setMic(id: String) = main { Microphones.select(id) }
 
