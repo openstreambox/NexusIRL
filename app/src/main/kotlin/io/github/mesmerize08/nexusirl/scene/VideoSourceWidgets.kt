@@ -103,6 +103,14 @@ object VideoSourceWidgets {
             SceneCamera.NONE, SceneCamera.RTMP, null -> null
         }
 
+    /**
+     * Camera id passed to `applySceneToPipeline` during a non-scene-switch refresh (widget edit,
+     * ingest reconnect): preserves any manual camera selection ([manualCameraId]) until an actual
+     * scene switch selects another camera.
+     */
+    fun preferredRefreshCameraId(manualCameraId: String?, scene: SettingsScene?, cameras: List<CameraInfo>): String? =
+        manualCameraId ?: resolveSceneMainCameraId(scene, cameras)
+
     private data class EffectiveShape(
         val cornerRadius: Float,
         val borderWidth: Double,

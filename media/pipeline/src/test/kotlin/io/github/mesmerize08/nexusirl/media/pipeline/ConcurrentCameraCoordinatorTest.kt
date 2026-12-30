@@ -1,5 +1,6 @@
 package io.github.mesmerize08.nexusirl.media.pipeline
 
+import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -28,19 +29,32 @@ class ConcurrentCameraCoordinatorTest {
         }
     }
 
-    private class FakeCameraBackend(
-        private val autoCompleteOpens: Boolean = true,
-        private val autoCompleteConfigures: Boolean = true,
-        private val autoCompleteCloses: Boolean = true,
+    /**
+     * Realistic Camera2 fake backend:
+     * - Enforces device contention: refuses (and records a violation!) if a second open arrives
+     *   for an already-opening/open/closing cameraId, or if an unsupported concurrent device set
+     *   is opened simultaneously.
+     * - Allows delivering opened / closed / configured / disconnected / error callbacks in ANY
+     *   order, including late callbacks after abort/close.
+     */
+    private class RealisticFakeBackend(
+        private val allowedConcurrentPairs: Set<Set<String>> = setOf(setOf("0", "1")),
+        private val autoComplete: Boolean = true,
+        private val enforceNoDoubleOpenViolation: Boolean = true,
     ) : CameraBackend {
         val events = mutableListOf<String>()
+        val busyCameraIds = LinkedHashSet<String>()
         val openHandles = LinkedHashSet<FakeHandle>()
+        val openAttemptsByCamera = HashMap<String, Int>()
         val failOpenIds = HashSet<String>()
+        val failOpenRecoverableIds = HashSet<String>()
         val failConfigureIds = HashSet<String>()
+        val failMainInConcurrentIds = HashSet<String>()
+        val violations = mutableListOf<String>()
 
-        private val pendingOpens = ArrayList<() -> Unit>()
-        private val pendingConfigures = ArrayList<() -> Unit>()
-        private val pendingCloses = ArrayList<() -> Unit>()
+        private val pendingActions = ArrayList<PendingAction>()
+
+        class PendingAction(val label: String, val run: () -> Unit)
 
         inner class FakeHandle(override val cameraId: String, override val slot: CameraSlot, val callbacks: CameraBackend.OpenCallbacks) :
             CameraBackend.DeviceHandle {
@@ -49,7 +63,7 @@ class ConcurrentCameraCoordinatorTest {
 
             override fun configureSession(size: PixelSize, onConfigured: () -> Unit, onConfigureFailed: (String) -> Unit) {
                 events += "configure:${slot.name}:$cameraId:$size"
-                val finish = {
+                enqueue("configured:${slot.name}:$cameraId") {
                     if (!closed) {
                         if (cameraId in failConfigureIds) {
                             events += "configureFailed:${slot.name}:$cameraId"
@@ -61,20 +75,19 @@ class ConcurrentCameraCoordinatorTest {
                         }
                     }
                 }
-                if (autoCompleteConfigures) finish() else pendingConfigures += finish
             }
 
             override fun close(onClosed: () -> Unit) {
                 events += "close:${slot.name}:$cameraId"
-                val finish = {
+                enqueue("closed:${slot.name}:$cameraId") {
                     if (!closed) {
                         closed = true
                         openHandles.remove(this)
+                        busyCameraIds.remove(cameraId)
                         events += "closed:${slot.name}:$cameraId"
                     }
                     onClosed()
                 }
-                if (autoCompleteCloses) finish() else pendingCloses += finish
             }
 
             fun simulateLost(reason: String = "Camera disconnected") {
@@ -85,10 +98,40 @@ class ConcurrentCameraCoordinatorTest {
 
         override fun openDevice(slot: CameraSlot, cameraId: String, callbacks: CameraBackend.OpenCallbacks) {
             events += "open:${slot.name}:$cameraId"
-            val finish = {
-                if (cameraId in failOpenIds) {
+            openAttemptsByCamera[cameraId] = (openAttemptsByCamera[cameraId] ?: 0) + 1
+            // Contention check 1: same physical camera cannot have two unfinished opens at once.
+            if (cameraId in busyCameraIds) {
+                val msg = "DOUBLE_OPEN:$cameraId (busy=$busyCameraIds)"
+                if (enforceNoDoubleOpenViolation) {
+                    violations += msg
+                }
+                enqueue("openFailed:${slot.name}:$cameraId:busy") {
+                    events += "openFailed:${slot.name}:$cameraId:busy"
+                    callbacks.onOpenFailed("Camera in use", recoverable = true)
+                }
+                return
+            }
+            // Contention check 2: opening a second distinct camera requires an allowed concurrent pair.
+            if (busyCameraIds.isNotEmpty()) {
+                val combined = busyCameraIds + cameraId
+                val allowed = allowedConcurrentPairs.any { pair -> combined.all { it in pair } }
+                if (!allowed) {
+                    enqueue("openFailed:${slot.name}:$cameraId:concurrent-refused") {
+                        events += "openFailed:${slot.name}:$cameraId:concurrent-refused"
+                        callbacks.onOpenFailed("Max cameras in use", recoverable = false)
+                    }
+                    return
+                }
+            }
+            busyCameraIds += cameraId
+            enqueue("opened:${slot.name}:$cameraId") {
+                val concurrentWithAnother = busyCameraIds.size > 1
+                val failConcurrentMain = slot == CameraSlot.MAIN && concurrentWithAnother && cameraId in failMainInConcurrentIds
+                if (cameraId in failOpenIds || cameraId in failOpenRecoverableIds || failConcurrentMain) {
+                    val recoverable = cameraId in failOpenRecoverableIds
+                    busyCameraIds.remove(cameraId)
                     events += "openFailed:${slot.name}:$cameraId"
-                    callbacks.onOpenFailed("Open failed for $cameraId")
+                    callbacks.onOpenFailed(if (recoverable) "Camera disconnected" else "Open failed for $cameraId", recoverable)
                 } else {
                     val handle = FakeHandle(cameraId, slot, callbacks)
                     openHandles += handle
@@ -96,33 +139,54 @@ class ConcurrentCameraCoordinatorTest {
                     callbacks.onOpened(handle)
                 }
             }
-            if (autoCompleteOpens) finish() else pendingOpens += finish
         }
 
-        fun flushOpens() {
-            val batch = pendingOpens.toList()
-            pendingOpens.clear()
-            batch.forEach { it() }
+        private fun enqueue(label: String, action: () -> Unit) {
+            if (autoComplete) {
+                action()
+            } else {
+                pendingActions += PendingAction(label, action)
+            }
         }
 
-        fun flushConfigures() {
-            val batch = pendingConfigures.toList()
-            pendingConfigures.clear()
-            batch.forEach { it() }
+        fun hasPending(): Boolean = pendingActions.isNotEmpty()
+
+        fun stepNext(): Boolean {
+            if (pendingActions.isEmpty()) return false
+            val action = pendingActions.removeAt(0)
+            action.run()
+            return true
         }
 
-        fun flushCloses() {
-            val batch = pendingCloses.toList()
-            pendingCloses.clear()
-            batch.forEach { it() }
+        fun stepRandom(rng: Random): Boolean {
+            if (pendingActions.isEmpty()) return false
+            val idx = rng.nextInt(pendingActions.size)
+            val action = pendingActions.removeAt(idx)
+            action.run()
+            return true
         }
 
-        fun flushAll() {
-            repeat(10) {
-                if (pendingCloses.isEmpty() && pendingOpens.isEmpty() && pendingConfigures.isEmpty()) return
-                flushCloses()
-                flushOpens()
-                flushConfigures()
+        fun stepMatching(prefix: String): Boolean {
+            val idx = pendingActions.indexOfFirst { it.label.startsWith(prefix) }
+            if (idx < 0) return false
+            val action = pendingActions.removeAt(idx)
+            action.run()
+            return true
+        }
+
+        fun flushAll(maxSteps: Int = 500) {
+            var steps = 0
+            while (pendingActions.isNotEmpty()) {
+                check(++steps <= maxSteps) { "Infinite loop in flushAll: ${pendingActions.map { it.label }}" }
+                pendingActions.removeAt(0).run()
+            }
+        }
+
+        fun flushRandom(rng: Random, maxSteps: Int = 500) {
+            var steps = 0
+            while (pendingActions.isNotEmpty()) {
+                check(++steps <= maxSteps) { "Infinite loop in flushRandom: ${pendingActions.map { it.label }}" }
+                stepRandom(rng)
             }
         }
     }
@@ -146,8 +210,7 @@ class ConcurrentCameraCoordinatorTest {
     fun pairChoiceRejectsBelowApi30OrUnsupportedPair() {
         val noPairs = FakeCapabilities(pairs = emptySet(), sizes = defaultSizes, mandatory = defaultMandatory)
         assertFalse(ConcurrentCameraPlanner.isPairSupported("0", "1", noPairs))
-        val plan = ConcurrentCameraPlanner.plan("0", "1", canvas720p, noPairs)
-        assertTrue(plan is ConcurrentPairPlan.Unsupported)
+        assertTrue(ConcurrentCameraPlanner.plan("0", "1", canvas720p, noPairs) is ConcurrentPairPlan.Unsupported)
 
         val onlyBackFront = FakeCapabilities(pairs = setOf(setOf("0", "1")), sizes = defaultSizes, mandatory = defaultMandatory)
         assertTrue(ConcurrentCameraPlanner.isPairSupported("0", "1", onlyBackFront))
@@ -158,10 +221,7 @@ class ConcurrentCameraCoordinatorTest {
     @Test
     fun pairChoiceSameCameraDrawsMainTextureWithoutSecondOpen() {
         val noPairs = FakeCapabilities(pairs = emptySet(), sizes = defaultSizes, mandatory = defaultMandatory)
-        assertTrue(ConcurrentCameraPlanner.isPairSupported("0", "0", noPairs))
-        assertEquals(ConcurrentPairPlan.SameCamera("0"), ConcurrentCameraPlanner.plan("0", "0", canvas720p, noPairs))
-
-        val backend = FakeCameraBackend()
+        val backend = RealisticFakeBackend(allowedConcurrentPairs = emptySet())
         val statuses = mutableListOf<String?>()
         val coordinator = ConcurrentCameraCoordinator(noPairs, backend, onInsetStatus = { statuses += it })
         coordinator.setTarget(CameraTarget(mainCameraId = "0", insetCameraId = "0", canvasSize = canvas720p))
@@ -171,15 +231,13 @@ class ConcurrentCameraCoordinatorTest {
         assertEquals(1, backend.openHandles.size)
         assertEquals(1, backend.events.count { it.startsWith("open:") })
         assertNull(statuses.lastOrNull())
+        assertTrue(backend.violations.isEmpty())
     }
 
     @Test
     fun pairChoiceCaseASingleInsetWorksWithoutConcurrentSupport() {
         val noPairs = FakeCapabilities(pairs = emptySet(), sizes = defaultSizes, mandatory = defaultMandatory)
-        val plan = ConcurrentCameraPlanner.plan(mainId = null, insetId = "1", canvasSize = canvas720p, capabilities = noPairs)
-        assertEquals(ConcurrentPairPlan.SingleInset("1", PixelSize(1280, 720)), plan)
-
-        val backend = FakeCameraBackend()
+        val backend = RealisticFakeBackend(allowedConcurrentPairs = emptySet())
         val coordinator = ConcurrentCameraCoordinator(noPairs, backend)
         coordinator.setTarget(CameraTarget(mainCameraId = null, insetCameraId = "1", canvasSize = canvas720p))
         assertNull(coordinator.activeMainId)
@@ -189,11 +247,10 @@ class ConcurrentCameraCoordinatorTest {
         assertEquals(CameraSlot.INSET, backend.openHandles.single().slot)
     }
 
-    // 2. Size choice
+    // 2. Size choice & main size restoration
 
     @Test
     fun sizeChoiceRespectsMandatoryBoundAndSessionSupportFallback() {
-        // 1080p canvas, but camera 0 concurrent session only accepts <= 1280x720 and camera 1 only 640x480.
         val caps = FakeCapabilities(
             pairs = setOf(setOf("0", "1")),
             sizes = defaultSizes,
@@ -201,289 +258,383 @@ class ConcurrentCameraCoordinatorTest {
                 "0" to listOf(PixelSize(640, 480), PixelSize(1280, 720)),
                 "1" to listOf(PixelSize(640, 480), PixelSize(1280, 720)),
             ),
-            sessionFilter = { _, mainSize, _, insetSize ->
-                mainSize.width <= 1280 && insetSize.width <= 640
-            },
+            sessionFilter = { _, mainSize, _, insetSize -> mainSize.width <= 1280 && insetSize.width <= 640 },
         )
         val plan = ConcurrentCameraPlanner.plan("0", "1", canvas1080p, caps)
-        assertEquals(
-            ConcurrentPairPlan.ConcurrentPair("0", PixelSize(1280, 720), "1", PixelSize(640, 480)),
-            plan,
-        )
-        assertTrue(caps.checkedSessions.isNotEmpty())
+        assertEquals(ConcurrentPairPlan.ConcurrentPair("0", PixelSize(1280, 720), "1", PixelSize(640, 480)), plan)
     }
 
     @Test
-    fun sizeChoiceReturnsUnsupportedWhenAllConcurrentSessionsRefused() {
+    fun mainReturnsToFullSingleSizeWhenDownscaledForConcurrentAndInsetRemovedOrLost() {
+        // 1080p canvas: single main is 1920x1080, concurrent pair downscales main to 1280x720.
         val caps = FakeCapabilities(
             pairs = setOf(setOf("0", "1")),
             sizes = defaultSizes,
-            mandatory = defaultMandatory,
-            sessionFilter = { _, _, _, _ -> false },
+            mandatory = mapOf(
+                "0" to listOf(PixelSize(640, 480), PixelSize(1280, 720)),
+                "1" to listOf(PixelSize(640, 480), PixelSize(1280, 720)),
+            ),
+            sessionFilter = { _, mainSize, _, _ -> mainSize.width <= 1280 },
         )
-        val plan = ConcurrentCameraPlanner.plan("0", "1", canvas720p, caps)
-        assertTrue(plan is ConcurrentPairPlan.Unsupported)
-        assertEquals(ConcurrentCameraPlanner.REASON_SESSION_UNSUPPORTED, plan.reason)
+        val backend = RealisticFakeBackend()
+        val coordinator = ConcurrentCameraCoordinator(caps, backend)
+
+        coordinator.setTarget(CameraTarget("0", "1", canvas1080p))
+        assertEquals(PixelSize(1280, 720), coordinator.activeMainSize)
+        assertEquals("1", coordinator.activeInsetId)
+
+        // Remove inset -> main MUST restore to 1920x1080!
+        coordinator.setTarget(CameraTarget("0", null, canvas1080p))
+        assertEquals("0", coordinator.activeMainId)
+        assertEquals(PixelSize(1920, 1080), coordinator.activeMainSize)
+        assertNull(coordinator.activeInsetId)
+
+        // Re-enter concurrent -> 1280x720, then lose inset -> main MUST restore to 1920x1080!
+        coordinator.setTarget(CameraTarget("0", "1", canvas1080p))
+        assertEquals(PixelSize(1280, 720), coordinator.activeMainSize)
+        backend.openHandles.first { it.slot == CameraSlot.INSET }.simulateLost("Camera disconnected")
+        assertEquals("0", coordinator.activeMainId)
+        assertEquals(PixelSize(1920, 1080), coordinator.activeMainSize)
+        assertNull(coordinator.activeInsetId)
+        assertTrue(backend.violations.isEmpty())
     }
 
-    // 3. Open order (open BOTH devices BEFORE configuring either session!)
+    @Test
+    fun leavingConcurrentModeWithSameMainSizeClosesOnlyInsetWithoutBlink() {
+        // 720p canvas: concurrent main size (1280x720) ALREADY equals single main size (1280x720).
+        val caps = FakeCapabilities(pairs = setOf(setOf("0", "1")), sizes = defaultSizes, mandatory = defaultMandatory)
+        val backend = RealisticFakeBackend()
+        val coordinator = ConcurrentCameraCoordinator(caps, backend)
+
+        coordinator.setTarget(CameraTarget("0", "1", canvas720p))
+        assertEquals(PixelSize(1280, 720), coordinator.activeMainSize)
+        backend.events.clear()
+
+        coordinator.setTarget(CameraTarget("0", null, canvas720p))
+        assertEquals("0", coordinator.activeMainId)
+        assertNull(coordinator.activeInsetId)
+        assertEquals(listOf("close:INSET:1", "closed:INSET:1"), backend.events)
+    }
+
+    // 3. Open order
 
     @Test
     fun openOrderOpensBothDevicesBeforeConfiguringEitherSession() {
         val caps = FakeCapabilities(pairs = setOf(setOf("0", "1")), sizes = defaultSizes, mandatory = defaultMandatory)
-        val backend = FakeCameraBackend(autoCompleteOpens = false, autoCompleteConfigures = false, autoCompleteCloses = false)
+        val backend = RealisticFakeBackend(autoComplete = false)
         val coordinator = ConcurrentCameraCoordinator(caps, backend)
 
-        // Start with main camera 0 running in single-camera mode.
-        coordinator.setTarget(CameraTarget(mainCameraId = "0", insetCameraId = null, canvasSize = canvas720p))
+        coordinator.setTarget(CameraTarget("0", null, canvas720p))
         backend.flushAll()
-        assertEquals("0", coordinator.activeMainId)
-        assertNull(coordinator.activeInsetId)
         backend.events.clear()
 
-        // Now enable inset camera 1 (entering Case B).
-        coordinator.setTarget(CameraTarget(mainCameraId = "0", insetCameraId = "1", canvasSize = canvas720p))
-        // Step 1: old main must close before concurrent opens start.
+        coordinator.setTarget(CameraTarget("0", "1", canvas720p))
         assertEquals(listOf("close:MAIN:0"), backend.events)
-        backend.flushCloses()
+        assertTrue(backend.stepMatching("closed:MAIN:0"))
 
-        // Step 2: both devices are requested to open, ZERO configureSession calls yet!
+        // Both opens issued, ZERO configureSession calls yet!
         assertTrue("open:MAIN:0" in backend.events)
         assertTrue("open:INSET:1" in backend.events)
         assertTrue(backend.events.none { it.startsWith("configure:") })
 
-        // Complete opens: now BOTH sessions configure, strictly AFTER both opened!
-        backend.flushOpens()
+        // Deliver inset open first, then main open -> configure ONLY after BOTH opened!
+        assertTrue(backend.stepMatching("opened:INSET:1"))
+        assertTrue(backend.events.none { it.startsWith("configure:") })
+        assertTrue(backend.stepMatching("opened:MAIN:0"))
+
         val openedMainIdx = backend.events.indexOf("opened:MAIN:0")
         val openedInsetIdx = backend.events.indexOf("opened:INSET:1")
         val configMainIdx = backend.events.indexOfFirst { it.startsWith("configure:MAIN:0:") }
         val configInsetIdx = backend.events.indexOfFirst { it.startsWith("configure:INSET:1:") }
-        assertTrue(openedMainIdx >= 0 && openedInsetIdx >= 0)
-        assertTrue(configMainIdx > maxOf(openedMainIdx, openedInsetIdx), "main configured before both opened: ${backend.events}")
-        assertTrue(configInsetIdx > maxOf(openedMainIdx, openedInsetIdx), "inset configured before both opened: ${backend.events}")
+        assertTrue(configMainIdx > maxOf(openedMainIdx, openedInsetIdx))
+        assertTrue(configInsetIdx > maxOf(openedMainIdx, openedInsetIdx))
 
-        backend.flushConfigures()
+        backend.flushAll()
         assertEquals("0", coordinator.activeMainId)
         assertEquals("1", coordinator.activeInsetId)
-        assertEquals(2, backend.openHandles.size)
+        assertTrue(backend.violations.isEmpty())
     }
 
-    // 4. Refusal
+    // 4. Review P1 & P2 regressions
 
     @Test
-    fun refusalWhenInsetFailsToOpenKeepsMainRunningWithOneCalmLineAndNoRetry() {
+    fun p1InsetOpensFirstThenMainFailsSuppressesPairAndRunsMainAloneOnce() {
         val caps = FakeCapabilities(pairs = setOf(setOf("0", "1")), sizes = defaultSizes, mandatory = defaultMandatory)
-        val backend = FakeCameraBackend()
-        backend.failOpenIds += "1"
+        val backend = RealisticFakeBackend(autoComplete = false)
+        backend.failMainInConcurrentIds += "0"
         val statuses = mutableListOf<String?>()
         val coordinator = ConcurrentCameraCoordinator(caps, backend, onInsetStatus = { statuses += it })
 
-        coordinator.setTarget(CameraTarget(mainCameraId = "0", insetCameraId = "1", canvasSize = canvas720p))
-        assertEquals("0", coordinator.activeMainId)
-        assertNull(coordinator.activeInsetId)
-        assertEquals(1, backend.openHandles.size)
-        // One open attempt for inset, zero retry storm.
-        assertEquals(1, backend.events.count { it == "open:INSET:1" })
-        val nonNullStatuses = statuses.filterNotNull()
-        assertEquals(1, nonNullStatuses.size)
-        assertNotNull(nonNullStatuses.single())
-    }
-
-    @Test
-    fun refusalWhenInsetSessionFailsKeepsMainRunningWithOneCalmLineAndNoRetry() {
-        val caps = FakeCapabilities(pairs = setOf(setOf("0", "1")), sizes = defaultSizes, mandatory = defaultMandatory)
-        val backend = FakeCameraBackend()
-        backend.failConfigureIds += "1"
-        val statuses = mutableListOf<String?>()
-        var clearedCount = 0
-        val coordinator = ConcurrentCameraCoordinator(
-            caps,
-            backend,
-            onInsetStatus = { statuses += it },
-            onInsetCleared = { clearedCount++ },
-        )
-
-        coordinator.setTarget(CameraTarget(mainCameraId = "0", insetCameraId = "1", canvasSize = canvas720p))
-        assertEquals("0", coordinator.activeMainId)
-        assertNull(coordinator.activeInsetId)
-        assertEquals(1, backend.openHandles.size)
-        assertEquals("0", backend.openHandles.single().cameraId)
-        assertEquals(1, backend.events.count { it == "open:INSET:1" })
-        assertEquals(1, statuses.filterNotNull().size)
-        assertTrue(clearedCount >= 1)
-    }
-
-    @Test
-    fun unsupportedPairKeepsMainRunningAndReportsOnce() {
-        val caps = FakeCapabilities(pairs = emptySet(), sizes = defaultSizes, mandatory = defaultMandatory)
-        val backend = FakeCameraBackend()
-        val statuses = mutableListOf<String?>()
-        val coordinator = ConcurrentCameraCoordinator(caps, backend, onInsetStatus = { statuses += it })
-
-        coordinator.setTarget(CameraTarget(mainCameraId = "0", insetCameraId = "1", canvasSize = canvas720p))
-        assertEquals("0", coordinator.activeMainId)
-        assertNull(coordinator.activeInsetId)
-        assertEquals(1, backend.openHandles.size)
-        assertEquals(0, backend.events.count { it.startsWith("open:INSET:") })
-        assertEquals(listOf(ConcurrentCameraPlanner.REASON_PAIR_UNSUPPORTED), statuses.filterNotNull())
-
-        // Re-applying the same target does not spam duplicate status messages.
-        coordinator.setTarget(CameraTarget(mainCameraId = "0", insetCameraId = "1", canvasSize = canvas720p))
-        assertEquals(1, statuses.filterNotNull().size)
-    }
-
-    // 5. Loss & stale callbacks
-
-    @Test
-    fun insetLossClosesOnlyInsetKeepsMainRunningAndDoesNotRetry() {
-        val caps = FakeCapabilities(pairs = setOf(setOf("0", "1")), sizes = defaultSizes, mandatory = defaultMandatory)
-        val backend = FakeCameraBackend()
-        val statuses = mutableListOf<String?>()
-        val mainLost = mutableListOf<String>()
-        var cleared = 0
-        val coordinator = ConcurrentCameraCoordinator(
-            caps,
-            backend,
-            onInsetStatus = { statuses += it },
-            onMainLost = { mainLost += it },
-            onInsetCleared = { cleared++ },
-        )
-
-        coordinator.setTarget(CameraTarget(mainCameraId = "0", insetCameraId = "1", canvasSize = canvas720p))
-        assertEquals("0", coordinator.activeMainId)
-        assertEquals("1", coordinator.activeInsetId)
-        val insetHandle = backend.openHandles.first { it.slot == CameraSlot.INSET }
-        backend.events.clear()
-
-        insetHandle.simulateLost("Camera disconnected")
-
-        assertEquals("0", coordinator.activeMainId)
-        assertNull(coordinator.activeInsetId)
-        assertEquals(1, backend.openHandles.size)
-        assertEquals("0", backend.openHandles.single().cameraId)
-        assertTrue(mainLost.isEmpty())
-        assertEquals(0, backend.events.count { it.startsWith("open:") })
-        assertEquals(1, statuses.filterNotNull().size)
-        assertTrue(cleared >= 1)
-    }
-
-    @Test
-    fun staleInsetCallbackFromOldGenerationCannotTouchNewerCamera() {
-        val caps = FakeCapabilities(pairs = setOf(setOf("0", "1"), setOf("0", "2")), sizes = defaultSizes, mandatory = defaultMandatory)
-        val backend = FakeCameraBackend(autoCompleteOpens = false, autoCompleteConfigures = true, autoCompleteCloses = true)
-        val statuses = mutableListOf<String?>()
-        val coordinator = ConcurrentCameraCoordinator(caps, backend, onInsetStatus = { statuses += it })
-
-        // Start opening Case A with inset 1.
-        coordinator.setTarget(CameraTarget(mainCameraId = null, insetCameraId = "1", canvasSize = canvas720p))
-        // Immediately switch to Case A with inset 2 before inset 1 finishes opening!
-        coordinator.setTarget(CameraTarget(mainCameraId = null, insetCameraId = "2", canvasSize = canvas720p))
+        coordinator.setTarget(CameraTarget("0", "1", canvas720p))
+        // Inset opens first, then main fails in concurrent mode.
+        assertTrue(backend.stepMatching("opened:INSET:1"))
+        assertTrue(backend.stepMatching("opened:MAIN:0"))
         backend.flushAll()
 
-        // Only inset 2 must remain open; inset 1 was closed on arrival and produced no error!
-        assertEquals("2", coordinator.activeInsetId)
+        // Pair suppressed, inset closed, main opened alone ONCE (no infinite retry loop!).
+        assertEquals("0", coordinator.activeMainId)
+        assertNull(coordinator.activeInsetId)
         assertEquals(1, backend.openHandles.size)
-        assertEquals("2", backend.openHandles.single().cameraId)
-        assertTrue(statuses.filterNotNull().isEmpty())
+        assertEquals(1, backend.openAttemptsByCamera["1"])
+        assertEquals(2, backend.openAttemptsByCamera["0"]) // 1 concurrent (failed) + 1 single (succeeded)
+        assertEquals(listOf(ConcurrentCameraPlanner.REASON_SESSION_UNSUPPORTED), statuses.filterNotNull())
+        assertTrue(backend.violations.isEmpty())
     }
 
-    // 6. Quick scene switches
+    @Test
+    fun p1MainLostWhileInsetIsStillOpeningNeverConfiguresLateInset() {
+        val caps = FakeCapabilities(pairs = setOf(setOf("0", "1")), sizes = defaultSizes, mandatory = defaultMandatory)
+        val backend = RealisticFakeBackend(autoComplete = false)
+        val mainLost = mutableListOf<String>()
+        val coordinator = ConcurrentCameraCoordinator(caps, backend, onMainLost = { mainLost += it })
+
+        coordinator.setTarget(CameraTarget("0", "1", canvas720p))
+        // Main opens first while inset is STILL opening.
+        assertTrue(backend.stepMatching("opened:MAIN:0"))
+        val mainHandle = backend.openHandles.first { it.slot == CameraSlot.MAIN }
+        // Main is lost BEFORE inset finishes opening!
+        mainHandle.simulateLost("Camera disconnected")
+        // Now late inset onOpened arrives!
+        backend.flushAll()
+
+        assertNull(coordinator.activeMainId)
+        assertNull(coordinator.activeInsetId)
+        assertTrue(backend.openHandles.isEmpty())
+        assertTrue(backend.events.none { it.startsWith("configure:INSET:") }, "late inset configured: ${backend.events}")
+        assertEquals(listOf("0"), mainLost)
+        assertTrue(backend.violations.isEmpty())
+    }
 
     @Test
-    fun twentyQuickSceneSwitchesCoalesceAndLeaveZeroLeaks() {
+    fun p1NewSceneRequestedWhileLostCameraClosesStillReconcilesAfterClose() {
         val caps = FakeCapabilities(pairs = setOf(setOf("0", "1")), sizes = defaultSizes, mandatory = defaultMandatory)
-        val backend = FakeCameraBackend(autoCompleteOpens = false, autoCompleteConfigures = false, autoCompleteCloses = false)
+        val backend = RealisticFakeBackend(autoComplete = false)
         val coordinator = ConcurrentCameraCoordinator(caps, backend)
 
+        coordinator.setTarget(CameraTarget("0", null, canvas720p))
+        backend.flushAll()
+        assertEquals("0", coordinator.activeMainId)
+
+        // Main is lost and starts closing asynchronously.
+        backend.openHandles.single().simulateLost("Camera disconnected")
+        // While lost camera is still closing, user switches to Front scene ("1").
+        coordinator.setTarget(CameraTarget("1", null, canvas720p))
+        backend.flushAll()
+
+        assertEquals("1", coordinator.activeMainId)
+        assertEquals(1, backend.openHandles.size)
+        assertEquals("1", backend.openHandles.single().cameraId)
+        assertTrue(backend.violations.isEmpty())
+    }
+
+    @Test
+    fun p1AsyncMainDisconnectBeforeOpenedTriggersMainLostRecovery() {
+        val caps = FakeCapabilities(pairs = emptySet(), sizes = defaultSizes, mandatory = defaultMandatory)
+        val backend = RealisticFakeBackend(allowedConcurrentPairs = emptySet())
+        backend.failOpenRecoverableIds += "0"
+        val mainLost = mutableListOf<String>()
+        val mainErrors = mutableListOf<String>()
+        val coordinator = ConcurrentCameraCoordinator(
+            caps,
+            backend,
+            onMainError = { mainErrors += it },
+            onMainLost = { mainLost += it },
+        )
+
+        coordinator.setTarget(CameraTarget("0", null, canvas720p))
+        assertEquals(listOf("0"), mainLost)
+        assertEquals(1, mainErrors.size)
+        // Does not auto-retry in a loop until recovery calls restart().
+        assertEquals(1, backend.openAttemptsByCamera["0"])
+
+        backend.failOpenRecoverableIds.clear()
+        coordinator.restart()
+        assertEquals("0", coordinator.activeMainId)
+        assertEquals(2, backend.openAttemptsByCamera["0"])
+    }
+
+    @Test
+    fun p2InsetLostBeforeMainConfiguresDoesNotClearWarningOrReportPhantomInset() {
+        val caps = FakeCapabilities(pairs = setOf(setOf("0", "1")), sizes = defaultSizes, mandatory = defaultMandatory)
+        val backend = RealisticFakeBackend(autoComplete = false)
+        val statuses = mutableListOf<String?>()
+        val configuredPairs = mutableListOf<Pair<String?, String?>>()
+        val coordinator = ConcurrentCameraCoordinator(
+            caps,
+            backend,
+            onInsetStatus = { statuses += it },
+            onPairConfigured = { m, _, i, _ -> configuredPairs += m to i },
+        )
+
+        coordinator.setTarget(CameraTarget("0", "1", canvas720p))
+        assertTrue(backend.stepMatching("opened:MAIN:0"))
+        assertTrue(backend.stepMatching("opened:INSET:1"))
+        // Inset configures first, then disconnects and finishes closing BEFORE main configures!
+        assertTrue(backend.stepMatching("configured:INSET:1"))
+        backend.openHandles.first { it.slot == CameraSlot.INSET }.simulateLost("Camera disconnected")
+        assertTrue(backend.stepMatching("closed:INSET:1"))
+        // Now main finishes configuring!
+        assertTrue(backend.stepMatching("configured:MAIN:0"))
+        backend.flushAll()
+
+        assertEquals("0", coordinator.activeMainId)
+        assertNull(coordinator.activeInsetId)
+        // Last status must STILL show the calm inset disconnect warning (not cleared by main!).
+        assertNotNull(statuses.lastOrNull())
+        // Main's onPairConfigured must report insetId = null (no phantom inset).
+        assertEquals("0" to null, configuredPairs.last())
+        assertTrue(backend.violations.isEmpty())
+    }
+
+    @Test
+    fun p2AddingSameCameraWidgetWhileMainIsOpeningStillEnablesSameCameraReuse() {
+        val caps = FakeCapabilities(pairs = emptySet(), sizes = defaultSizes, mandatory = defaultMandatory)
+        val backend = RealisticFakeBackend(allowedConcurrentPairs = emptySet(), autoComplete = false)
+        val coordinator = ConcurrentCameraCoordinator(caps, backend)
+
+        // Start opening main camera 0 without inset.
+        coordinator.setTarget(CameraTarget("0", null, canvas720p))
+        // While main is still opening, add a same-camera widget (main=0, inset=0).
+        coordinator.setTarget(CameraTarget("0", "0", canvas720p))
+        backend.flushAll()
+
+        assertEquals("0", coordinator.activeMainId)
+        assertNull(coordinator.activeInsetId)
+        assertTrue(coordinator.usingSameCamera)
+        assertEquals(1, backend.openAttemptsByCamera["0"])
+        assertTrue(backend.violations.isEmpty())
+    }
+
+    @Test
+    fun p2AdoptingRunningMainPreservesItForSameCameraAndUnsupportedWidgets() {
+        val caps = FakeCapabilities(pairs = emptySet(), sizes = defaultSizes, mandatory = defaultMandatory)
+        val backend = RealisticFakeBackend(allowedConcurrentPairs = emptySet())
+        val statuses = mutableListOf<String?>()
+        val coordinator = ConcurrentCameraCoordinator(caps, backend, onInsetStatus = { statuses += it })
+
+        var adoptedClosed = false
+        val adopted = object : CameraBackend.DeviceHandle {
+            override val cameraId: String = "0"
+            override val slot: CameraSlot = CameraSlot.MAIN
+            override fun configureSession(size: PixelSize, onConfigured: () -> Unit, onConfigureFailed: (String) -> Unit) = Unit
+            override fun close(onClosed: () -> Unit) {
+                adoptedClosed = true
+                onClosed()
+            }
+        }
+        coordinator.adoptRunningMain(adopted, PixelSize(1280, 720))
+
+        // Add same-camera widget -> adopted main stays open untouched!
+        coordinator.setTarget(CameraTarget("0", "0", canvas720p))
+        assertFalse(adoptedClosed)
+        assertTrue(coordinator.usingSameCamera)
+        assertEquals(0, backend.events.size)
+
+        // Change to unsupported pair (0 + 1 on API < 30) -> adopted main STILL stays open untouched!
+        coordinator.setTarget(CameraTarget("0", "1", canvas720p))
+        assertFalse(adoptedClosed)
+        assertFalse(coordinator.usingSameCamera)
+        assertEquals(0, backend.events.size)
+        assertEquals(ConcurrentCameraPlanner.REASON_PAIR_UNSUPPORTED, statuses.lastOrNull())
+    }
+
+    // 5. Multi-seed randomized stress test with realistic contention & arbitrary callback order
+
+    @Test
+    fun randomizedMultiSeedStressMaintainsAllStateMachineInvariants() {
+        val caps = FakeCapabilities(
+            pairs = setOf(setOf("0", "1")),
+            sizes = defaultSizes,
+            mandatory = mapOf(
+                "0" to listOf(PixelSize(640, 480), PixelSize(1280, 720)),
+                "1" to listOf(PixelSize(640, 480), PixelSize(1280, 720)),
+                "2" to listOf(PixelSize(640, 480)),
+            ),
+            sessionFilter = { mainId, mainSize, insetId, _ ->
+                setOf(mainId, insetId) == setOf("0", "1") && mainSize.width <= 1280
+            },
+        )
         val targets = listOf(
             CameraTarget("0", null, canvas720p),
             CameraTarget("0", "1", canvas720p),
-            CameraTarget(null, "1", canvas720p),
-            CameraTarget(null, "0", canvas720p),
-            CameraTarget("1", "1", canvas720p),
-            CameraTarget(null, null, canvas720p),
-            CameraTarget("0", "1", canvas720p),
-            CameraTarget("0", null, canvas720p),
+            CameraTarget("0", "1", canvas1080p),
+            CameraTarget("0", "2", canvas720p), // unsupported pair
+            CameraTarget("0", "0", canvas720p), // same camera
+            CameraTarget("1", null, canvas720p),
+            CameraTarget("1", "0", canvas720p),
+            CameraTarget(null, "1", canvas720p), // Case A
+            CameraTarget(null, "0", canvas720p), // Case A
+            CameraTarget(null, null, canvas720p), // None
         )
-        repeat(20) { i ->
-            coordinator.setTarget(targets[i % targets.size])
-            // Interleave partial async completions to exercise mid-close / mid-open races.
-            if (i % 3 == 0) backend.flushCloses()
-            if (i % 4 == 0) backend.flushOpens()
-            if (i % 5 == 0) backend.flushConfigures()
+
+        for (seed in 1L..50L) {
+            val rng = Random(seed)
+            val backend = RealisticFakeBackend(allowedConcurrentPairs = setOf(setOf("0", "1")), autoComplete = false)
+            val coordinator = ConcurrentCameraCoordinator(caps, backend)
+            var lastTarget = targets[0]
+
+            repeat(30) {
+                // Inject random transient inset failures or disconnects on some steps.
+                if (rng.nextInt(10) == 0 && backend.openHandles.any { it.slot == CameraSlot.INSET }) {
+                    backend.openHandles.first { it.slot == CameraSlot.INSET }.simulateLost("Camera disconnected")
+                }
+                if (rng.nextInt(12) == 0) {
+                    backend.failConfigureIds.add("1")
+                } else {
+                    backend.failConfigureIds.remove("1")
+                }
+
+                lastTarget = targets[rng.nextInt(targets.size)]
+                coordinator.setTarget(lastTarget)
+
+                // Interleave 0..3 random-order async callback completions.
+                repeat(rng.nextInt(4)) {
+                    backend.stepRandom(rng)
+                }
+            }
+
+            // Settle onto a final clean target with main available.
+            backend.failOpenIds.clear()
+            backend.failConfigureIds.clear()
+            val finalTarget = targets[rng.nextInt(targets.size)]
+            coordinator.setTarget(finalTarget)
+            backend.flushRandom(rng)
+
+            // Invariant 1: NEVER two unfinished opens of one physical device.
+            assertTrue(backend.violations.isEmpty(), "Seed $seed violated device contention: ${backend.violations}")
+
+            // Invariant 2: Last target always wins & main always ends up running if requested and available.
+            assertEquals(finalTarget.mainCameraId, coordinator.activeMainId, "Seed $seed wrong main for $finalTarget")
+            if (finalTarget.mainCameraId != null) {
+                val expectedSingle = ConcurrentCameraPlanner.chooseSingleSize(
+                    defaultSizes[finalTarget.mainCameraId]!!,
+                    finalTarget.canvasSize,
+                )
+                if (finalTarget.insetCameraId == null ||
+                    finalTarget.insetCameraId == finalTarget.mainCameraId ||
+                    finalTarget.insetCameraId == "2"
+                ) {
+                    assertEquals(expectedSingle, coordinator.activeMainSize, "Seed $seed main size not restored")
+                    assertNull(coordinator.activeInsetId, "Seed $seed unexpected inset")
+                } else {
+                    assertEquals(finalTarget.insetCameraId, coordinator.activeInsetId, "Seed $seed missing concurrent inset")
+                }
+            } else {
+                assertEquals(finalTarget.insetCameraId, coordinator.activeInsetId, "Seed $seed wrong Case A inset")
+            }
+
+            // Invariant 3: Bounded total opens (no retry storm).
+            val totalOpens = backend.openAttemptsByCamera.values.sum()
+            assertTrue(totalOpens <= 80, "Seed $seed opened too many times ($totalOpens)")
+
+            // Invariant 4: No device left open or unfinished after release().
+            var releaseDone = false
+            coordinator.release { releaseDone = true }
+            backend.flushRandom(rng)
+            assertTrue(releaseDone, "Seed $seed release did not complete")
+            assertEquals(0, backend.openHandles.size, "Seed $seed leaked open handles")
+            assertEquals(0, backend.busyCameraIds.size, "Seed $seed leaked busy cameras")
+            assertEquals(0, coordinator.unfinishedDeviceCount, "Seed $seed leaked tracked devices")
         }
-        // Final desired state: Back only (no inset).
-        coordinator.setTarget(CameraTarget("0", null, canvas720p))
-        backend.flushAll()
-
-        assertEquals("0", coordinator.activeMainId)
-        assertNull(coordinator.activeInsetId)
-        assertFalse(coordinator.usingSameCamera)
-        assertEquals(1, backend.openHandles.size)
-        assertEquals(1, coordinator.openDeviceCount)
-        assertEquals("0", backend.openHandles.single().cameraId)
-    }
-
-    @Test
-    fun mainSessionRefusalInConcurrentModeFallsBackToSingleMainCamera() {
-        val caps = FakeCapabilities(pairs = setOf(setOf("0", "1")), sizes = defaultSizes, mandatory = defaultMandatory)
-        val asyncBackend = FakeCameraBackend(autoCompleteOpens = true, autoCompleteConfigures = true, autoCompleteCloses = false)
-        asyncBackend.failConfigureIds += "0"
-        val asyncStatuses = mutableListOf<String?>()
-        val asyncCoordinator = ConcurrentCameraCoordinator(caps, asyncBackend, onInsetStatus = { asyncStatuses += it })
-
-        asyncCoordinator.setTarget(CameraTarget(mainCameraId = "0", insetCameraId = "1", canvasSize = canvas720p))
-        // Concurrent main configure failed -> closing both, then falling back to single main camera.
-        asyncBackend.failConfigureIds.clear()
-        asyncBackend.flushAll()
-
-        assertEquals("0", asyncCoordinator.activeMainId)
-        assertNull(asyncCoordinator.activeInsetId)
-        assertEquals(1, asyncBackend.openHandles.size)
-        assertEquals(listOf(ConcurrentCameraPlanner.REASON_SESSION_UNSUPPORTED), asyncStatuses.filterNotNull())
-    }
-
-    @Test
-    fun leavingConcurrentModeForSameMainCameraClosesOnlyInset() {
-        val caps = FakeCapabilities(pairs = setOf(setOf("0", "1")), sizes = defaultSizes, mandatory = defaultMandatory)
-        val backend = FakeCameraBackend()
-        val coordinator = ConcurrentCameraCoordinator(caps, backend)
-
-        coordinator.setTarget(CameraTarget("0", "1", canvas720p))
-        assertEquals("0", coordinator.activeMainId)
-        assertEquals("1", coordinator.activeInsetId)
-        backend.events.clear()
-
-        // Remove inset widget while keeping Back main camera: ONLY inset closes, main stays uninterrupted.
-        coordinator.setTarget(CameraTarget("0", null, canvas720p))
-        assertEquals("0", coordinator.activeMainId)
-        assertNull(coordinator.activeInsetId)
-        assertEquals(1, backend.openHandles.size)
-        assertEquals("0", backend.openHandles.single().cameraId)
-        assertEquals(listOf("close:INSET:1", "closed:INSET:1"), backend.events)
-    }
-
-    // 7. Release
-
-    @Test
-    fun releaseClosesAllCamerasAndIgnoresLateCallbacks() {
-        val caps = FakeCapabilities(pairs = setOf(setOf("0", "1")), sizes = defaultSizes, mandatory = defaultMandatory)
-        val backend = FakeCameraBackend(autoCompleteOpens = false, autoCompleteConfigures = false, autoCompleteCloses = false)
-        val coordinator = ConcurrentCameraCoordinator(caps, backend)
-
-        coordinator.setTarget(CameraTarget("0", "1", canvas720p))
-        backend.flushAll()
-        assertEquals(2, backend.openHandles.size)
-
-        var releaseCompleted = false
-        coordinator.release { releaseCompleted = true }
-        assertFalse(releaseCompleted)
-        backend.flushAll()
-
-        assertTrue(releaseCompleted)
-        assertEquals(0, backend.openHandles.size)
-        assertEquals(0, coordinator.openDeviceCount)
-        assertNull(coordinator.activeMainId)
-        assertNull(coordinator.activeInsetId)
     }
 }

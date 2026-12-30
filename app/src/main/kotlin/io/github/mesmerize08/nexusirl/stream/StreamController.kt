@@ -378,16 +378,24 @@ object StreamController {
     fun selectScene(context: Context, id: UUID) {
         mutableSelectedSceneId.value = id
         AutoSceneSwitcherController.onSceneSelected(id)
-        val scene = refreshScene(context) ?: return
-        session?.note("Scene ${scene.name}")
+        val database = settings(context).current
+        val targetScene = effectiveScene(database)
         val cameras = mutableCamera.value.cameras
-        val wanted = when (scene.camera) {
+        val wanted = when (targetScene?.camera) {
             SceneCamera.FRONT -> cameras.firstOrNull { it.isFront }
             SceneCamera.BACK -> cameras.firstOrNull { !it.isFront }
-            SceneCamera.NONE, SceneCamera.RTMP -> null
+            SceneCamera.NONE, SceneCamera.RTMP, null -> null
         }
-        val force = settings(context).current.forceSceneSwitchTransition
-        if (wanted != null && (force || wanted.id != mutableCamera.value.current?.id)) {
+        val force = database.forceSceneSwitchTransition
+        // Update the remembered camera before refreshScene so leaving RTMP/None opens the scene's
+        // camera directly, while non-scene refreshes preserve any manual camera override.
+        val switchingToCamera = wanted != null && (force || wanted.id != mutableCamera.value.current?.id)
+        if (wanted != null && switchingToCamera) {
+            cameraId = wanted.id
+        }
+        val scene = refreshScene(context) ?: return
+        session?.note("Scene ${scene.name}")
+        if (wanted != null && switchingToCamera) {
             switchCamera(wanted.id, force)
         }
     }
@@ -402,11 +410,9 @@ object StreamController {
         mutableSelectedSceneId.value = scene?.id
         Microphones.syncEffectiveScene(scene)
         pipeline?.showCamera = scene?.camera != SceneCamera.NONE
-        val wantedCamera = when (scene?.camera) {
-            SceneCamera.FRONT -> mutableCamera.value.cameras.firstOrNull { it.isFront }?.id ?: cameraId
-            SceneCamera.BACK -> mutableCamera.value.cameras.firstOrNull { !it.isFront }?.id ?: cameraId
-            else -> cameraId
-        }
+        // Preserve manual Back/Front camera selection across non-scene refreshes (text edits,
+        // ingest updates); only fall back to the scene's default camera when none is selected.
+        val wantedCamera = VideoSourceWidgets.preferredRefreshCameraId(cameraId, scene, mutableCamera.value.cameras)
         val videoSourceSpecs = VideoSourceWidgets.resolveSpecs(scene, database.widgets, mutableCamera.value.cameras)
         IngestController.applySceneToPipeline(pipeline, scene, wantedCamera, videoSourceSpecs)
         scenes(context).setScene(scene, database.widgets)

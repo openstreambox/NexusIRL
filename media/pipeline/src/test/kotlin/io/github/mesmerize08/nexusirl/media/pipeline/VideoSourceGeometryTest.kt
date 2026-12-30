@@ -128,6 +128,24 @@ class VideoSourceGeometryTest {
         VideoSourceGeometry.buildTextureMatrix(identityYFlipTexMatrix, 0, backSpec.copy(rotationDegrees = 90), out)
         val (rotX, rotY) = VideoSourceGeometry.transformUv(out, 0.5f, 1f)
         assertTrue(abs(rotX - 0f) < 0.001f && abs(rotY - 0.5f) < 0.001f, "got ($rotX, $rotY)")
+
+        // Moblin order (rotate before cropping): at 90° CW, original bottom is now on the left, so
+        // cropping the left half (cropX=0, cropWidth=0.5) must sample the original bottom half
+        // (y_buf in 0.5..1.0) and produce aspect (9 * 0.5) / 16 = 4.5 / 16.
+        val rot90LeftCrop = backSpec.copy(
+            rotationDegrees = 90,
+            cropEnabled = true,
+            cropX = 0.0,
+            cropY = 0.0,
+            cropWidth = 0.5,
+            cropHeight = 1.0,
+        )
+        VideoSourceGeometry.buildTextureMatrix(identityYFlipTexMatrix, 0, rot90LeftCrop, out)
+        val (midX, midY) = VideoSourceGeometry.transformUv(out, 0.5f, 0.5f)
+        assertEquals(0.5f, midX, 0.001f)
+        assertEquals(0.75f, midY, 0.001f) // bottom half of original buffer (top-left origin)
+        val rot90CropRect = VideoSourceGeometry.place(rot90LeftCrop, 16f / 9f, 1280, 720)
+        assertEquals((9f * 0.5f) / 16f, rot90CropRect.width / rot90CropRect.height, 0.001f)
     }
 
     @Test

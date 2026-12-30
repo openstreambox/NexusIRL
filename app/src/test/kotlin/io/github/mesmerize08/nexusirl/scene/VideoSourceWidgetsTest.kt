@@ -127,4 +127,13 @@ class VideoSourceWidgetsTest {
         assertEquals(0.1, spec.cropX, 0.001)
         assertEquals(0.8, spec.cropWidth, 0.001)
     }
+
+    @Test
+    fun refreshPreservesManualCameraOverrideInOppositeScene() {
+        val frontScene = SettingsScene(name = "Front", cameraPosition = "Front")
+        // User manually picked Back ("0") while in the Front scene: refreshes must keep Back ("0").
+        assertEquals("0", VideoSourceWidgets.preferredRefreshCameraId("0", frontScene, cameras))
+        // Before any manual override, falls back to the scene's camera ("1").
+        assertEquals("1", VideoSourceWidgets.preferredRefreshCameraId(null, frontScene, cameras))
+    }
 }

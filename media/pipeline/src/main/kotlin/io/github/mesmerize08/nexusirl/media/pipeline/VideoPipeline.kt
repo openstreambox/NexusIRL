@@ -201,7 +201,7 @@ class VideoPipeline(
     var displayRotationDegrees = 0
     private var hasFrame = false
     private var lastPresentationNanos = 0L
-    private var lastCaptureNanos = 0L
+    private val captureTimestamps = CameraCaptureTimestamps()
 
     /** How long camera frames take to arrive after capture, smoothed (GL thread only). */
     private var cameraLatencyNanos = 0L
@@ -784,12 +784,24 @@ class VideoPipeline(
                 pendingSecondCameraHandoff = true
                 return
             }
-            if (existing != null && texture != null) {
-                pendingSecondCameraHandoff = true
-                closeCamera(texture, existing)
-                return
+            if (existing != null) {
+                val runningId = existing.current?.id
+                val runningSize = existing.currentSize
+                if (runningId != null && runningSize != null) {
+                    // Adopt the already-running main camera without closing it so adding a
+                    // same-camera, unsupported, or None widget keeps live frames, torch and zoom.
+                    camerasManagedBySecondCamera = true
+                    ensureSecondCamera().adoptRunningMain(existing, runningId, PixelSize(runningSize.width, runningSize.height))
+                } else if (texture != null) {
+                    pendingSecondCameraHandoff = true
+                    closeCamera(texture, existing)
+                    return
+                } else {
+                    camerasManagedBySecondCamera = true
+                }
+            } else {
+                camerasManagedBySecondCamera = true
             }
-            camerasManagedBySecondCamera = true
         }
         ensureSecondCamera().update(pendingVideoSourceWidgets, desiredMainCameraId())
     }
@@ -803,6 +815,7 @@ class VideoPipeline(
         onMainCameraAttached = { source, size ->
             cameraSource = source
             cameraAspect = size.aspect
+            captureTimestamps.onCameraAttached(source.timestampsAreRealtime)
             source.current?.id?.let { lastCameraId = it }
         },
         onMainCameraDetached = { source ->
@@ -931,12 +944,17 @@ class VideoPipeline(
                     glHandler.post {
                         // Only the camera in use; a replaced one closing late does not count.
                         if (cameraSource === camera) {
-                            onCameraLost(cameraId)
+                            if (camerasManagedBySecondCamera) {
+                                secondCamera?.onAdoptedMainLost(cameraId, "Camera disconnected")
+                            } else {
+                                onCameraLost(cameraId)
+                            }
                         }
                     }
                 }
             },
         )
+        captureTimestamps.onCameraAttached(camera.timestampsAreRealtime)
     }
 
     /**
@@ -970,9 +988,6 @@ class VideoPipeline(
         reconcileSecondCamera: Boolean = true,
     ) {
         if (source === ingestSource && (source != null || cameraHeldOff == keepCameraReleased)) {
-            if (source == null && !keepCameraReleased && cameraIdWhenNull != null) {
-                lastCameraId = cameraIdWhenNull
-            }
             if (reconcileSecondCamera && camerasManagedBySecondCamera && egl != null) {
                 ensureSecondCamera().reconcile(desiredMainCameraId())
             }
@@ -1105,13 +1120,6 @@ class VideoPipeline(
         }
     }
 
-    private fun toHostClock(sensorNanos: Long): Long = CameraClock.toHostClock(
-        sensorNanos,
-        cameraSource?.timestampsAreRealtime == true,
-        System.nanoTime(),
-        SystemClock.elapsedRealtimeNanos(),
-    )
-
     private fun handleFrameAvailable() {
         val texture = surfaceTexture ?: return
         if (!running) {
@@ -1120,18 +1128,20 @@ class VideoPipeline(
         // The latest camera image is now in the texture; the frame timer outputs it.
         texture.updateTexImage()
         texture.getTransformMatrix(textureMatrix)
-        // A late image of a camera closing for an ingest scene: kept in the texture, not shown.
-        if (ingestSource != null || cameraHeldOff) {
+        // A late image of a camera closing for an ingest scene or during a camera switch: drain
+        // the buffer above, but never update timestamps or end transitions.
+        if (ingestSource != null || cameraHeldOff || cameraSource == null) {
             return
         }
-        val captureNanos = toHostClock(texture.timestamp)
-        if (captureNanos <= lastCaptureNanos) {
-            return
-        }
-        lastCaptureNanos = captureNanos
+        val monotonicNow = System.nanoTime()
+        val captureNanos = captureTimestamps.accept(
+            sensorNanos = texture.timestamp,
+            monotonicNow = monotonicNow,
+            realtimeNow = SystemClock.elapsedRealtimeNanos(),
+        ) ?: return
         secondCamera?.onMainFrameArrived()
         setStillPicture(stillPicture.cameraImage())
-        val latency = (System.nanoTime() - captureNanos).coerceAtLeast(0)
+        val latency = (monotonicNow - captureNanos).coerceAtLeast(0)
         cameraLatencyNanos = if (hasFrame) (cameraLatencyNanos * 7 + latency) / 8 else latency
         // The new camera delivered a frame: the transition ends.
         transitionStartNanos = null
@@ -1511,14 +1521,20 @@ class VideoPipeline(
         glHandler.post {
             running = false
             stopCameraRecovery()
-            secondCamera?.stop()
+            val sc = secondCamera
             secondCamera = null
             camerasManagedBySecondCamera = false
-            // Wait (briefly) for the camera to close, so a new pipeline can open it straight away.
-            val closed = java.util.concurrent.CountDownLatch(1)
-            cameraSource?.release { closed.countDown() } ?: closed.countDown()
+            val main = cameraSource
             cameraSource = null
-            closed.await(2, java.util.concurrent.TimeUnit.SECONDS)
+            if (sc != null) {
+                // Single parallel close + bounded 1 s wait for both main and inset cameras.
+                sc.stop(extraSource = main)
+            } else {
+                // Wait (briefly) for the camera to close, so a new pipeline can open it straight away.
+                val closed = java.util.concurrent.CountDownLatch(1)
+                main?.release { closed.countDown() } ?: closed.countDown()
+                closed.await(2, java.util.concurrent.TimeUnit.SECONDS)
+            }
             val egl = egl
             if (egl != null) {
                 egl.makeNothingCurrent()

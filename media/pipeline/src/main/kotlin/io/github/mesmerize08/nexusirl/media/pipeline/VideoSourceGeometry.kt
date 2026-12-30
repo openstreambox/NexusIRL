@@ -99,21 +99,21 @@ object VideoSourceGeometry {
         return (isFront && !alreadyMirroredBySurfaceTexture) xor widgetMirror
     }
 
-    /** Computes the widget's pixel rectangle on [canvasWidth]x[canvasHeight], never stretching. */
+    /** Computes the widget's pixel rectangle on [canvasWidth]x[canvasHeight], rotating before cropping like Moblin. */
     fun place(spec: VideoSourceWidgetSpec, uprightAspect: Float, canvasWidth: Int, canvasHeight: Int): InsetRect {
         var contentW = uprightAspect.toDouble().coerceAtLeast(0.01)
         var contentH = 1.0
-        if (spec.cropEnabled) {
-            val cropW = spec.cropWidth.coerceIn(0.05, 1.0)
-            val cropH = spec.cropHeight.coerceIn(0.05, 1.0)
-            contentW *= cropW
-            contentH *= cropH
-        }
         val rotation = normalizeRotation(spec.rotationDegrees)
         if (rotation == 90 || rotation == 270) {
             val tmp = contentW
             contentW = contentH
             contentH = tmp
+        }
+        if (spec.cropEnabled) {
+            val cropW = spec.cropWidth.coerceIn(0.05, 1.0)
+            val cropH = spec.cropHeight.coerceIn(0.05, 1.0)
+            contentW *= cropW
+            contentH *= cropH
         }
         val boxW = spec.sizePercent * canvasWidth / 100.0
         val boxH = spec.sizePercent * canvasHeight / 100.0
@@ -140,8 +140,9 @@ object VideoSourceGeometry {
 
     /**
      * Builds the 4x4 column-major texture matrix mapping widget screen UV `(0..1, 0..1)` (GL
-     * bottom-left origin) to the camera OES texture sample coordinates:
-     * `out = textureMatrix * M_displayRot(-displayRotation) * M_crop * M_widgetRot(+rotation) * M_mirror`.
+     * bottom-left origin) to the camera OES texture sample coordinates, rotating before cropping
+     * to match Moblin:
+     * `out = textureMatrix * M_displayRot(-displayRotation) * M_widgetRot(+rotation) * M_crop * M_mirror`.
      *
      * Pass reusable 16-float [scratchA] and [scratchB] arrays on the GL thread to avoid per-frame
      * allocations.
@@ -158,7 +159,15 @@ object VideoSourceGeometry {
         setRotationAroundCenter(scratchA, -displayRotationDegrees.toFloat())
         multiplyMM(out, textureMatrix, scratchA)
 
-        // Crop in upright top-left normalized coordinates (converted to GL bottom-left).
+        // Widget clockwise rotation (0, 90, 180, 270) before cropping, matching Moblin.
+        val widgetRotation = normalizeRotation(spec.rotationDegrees)
+        if (widgetRotation != 0) {
+            setRotationAroundCenter(scratchA, widgetRotation.toFloat())
+            multiplyMM(scratchB, out, scratchA)
+            scratchB.copyInto(out)
+        }
+
+        // Crop in rotated upright top-left normalized coordinates (converted to GL bottom-left).
         if (spec.cropEnabled) {
             val cropW = spec.cropWidth.coerceIn(0.05, 1.0).toFloat()
             val cropH = spec.cropHeight.coerceIn(0.05, 1.0).toFloat()
@@ -169,14 +178,6 @@ object VideoSourceGeometry {
             scratchA[5] = cropH
             scratchA[12] = cropX
             scratchA[13] = 1f - cropY - cropH
-            multiplyMM(scratchB, out, scratchA)
-            scratchB.copyInto(out)
-        }
-
-        // Widget clockwise rotation (0, 90, 180, 270): sampling rotates CCW by the same angle.
-        val widgetRotation = normalizeRotation(spec.rotationDegrees)
-        if (widgetRotation != 0) {
-            setRotationAroundCenter(scratchA, widgetRotation.toFloat())
             multiplyMM(scratchB, out, scratchA)
             scratchB.copyInto(out)
         }

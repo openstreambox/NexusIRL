@@ -124,6 +124,10 @@ class CameraSource(private val context: Context, private val threadName: String 
     private var outputSize: Size? = null
     private var deferredListener: Listener? = null
 
+    /** Active output size once opened/configured (null before session configuration). */
+    val currentSize: Size?
+        get() = outputSize
+
     /** Current camera, or null before [open]. */
     @Volatile
     var current: CameraInfo? = null
@@ -256,7 +260,12 @@ class CameraSource(private val context: Context, private val threadName: String 
             onOpenedCallback = { camera ->
                 prepareAndConfigureSession(camera, surfaceTexture, size, fps, listener)
             },
-            onOpenFailed = { message -> listener.onError(message) },
+            onOpenFailed = { message, recoverable ->
+                listener.onError(message)
+                if (recoverable) {
+                    listener.onLost(cameraId)
+                }
+            },
         )
     }
 
@@ -266,7 +275,12 @@ class CameraSource(private val context: Context, private val threadName: String 
      * [configureDeferredSession] after all concurrent devices have opened.
      */
     @SuppressLint("MissingPermission")
-    fun openDevice(cameraId: String, listener: Listener, onDeviceOpened: () -> Unit, onOpenFailed: (String) -> Unit) {
+    fun openDevice(
+        cameraId: String,
+        listener: Listener,
+        onDeviceOpened: () -> Unit,
+        onOpenFailed: (reason: String, recoverable: Boolean) -> Unit,
+    ) {
         deferredListener = listener
         openInternal(
             cameraId = cameraId,
@@ -293,12 +307,12 @@ class CameraSource(private val context: Context, private val threadName: String 
         cameraId: String,
         listener: Listener,
         onOpenedCallback: (CameraDevice) -> Unit,
-        onOpenFailed: (String) -> Unit,
+        onOpenFailed: (reason: String, recoverable: Boolean) -> Unit,
     ) {
         val characteristics = try {
             manager.getCameraCharacteristics(cameraId)
         } catch (e: Exception) {
-            onOpenFailed("Camera unavailable")
+            onOpenFailed("Camera unavailable", false)
             return
         }
         this.characteristics = characteristics
@@ -335,7 +349,7 @@ class CameraSource(private val context: Context, private val threadName: String 
                         device = null
                         if (pendingRelease == null) {
                             if (!openedOnce) {
-                                onOpenFailed("Camera disconnected")
+                                onOpenFailed("Camera disconnected", true)
                             } else {
                                 listener.onError("Camera disconnected")
                                 listener.onLost(cameraId)
@@ -349,7 +363,7 @@ class CameraSource(private val context: Context, private val threadName: String 
                         device = null
                         if (pendingRelease == null) {
                             if (!openedOnce) {
-                                onOpenFailed("Camera error $error")
+                                onOpenFailed("Camera error $error", true)
                             } else {
                                 listener.onError("Camera error $error")
                                 listener.onLost(cameraId)
@@ -369,10 +383,10 @@ class CameraSource(private val context: Context, private val threadName: String 
             )
         } catch (e: SecurityException) {
             opening = false
-            onOpenFailed("No camera permission")
+            onOpenFailed("No camera permission", false)
         } catch (e: CameraAccessException) {
             opening = false
-            onOpenFailed("Camera unavailable (${e.reason})")
+            onOpenFailed("Camera unavailable (${e.reason})", false)
         }
     }
 

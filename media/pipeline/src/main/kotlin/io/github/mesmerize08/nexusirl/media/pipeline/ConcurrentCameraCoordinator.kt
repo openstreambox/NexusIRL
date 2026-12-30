@@ -5,7 +5,7 @@ enum class CameraSlot { MAIN, INSET }
 
 /**
  * Abstraction over opening, configuring and closing Camera2 devices so the concurrent open-order,
- * refusal, loss, quick-switch and release rules are tested deterministically on the JVM.
+ * contention, refusal, loss, quick-switch and release rules are tested deterministically on the JVM.
  */
 interface CameraBackend {
     interface DeviceHandle {
@@ -21,7 +21,14 @@ interface CameraBackend {
 
     interface OpenCallbacks {
         fun onOpened(handle: DeviceHandle)
-        fun onOpenFailed(reason: String)
+
+        /**
+         * The device failed to open. [recoverable] is true for asynchronous Camera2 device
+         * disconnect/error callbacks before `onOpened` (so the main camera registers availability
+         * recovery, matching the single-camera path).
+         */
+        fun onOpenFailed(reason: String, recoverable: Boolean = false)
+
         fun onLost(reason: String)
     }
 
@@ -38,16 +45,18 @@ data class CameraTarget(
 )
 
 /**
- * Coordinates opening, configuring, switching and closing main + inset cameras.
+ * Single serialized state machine coordinating main and inset camera devices.
  *
- * Guarantees:
- * - Same camera (`main == inset`) opens only main (zero second open).
- * - Case A (`main == null, inset != null`) opens only inset.
- * - Case B (`main != null, inset != null, main != inset`) closes any open cameras first, validates
- *   the pair and sizes via [ConcurrentCameraPlanner], opens BOTH devices before configuring either
- *   capture session, and falls back to main-only on refusal or loss without retrying in a loop.
- * - Every callback is guarded by a monotonic generation so stale callbacks never disturb a newer
- *   camera.
+ * Invariants:
+ * - Every `openDevice()` is tracked in [liveDevices] from call until `onOpenFailed()` or `onClosed()`,
+ *   even after becoming stale or aborted.
+ * - No replacement `openDevice()` starts while any device is opening, aborting, or closing; when
+ *   all outstanding transitions finish, [drain] reconciles once against the single latest [desired].
+ * - Case B opens both devices before configuring either capture session.
+ * - Inset refusal or loss keeps the main camera running (or opens it alone once) and suppresses
+ *   that pair until the target changes or [restart] is called.
+ * - Main returns to its single-camera size after an inset is removed, refused, or lost, but only
+ *   when that size actually differs from the running concurrent size.
  */
 class ConcurrentCameraCoordinator(
     private val capabilities: ConcurrentCameraCapabilities,
@@ -59,104 +68,156 @@ class ConcurrentCameraCoordinator(
         { _, _, _, _ -> },
     private val onInsetCleared: () -> Unit = {},
 ) {
+    private enum class DevicePhase { OPENING, OPEN_UNCONFIGURED, CONFIGURING, ACTIVE, CLOSING }
+
+    private class TrackedDevice(
+        val slot: CameraSlot,
+        val cameraId: String,
+        val attemptId: Long,
+        var plannedSize: PixelSize,
+        var isConcurrentAttempt: Boolean,
+    ) {
+        var phase: DevicePhase = DevicePhase.OPENING
+        var handle: CameraBackend.DeviceHandle? = null
+        var abortRequested: Boolean = false
+    }
+
     private sealed class WantedState {
         data object Idle : WantedState()
-        data class MainOnly(val mainId: String, val mainSize: PixelSize, val sameCamera: Boolean, val insetStatus: String? = null) :
-            WantedState()
+        data class MainOnly(val mainId: String, val mainSize: PixelSize, val insetStatus: String? = null) : WantedState()
 
         data class InsetOnly(val insetId: String, val insetSize: PixelSize) : WantedState()
         data class Concurrent(val mainId: String, val mainSize: PixelSize, val insetId: String, val insetSize: PixelSize) : WantedState()
     }
 
-    private class PendingConcurrent(
-        val gen: Long,
-        val mainId: String,
-        val mainSize: PixelSize,
-        val insetId: String,
-        val insetSize: PixelSize,
-        val singleMainSize: PixelSize,
-    ) {
-        var mainHandle: CameraBackend.DeviceHandle? = null
-        var insetHandle: CameraBackend.DeviceHandle? = null
-        var mainFailed = false
-        var insetFailed = false
-        var sessionsStarted = false
-        var mainConfigured = false
-        var insetConfigured = false
-    }
-
-    private data class InsetFailureKey(val mainId: String?, val insetId: String)
+    private data class PairKey(val mainId: String?, val insetId: String)
+    private data class SuppressedFailure(val key: PairKey, val reason: String)
 
     private var released = false
-    private var generation = 0L
+    private var attemptGeneration = 0L
     private var desired: CameraTarget? = null
-    private var mainHandle: CameraBackend.DeviceHandle? = null
-    private var insetHandle: CameraBackend.DeviceHandle? = null
-    private var closingCount = 0
-    private var pendingConcurrent: PendingConcurrent? = null
-    private var openingSingleSlot: CameraSlot? = null
-    private var openingSingleCameraId: String? = null
+    private var precomputedPlan: Pair<PairKey, ConcurrentPairPlan>? = null
+    private val liveDevices = LinkedHashSet<TrackedDevice>()
+    private var suppressedFailure: SuppressedFailure? = null
+    private var mainAwaitingExternalRecovery = false
+    private var lastLostMainId: String? = null
     private var lastStatus: String? = null
     private var statusInitialized = false
-    private var failedInsetKey: InsetFailureKey? = null
-    private var failedInsetReason: String? = null
     private val releaseCallbacks = ArrayList<() -> Unit>()
 
-    /** Active main camera id once open/configured (null when none or closing). */
-    var activeMainId: String? = null
-        private set
+    private val activeMainDevice: TrackedDevice?
+        get() = liveDevices.firstOrNull { it.slot == CameraSlot.MAIN && it.phase == DevicePhase.ACTIVE && !it.abortRequested }
 
-    /** Active inset camera id once open/configured (null when none, same-camera, or closing). */
-    var activeInsetId: String? = null
-        private set
+    private val activeInsetDevice: TrackedDevice?
+        get() = liveDevices.firstOrNull { it.slot == CameraSlot.INSET && it.phase == DevicePhase.ACTIVE && !it.abortRequested }
 
-    /** True when the inset widget should draw the main camera's texture (no second open). */
-    var usingSameCamera: Boolean = false
-        private set
+    /** Active main camera id once configured (null when none, opening, or closing). */
+    val activeMainId: String?
+        get() = activeMainDevice?.cameraId
 
-    /** Last active sizes chosen for main and inset. */
-    var activeMainSize: PixelSize? = null
-        private set
-    var activeInsetSize: PixelSize? = null
-        private set
+    /** Active inset camera id once configured (null when none, same-camera, opening, or closing). */
+    val activeInsetId: String?
+        get() = activeInsetDevice?.cameraId
 
-    /** Number of currently open (not yet closed) handles tracked by the coordinator. */
+    /** Active main camera size once configured. */
+    val activeMainSize: PixelSize?
+        get() = activeMainDevice?.plannedSize
+
+    /** Active inset camera size once configured. */
+    val activeInsetSize: PixelSize?
+        get() = activeInsetDevice?.plannedSize
+
+    /**
+     * Derived directly from live state and the latest target: true when the inset widget should
+     * draw the running main camera's texture with zero second open.
+     */
+    val usingSameCamera: Boolean
+        get() {
+            val main = activeMainDevice ?: return false
+            val target = desired ?: return false
+            return target.mainCameraId != null &&
+                target.insetCameraId != null &&
+                target.mainCameraId == target.insetCameraId &&
+                main.cameraId == target.mainCameraId
+        }
+
+    /** Number of currently opened (not yet closed) devices tracked by the coordinator. */
     val openDeviceCount: Int
-        get() = (if (mainHandle != null) 1 else 0) + (if (insetHandle != null) 1 else 0)
+        get() = liveDevices.count { it.handle != null && it.phase != DevicePhase.CLOSING }
 
-    /** True while any camera is open, opening or closing under coordinator control. */
-    val isBusy: Boolean
-        get() = openDeviceCount > 0 || closingCount > 0 || pendingConcurrent != null || openingSingleSlot != null
+    /** Total tracked devices including opening and closing ones (0 when completely idle). */
+    val unfinishedDeviceCount: Int
+        get() = liveDevices.size
 
-    /** Updates the desired camera pair and reconciles hardware state. */
-    fun setTarget(target: CameraTarget) {
+    /**
+     * Adopts an already-running single main camera (opened before any widget existed) into the
+     * coordinator without closing it, preserving torch, zoom, and live frames when adding a
+     * same-camera, unsupported, or None widget.
+     */
+    fun adoptRunningMain(handle: CameraBackend.DeviceHandle, size: PixelSize) {
+        if (released || liveDevices.isNotEmpty()) {
+            return
+        }
+        val tracked = TrackedDevice(
+            slot = CameraSlot.MAIN,
+            cameraId = handle.cameraId,
+            attemptId = ++attemptGeneration,
+            plannedSize = size,
+            isConcurrentAttempt = false,
+        ).apply {
+            this.handle = handle
+            this.phase = DevicePhase.ACTIVE
+        }
+        liveDevices += tracked
+    }
+
+    /** Notifies the coordinator that an adopted main camera was lost externally. */
+    fun notifyAdoptedMainLost(cameraId: String, reason: String) {
+        val device = liveDevices.firstOrNull { it.slot == CameraSlot.MAIN && it.cameraId == cameraId } ?: return
+        handleLost(device, reason)
+    }
+
+    /**
+     * Sets the single latest desired camera target and reconciles once any outstanding opens or
+     * closes finish. An optional [plan] precomputed off the GL thread avoids blocking GL with
+     * synchronous `isConcurrentSessionConfigurationSupported` IPCs.
+     */
+    fun setTarget(target: CameraTarget, plan: ConcurrentPairPlan? = null) {
         if (released) {
             return
         }
-        val key = target.insetCameraId?.let { InsetFailureKey(target.mainCameraId, it) }
-        if (key != failedInsetKey) {
-            failedInsetKey = null
-            failedInsetReason = null
+        val pairKey = target.insetCameraId?.let { PairKey(target.mainCameraId, it) }
+        if (pairKey != suppressedFailure?.key) {
+            suppressedFailure = null
+        }
+        if (target.forceMainReopen || target.mainCameraId != lastLostMainId) {
+            mainAwaitingExternalRecovery = false
+            lastLostMainId = null
         }
         desired = target
-        reconcile()
+        precomputedPlan = if (pairKey != null && plan != null) pairKey to plan else null
+        drain()
     }
 
-    /** Clears remembered inset failures (e.g. after camera permission granted) and re-reconciles. */
-    fun restart() {
+    /** Clears remembered inset failures and external recovery hold, then reconciles once. */
+    fun restart(target: CameraTarget? = null, plan: ConcurrentPairPlan? = null) {
         if (released) {
             return
         }
-        failedInsetKey = null
-        failedInsetReason = null
-        desired = desired?.copy(forceMainReopen = true)
-        reconcile()
+        suppressedFailure = null
+        mainAwaitingExternalRecovery = false
+        lastLostMainId = null
+        val updated = (target ?: desired)?.copy(forceMainReopen = true)
+        desired = updated
+        val pairKey = updated?.insetCameraId?.let { PairKey(updated.mainCameraId, it) }
+        precomputedPlan = if (pairKey != null && plan != null) pairKey to plan else null
+        drain()
     }
 
-    /** Closes all open cameras and runs [onDone] once every device has closed. */
+    /** Closes/aborts all tracked devices and runs [onDone] once every device has closed. */
     fun release(onDone: () -> Unit = {}) {
         if (released) {
-            if (closingCount == 0 && openDeviceCount == 0) {
+            if (liveDevices.isEmpty()) {
                 onDone()
             } else {
                 releaseCallbacks += onDone
@@ -165,25 +226,18 @@ class ConcurrentCameraCoordinator(
         }
         released = true
         desired = null
-        generation++
-        pendingConcurrent = null
-        openingSingleSlot = null
-        openingSingleCameraId = null
-        activeMainId = null
-        activeInsetId = null
-        activeMainSize = null
-        activeInsetSize = null
-        usingSameCamera = false
+        precomputedPlan = null
+        attemptGeneration++
         onInsetCleared()
-        val handles = listOfNotNull(mainHandle, insetHandle)
-        mainHandle = null
-        insetHandle = null
-        if (handles.isEmpty() && closingCount == 0) {
+        if (liveDevices.isEmpty()) {
             onDone()
             return
         }
         releaseCallbacks += onDone
-        handles.forEach { closeTracked(it) }
+        liveDevices.toList().forEach { abortDevice(it) }
+        if (liveDevices.isEmpty()) {
+            flushReleaseCallbacks()
+        }
     }
 
     private fun reportStatus(message: String?) {
@@ -193,6 +247,9 @@ class ConcurrentCameraCoordinator(
             onInsetStatus(message)
         }
     }
+
+    private fun resolveSingleMainSize(mainId: String, canvasSize: PixelSize): PixelSize =
+        ConcurrentCameraPlanner.chooseSingleSize(capabilities.outputSizes(mainId), canvasSize)
 
     private fun computeWanted(target: CameraTarget?): WantedState {
         if (target == null) {
@@ -204,31 +261,29 @@ class ConcurrentCameraCoordinator(
             return WantedState.Idle
         }
         if (insetId == null) {
-            val size = ConcurrentCameraPlanner.chooseSingleSize(capabilities.outputSizes(mainId!!), target.canvasSize)
-            return WantedState.MainOnly(mainId, size, sameCamera = false, insetStatus = null)
+            return WantedState.MainOnly(mainId!!, resolveSingleMainSize(mainId, target.canvasSize), insetStatus = null)
         }
-        // If this exact inset pair already failed or was lost, keep main running without retrying.
-        val failureKey = InsetFailureKey(mainId, insetId)
-        if (failureKey == failedInsetKey) {
+        val key = PairKey(mainId, insetId)
+        val suppressed = suppressedFailure
+        if (suppressed != null && suppressed.key == key) {
             return if (mainId != null) {
-                val size = ConcurrentCameraPlanner.chooseSingleSize(capabilities.outputSizes(mainId), target.canvasSize)
-                WantedState.MainOnly(mainId, size, sameCamera = false, insetStatus = failedInsetReason)
+                WantedState.MainOnly(mainId, resolveSingleMainSize(mainId, target.canvasSize), insetStatus = suppressed.reason)
             } else {
                 WantedState.Idle
             }
         }
-        return when (val plan = ConcurrentCameraPlanner.plan(mainId, insetId, target.canvasSize, capabilities)) {
-            is ConcurrentPairPlan.SameCamera -> {
-                val size = ConcurrentCameraPlanner.chooseSingleSize(capabilities.outputSizes(plan.cameraId), target.canvasSize)
-                WantedState.MainOnly(plan.cameraId, size, sameCamera = true, insetStatus = null)
-            }
-            is ConcurrentPairPlan.SingleInset -> WantedState.InsetOnly(plan.insetId, plan.insetSize)
+        val plan = precomputedPlan?.takeIf { it.first == key }?.second
+            ?: ConcurrentCameraPlanner.plan(mainId, insetId, target.canvasSize, capabilities)
+        return when (plan) {
+            is ConcurrentPairPlan.SameCamera ->
+                WantedState.MainOnly(plan.cameraId, resolveSingleMainSize(plan.cameraId, target.canvasSize), insetStatus = null)
+            is ConcurrentPairPlan.SingleInset ->
+                WantedState.InsetOnly(plan.insetId, plan.insetSize)
             is ConcurrentPairPlan.ConcurrentPair ->
                 WantedState.Concurrent(plan.mainId, plan.mainSize, plan.insetId, plan.insetSize)
             is ConcurrentPairPlan.Unsupported -> {
                 if (mainId != null) {
-                    val size = ConcurrentCameraPlanner.chooseSingleSize(capabilities.outputSizes(mainId), target.canvasSize)
-                    WantedState.MainOnly(mainId, size, sameCamera = false, insetStatus = plan.reason)
+                    WantedState.MainOnly(mainId, resolveSingleMainSize(mainId, target.canvasSize), insetStatus = plan.reason)
                 } else {
                     reportStatus(plan.reason)
                     WantedState.Idle
@@ -237,523 +292,362 @@ class ConcurrentCameraCoordinator(
         }
     }
 
-    private fun reconcile() {
+    /**
+     * Single serialized reconciliation gate: waits until every aborted, closing, or opening device
+     * settles, then reconciles once against the single latest [desired].
+     */
+    private fun drain() {
         if (released) {
-            if (closingCount == 0 && openDeviceCount == 0) {
+            liveDevices.toList().forEach { abortDevice(it) }
+            if (liveDevices.isEmpty()) {
                 flushReleaseCallbacks()
             }
             return
         }
-        if (closingCount > 0) {
+        // Wait if any device is already closing or aborted; never start a new open until it finishes.
+        if (liveDevices.any { it.abortRequested || it.phase == DevicePhase.CLOSING }) {
             return
         }
         val target = desired
         val forceMain = target?.forceMainReopen == true
+        val wanted = computeWanted(target)
+
+        // Check if current live devices already match the wanted state (or can smoothly exit Case B).
+        val curMain = liveDevices.firstOrNull { it.slot == CameraSlot.MAIN }
+        val curInset = liveDevices.firstOrNull { it.slot == CameraSlot.INSET }
+
+        if (!forceMain && matchesLive(wanted, curMain, curInset)) {
+            when (wanted) {
+                WantedState.Idle -> if (suppressedFailure == null) reportStatus(null)
+                is WantedState.MainOnly -> reportStatus(wanted.insetStatus)
+                is WantedState.InsetOnly -> reportStatus(null)
+                is WantedState.Concurrent -> if (curInset?.phase == DevicePhase.ACTIVE) reportStatus(null)
+            }
+            return
+        }
+
+        // Smooth exit from concurrent mode -> MainOnly when main id AND single-camera size already
+        // match: close ONLY the inset camera so the main picture never blinks.
+        if (!forceMain &&
+            wanted is WantedState.MainOnly &&
+            curMain != null &&
+            curInset != null &&
+            curMain.cameraId == wanted.mainId &&
+            curMain.plannedSize == wanted.mainSize &&
+            (curMain.phase == DevicePhase.ACTIVE || curMain.phase == DevicePhase.CONFIGURING)
+        ) {
+            curMain.isConcurrentAttempt = false
+            reportStatus(wanted.insetStatus)
+            abortDevice(curInset)
+            return
+        }
+
+        // Any existing live device (opening, unconfigured, configuring, or active) that does not
+        // match must be aborted/closed completely before opening the new state.
+        if (liveDevices.isNotEmpty()) {
+            attemptGeneration++
+            liveDevices.toList().forEach { abortDevice(it) }
+            return
+        }
+
+        // Consume forceMainReopen once we are actually about to open from clean idle.
         if (forceMain) {
             desired = target.copy(forceMainReopen = false)
         }
-        val wanted = computeWanted(desired)
 
-        // 1. Check if current hardware state already matches wanted.
-        if (!forceMain && pendingConcurrent == null && openingSingleSlot == null) {
-            when (wanted) {
-                WantedState.Idle -> if (mainHandle == null && insetHandle == null) {
-                    usingSameCamera = false
-                    if (failedInsetKey == null) reportStatus(null)
-                    return
-                }
-                is WantedState.MainOnly -> {
-                    if (mainHandle?.cameraId == wanted.mainId && insetHandle == null) {
-                        usingSameCamera = wanted.sameCamera
-                        reportStatus(wanted.insetStatus)
-                        return
-                    }
-                    // Smooth exit from concurrent mode to main-only on the same main camera:
-                    // close ONLY the inset camera so the main picture never blinks.
-                    if (mainHandle?.cameraId == wanted.mainId && insetHandle != null) {
-                        val oldInset = insetHandle!!
-                        insetHandle = null
-                        activeInsetId = null
-                        activeInsetSize = null
-                        usingSameCamera = wanted.sameCamera
-                        onInsetCleared()
-                        reportStatus(wanted.insetStatus)
-                        closeTracked(oldInset)
-                        return
-                    }
-                }
-                is WantedState.InsetOnly -> {
-                    if (mainHandle == null && insetHandle?.cameraId == wanted.insetId) {
-                        usingSameCamera = false
-                        reportStatus(null)
-                        return
-                    }
-                }
-                is WantedState.Concurrent -> {
-                    if (mainHandle?.cameraId == wanted.mainId && insetHandle?.cameraId == wanted.insetId) {
-                        usingSameCamera = false
-                        reportStatus(null)
-                        return
-                    }
-                }
-            }
-        }
-
-        // 2. Check if an in-flight open already matches wanted (avoid aborting an identical open).
-        if (!forceMain) {
-            val inflight = pendingConcurrent
-            if (inflight != null &&
-                wanted is WantedState.Concurrent &&
-                inflight.mainId == wanted.mainId &&
-                inflight.insetId == wanted.insetId
-            ) {
-                return
-            }
-            if (openingSingleSlot == CameraSlot.MAIN && wanted is WantedState.MainOnly && openingSingleCameraId == wanted.mainId) {
-                usingSameCamera = wanted.sameCamera
-                reportStatus(wanted.insetStatus)
-                return
-            }
-            if (openingSingleSlot == CameraSlot.INSET && wanted is WantedState.InsetOnly && openingSingleCameraId == wanted.insetId) {
-                return
-            }
-        }
-
-        // 3. Any open handles or mismatched in-flight opens must be closed/cancelled first.
-        if (mainHandle != null || insetHandle != null || pendingConcurrent != null || openingSingleSlot != null) {
-            generation++
-            pendingConcurrent = null
-            openingSingleSlot = null
-            openingSingleCameraId = null
-            val toClose = listOfNotNull(mainHandle, insetHandle)
-            mainHandle = null
-            insetHandle = null
-            activeMainId = null
-            activeInsetId = null
-            activeMainSize = null
-            activeInsetSize = null
-            usingSameCamera = false
-            onInsetCleared()
-            if (toClose.isNotEmpty()) {
-                toClose.forEach { closeTracked(it) }
-                return
-            }
-        }
-
-        // 4. All previous cameras are closed: start opening the wanted state.
+        // All previous devices are fully closed: open the wanted state once.
         when (wanted) {
             WantedState.Idle -> {
-                if (failedInsetKey == null) {
+                if (suppressedFailure == null) {
                     reportStatus(null)
                 }
             }
             is WantedState.MainOnly -> {
                 reportStatus(wanted.insetStatus)
-                openMainOnly(wanted)
+                if (mainAwaitingExternalRecovery && wanted.mainId == lastLostMainId) {
+                    return
+                }
+                openSingle(CameraSlot.MAIN, wanted.mainId, wanted.mainSize)
             }
             is WantedState.InsetOnly -> {
                 reportStatus(null)
-                openInsetOnly(wanted)
+                openSingle(CameraSlot.INSET, wanted.insetId, wanted.insetSize)
             }
             is WantedState.Concurrent -> {
                 reportStatus(null)
+                if (mainAwaitingExternalRecovery && wanted.mainId == lastLostMainId) {
+                    return
+                }
                 openConcurrentPair(wanted)
             }
         }
     }
 
-    private fun openMainOnly(wanted: WantedState.MainOnly) {
-        val gen = ++generation
-        openingSingleSlot = CameraSlot.MAIN
-        openingSingleCameraId = wanted.mainId
-        backend.openDevice(
-            CameraSlot.MAIN,
-            wanted.mainId,
-            object : CameraBackend.OpenCallbacks {
-                override fun onOpened(handle: CameraBackend.DeviceHandle) {
-                    if (gen != generation || released) {
-                        closeSilently(handle)
-                        return
-                    }
-                    openingSingleSlot = null
-                    openingSingleCameraId = null
-                    mainHandle = handle
-                    handle.configureSession(
-                        wanted.mainSize,
-                        onConfigured = {
-                            if (gen != generation || released || mainHandle !== handle) {
-                                return@configureSession
-                            }
-                            activeMainId = wanted.mainId
-                            activeMainSize = wanted.mainSize
-                            activeInsetId = null
-                            activeInsetSize = null
-                            usingSameCamera = wanted.sameCamera
-                            onPairConfigured(wanted.mainId, wanted.mainSize, null, null)
-                        },
-                        onConfigureFailed = { reason ->
-                            if (gen != generation || released || mainHandle !== handle) {
-                                return@configureSession
-                            }
-                            mainHandle = null
-                            activeMainId = null
-                            activeMainSize = null
-                            usingSameCamera = false
-                            onMainError(reason)
-                            closeTracked(handle, reconcileWhenDone = false)
-                        },
-                    )
-                }
-
-                override fun onOpenFailed(reason: String) {
-                    if (gen != generation || released) {
-                        return
-                    }
-                    openingSingleSlot = null
-                    openingSingleCameraId = null
-                    activeMainId = null
-                    usingSameCamera = false
-                    onMainError(reason)
-                }
-
-                override fun onLost(reason: String) {
-                    if (gen != generation || released || mainHandle == null) {
-                        return
-                    }
-                    val lost = mainHandle!!
-                    mainHandle = null
-                    activeMainId = null
-                    activeMainSize = null
-                    usingSameCamera = false
-                    onMainError(reason)
-                    onMainLost(wanted.mainId)
-                    closeTracked(lost, reconcileWhenDone = false)
-                }
-            },
-        )
+    private fun matchesLive(wanted: WantedState, curMain: TrackedDevice?, curInset: TrackedDevice?): Boolean = when (wanted) {
+        WantedState.Idle -> curMain == null && curInset == null
+        is WantedState.MainOnly ->
+            curMain != null &&
+                curInset == null &&
+                curMain.cameraId == wanted.mainId &&
+                curMain.plannedSize == wanted.mainSize
+        is WantedState.InsetOnly ->
+            curMain == null &&
+                curInset != null &&
+                curInset.cameraId == wanted.insetId &&
+                curInset.plannedSize == wanted.insetSize
+        is WantedState.Concurrent ->
+            curMain != null &&
+                curInset != null &&
+                curMain.cameraId == wanted.mainId &&
+                curMain.plannedSize == wanted.mainSize &&
+                curInset.cameraId == wanted.insetId &&
+                curInset.plannedSize == wanted.insetSize
     }
 
-    private fun openInsetOnly(wanted: WantedState.InsetOnly) {
-        val gen = ++generation
-        openingSingleSlot = CameraSlot.INSET
-        openingSingleCameraId = wanted.insetId
-        val failureKey = InsetFailureKey(null, wanted.insetId)
-        backend.openDevice(
-            CameraSlot.INSET,
-            wanted.insetId,
-            object : CameraBackend.OpenCallbacks {
-                override fun onOpened(handle: CameraBackend.DeviceHandle) {
-                    if (gen != generation || released) {
-                        closeSilently(handle)
-                        return
-                    }
-                    openingSingleSlot = null
-                    openingSingleCameraId = null
-                    insetHandle = handle
-                    handle.configureSession(
-                        wanted.insetSize,
-                        onConfigured = {
-                            if (gen != generation || released || insetHandle !== handle) {
-                                return@configureSession
-                            }
-                            activeMainId = null
-                            activeMainSize = null
-                            activeInsetId = wanted.insetId
-                            activeInsetSize = wanted.insetSize
-                            usingSameCamera = false
-                            reportStatus(null)
-                            onPairConfigured(null, null, wanted.insetId, wanted.insetSize)
-                        },
-                        onConfigureFailed = { reason ->
-                            if (gen != generation || released || insetHandle !== handle) {
-                                return@configureSession
-                            }
-                            insetHandle = null
-                            activeInsetId = null
-                            activeInsetSize = null
-                            onInsetCleared()
-                            recordInsetFailure(failureKey, calmInsetReason(reason))
-                            closeTracked(handle)
-                        },
-                    )
-                }
-
-                override fun onOpenFailed(reason: String) {
-                    if (gen != generation || released) {
-                        return
-                    }
-                    openingSingleSlot = null
-                    openingSingleCameraId = null
-                    activeInsetId = null
-                    onInsetCleared()
-                    recordInsetFailure(failureKey, calmInsetReason(reason))
-                }
-
-                override fun onLost(reason: String) {
-                    if (gen != generation || released || insetHandle == null) {
-                        return
-                    }
-                    val lost = insetHandle!!
-                    insetHandle = null
-                    activeInsetId = null
-                    activeInsetSize = null
-                    onInsetCleared()
-                    recordInsetFailure(failureKey, calmInsetReason(reason))
-                    closeTracked(lost)
-                }
-            },
-        )
+    private fun openSingle(slot: CameraSlot, cameraId: String, size: PixelSize) {
+        val gen = ++attemptGeneration
+        val device = TrackedDevice(slot, cameraId, gen, size, isConcurrentAttempt = false)
+        liveDevices += device
+        backend.openDevice(slot, cameraId, callbacksFor(device))
     }
 
     /**
      * Case B: Android Camera2 requires opening BOTH devices before calling `createCaptureSession`
-     * on either. Both `openDevice` calls start here; `configureConcurrentSessions` runs only once
-     * both `onOpened` callbacks have arrived.
+     * on either. Both opens share [attemptGeneration] and stay tracked in [liveDevices].
      */
     private fun openConcurrentPair(wanted: WantedState.Concurrent) {
-        val gen = ++generation
-        val singleMainSize = ConcurrentCameraPlanner.chooseSingleSize(
-            capabilities.outputSizes(wanted.mainId),
-            desired?.canvasSize ?: wanted.mainSize,
-        )
-        val pending = PendingConcurrent(gen, wanted.mainId, wanted.mainSize, wanted.insetId, wanted.insetSize, singleMainSize)
-        pendingConcurrent = pending
-        val failureKey = InsetFailureKey(wanted.mainId, wanted.insetId)
-
-        backend.openDevice(
-            CameraSlot.MAIN,
-            wanted.mainId,
-            object : CameraBackend.OpenCallbacks {
-                override fun onOpened(handle: CameraBackend.DeviceHandle) {
-                    if (gen != generation || released) {
-                        closeSilently(handle)
-                        return
-                    }
-                    pending.mainHandle = handle
-                    mainHandle = handle
-                    if (pending.insetFailed) {
-                        pendingConcurrent = null
-                        configureMainFallback(gen, handle, pending.singleMainSize)
-                    } else if (pending.insetHandle != null && !pending.sessionsStarted) {
-                        configureConcurrentSessions(pending, failureKey)
-                    }
-                }
-
-                override fun onOpenFailed(reason: String) {
-                    if (gen != generation || released) {
-                        return
-                    }
-                    pending.mainFailed = true
-                    pendingConcurrent = null
-                    val openInset = pending.insetHandle
-                    if (openInset != null) {
-                        pending.insetHandle = null
-                        if (insetHandle === openInset) {
-                            insetHandle = null
-                        }
-                        onInsetCleared()
-                        closeTracked(openInset)
-                    }
-                    onMainError(reason)
-                }
-
-                override fun onLost(reason: String) {
-                    if (gen != generation || released || mainHandle == null) {
-                        return
-                    }
-                    pendingConcurrent = null
-                    val lostMain = mainHandle!!
-                    val openInset = insetHandle
-                    mainHandle = null
-                    insetHandle = null
-                    activeMainId = null
-                    activeInsetId = null
-                    activeMainSize = null
-                    activeInsetSize = null
-                    usingSameCamera = false
-                    onInsetCleared()
-                    onMainError(reason)
-                    onMainLost(wanted.mainId)
-                    closeTracked(lostMain, reconcileWhenDone = false)
-                    if (openInset != null) {
-                        closeTracked(openInset, reconcileWhenDone = false)
-                    }
-                }
-            },
-        )
-
-        backend.openDevice(
-            CameraSlot.INSET,
-            wanted.insetId,
-            object : CameraBackend.OpenCallbacks {
-                override fun onOpened(handle: CameraBackend.DeviceHandle) {
-                    if (gen != generation || released || pending.mainFailed) {
-                        closeSilently(handle)
-                        return
-                    }
-                    pending.insetHandle = handle
-                    insetHandle = handle
-                    if (pending.mainHandle != null && !pending.sessionsStarted) {
-                        configureConcurrentSessions(pending, failureKey)
-                    }
-                }
-
-                override fun onOpenFailed(reason: String) {
-                    if (gen != generation || released) {
-                        return
-                    }
-                    pending.insetFailed = true
-                    onInsetCleared()
-                    recordInsetFailure(failureKey, calmInsetReason(reason))
-                    val openedMain = pending.mainHandle
-                    if (openedMain != null && !pending.sessionsStarted) {
-                        pendingConcurrent = null
-                        configureMainFallback(gen, openedMain, pending.singleMainSize)
-                    }
-                }
-
-                override fun onLost(reason: String) {
-                    if (gen != generation || released || insetHandle == null) {
-                        return
-                    }
-                    // Inset lost: close ONLY the inset camera, keep main running, no retry storm.
-                    val lostInset = insetHandle!!
-                    insetHandle = null
-                    activeInsetId = null
-                    activeInsetSize = null
-                    onInsetCleared()
-                    recordInsetFailure(failureKey, calmInsetReason(reason))
-                    closeTracked(lostInset)
-                }
-            },
-        )
+        val gen = ++attemptGeneration
+        val mainDev = TrackedDevice(CameraSlot.MAIN, wanted.mainId, gen, wanted.mainSize, isConcurrentAttempt = true)
+        val insetDev = TrackedDevice(CameraSlot.INSET, wanted.insetId, gen, wanted.insetSize, isConcurrentAttempt = true)
+        liveDevices += mainDev
+        liveDevices += insetDev
+        backend.openDevice(CameraSlot.MAIN, wanted.mainId, callbacksFor(mainDev))
+        // If main failed synchronously inside openDevice, inset was already aborted/removed.
+        if (!insetDev.abortRequested && insetDev.attemptId == attemptGeneration) {
+            backend.openDevice(CameraSlot.INSET, wanted.insetId, callbacksFor(insetDev))
+        } else {
+            liveDevices.remove(insetDev)
+            drain()
+        }
     }
 
-    private fun configureConcurrentSessions(pending: PendingConcurrent, failureKey: InsetFailureKey) {
-        val gen = pending.gen
-        val main = pending.mainHandle ?: return
-        val inset = pending.insetHandle ?: return
-        pending.sessionsStarted = true
-        pendingConcurrent = null
+    private fun callbacksFor(device: TrackedDevice): CameraBackend.OpenCallbacks = object : CameraBackend.OpenCallbacks {
+        override fun onOpened(handle: CameraBackend.DeviceHandle) = handleOpened(device, handle)
 
-        main.configureSession(
-            pending.mainSize,
-            onConfigured = {
-                if (gen != generation || released || mainHandle !== main) {
-                    return@configureSession
-                }
-                pending.mainConfigured = true
-                activeMainId = pending.mainId
-                activeMainSize = pending.mainSize
-                usingSameCamera = false
-                if (pending.insetConfigured) {
-                    reportStatus(null)
-                    onPairConfigured(pending.mainId, pending.mainSize, pending.insetId, pending.insetSize)
+        override fun onOpenFailed(reason: String, recoverable: Boolean) = handleOpenFailed(device, reason, recoverable)
+
+        override fun onLost(reason: String) = handleLost(device, reason)
+    }
+
+    private fun handleOpened(device: TrackedDevice, handle: CameraBackend.DeviceHandle) {
+        if (device !in liveDevices) {
+            // Defensive: never leak a handle even if callback arrived unexpectedly.
+            handle.close {}
+            return
+        }
+        device.handle = handle
+        device.phase = DevicePhase.OPEN_UNCONFIGURED
+        if (released || device.abortRequested || device.attemptId != attemptGeneration) {
+            beginClose(device)
+            return
+        }
+        if (!device.isConcurrentAttempt) {
+            startConfigure(device)
+            return
+        }
+        // Concurrent pair: wait for both devices to open before configuring either session.
+        val siblingSlot = if (device.slot == CameraSlot.MAIN) CameraSlot.INSET else CameraSlot.MAIN
+        val sibling = liveDevices.firstOrNull { it.slot == siblingSlot && it.attemptId == device.attemptId }
+        when {
+            sibling == null -> {
+                if (device.slot == CameraSlot.MAIN) {
+                    // Inset already failed to open: configure main alone at full single-camera size.
+                    val singleSize = resolveSingleMainSize(device.cameraId, desired?.canvasSize ?: device.plannedSize)
+                    device.plannedSize = singleSize
+                    device.isConcurrentAttempt = false
+                    startConfigure(device)
                 } else {
-                    onPairConfigured(pending.mainId, pending.mainSize, activeInsetId, activeInsetSize)
+                    // Main already failed or was lost: never configure inset against a missing main.
+                    beginClose(device)
                 }
-            },
-            onConfigureFailed = { _ ->
-                if (gen != generation || released || mainHandle !== main) {
-                    return@configureSession
+            }
+            sibling.abortRequested || sibling.phase == DevicePhase.CLOSING -> {
+                beginClose(device)
+            }
+            sibling.phase == DevicePhase.OPEN_UNCONFIGURED -> {
+                // Both devices are open: now configure both capture sessions.
+                val mainDev = if (device.slot == CameraSlot.MAIN) device else sibling
+                val insetDev = if (device.slot == CameraSlot.INSET) device else sibling
+                startConfigure(mainDev)
+                if (insetDev in liveDevices && !insetDev.abortRequested && insetDev.phase == DevicePhase.OPEN_UNCONFIGURED) {
+                    startConfigure(insetDev)
                 }
-                // Main concurrent session refused: drop inset and fall back to single main camera.
-                recordInsetFailure(failureKey, ConcurrentCameraPlanner.REASON_SESSION_UNSUPPORTED)
-                onInsetCleared()
-                generation++
-                val toClose = listOfNotNull(mainHandle, insetHandle)
-                mainHandle = null
-                insetHandle = null
-                activeMainId = null
-                activeInsetId = null
-                activeMainSize = null
-                activeInsetSize = null
-                toClose.forEach { closeTracked(it) }
-                if (toClose.isEmpty()) {
-                    reconcile()
-                }
-            },
-        )
-
-        inset.configureSession(
-            pending.insetSize,
-            onConfigured = {
-                if (gen != generation || released || insetHandle !== inset) {
-                    return@configureSession
-                }
-                pending.insetConfigured = true
-                activeInsetId = pending.insetId
-                activeInsetSize = pending.insetSize
-                usingSameCamera = false
-                reportStatus(null)
-                if (pending.mainConfigured) {
-                    onPairConfigured(pending.mainId, pending.mainSize, pending.insetId, pending.insetSize)
-                }
-            },
-            onConfigureFailed = { reason ->
-                if (gen != generation || released || insetHandle !== inset) {
-                    return@configureSession
-                }
-                // Inset session refused: close ONLY inset, main keeps running uninterrupted.
-                insetHandle = null
-                activeInsetId = null
-                activeInsetSize = null
-                onInsetCleared()
-                recordInsetFailure(failureKey, calmInsetReason(reason))
-                closeTracked(inset)
-            },
-        )
-    }
-
-    private fun configureMainFallback(gen: Long, main: CameraBackend.DeviceHandle, size: PixelSize) {
-        main.configureSession(
-            size,
-            onConfigured = {
-                if (gen != generation || released || mainHandle !== main) {
-                    return@configureSession
-                }
-                activeMainId = main.cameraId
-                activeMainSize = size
-                activeInsetId = null
-                activeInsetSize = null
-                usingSameCamera = false
-                onPairConfigured(main.cameraId, size, null, null)
-            },
-            onConfigureFailed = { reason ->
-                if (gen != generation || released || mainHandle !== main) {
-                    return@configureSession
-                }
-                mainHandle = null
-                activeMainId = null
-                activeMainSize = null
-                onMainError(reason)
-                closeTracked(main, reconcileWhenDone = false)
-            },
-        )
-    }
-
-    private fun recordInsetFailure(key: InsetFailureKey, message: String) {
-        failedInsetKey = key
-        failedInsetReason = message
-        reportStatus(message)
-    }
-
-    private fun closeTracked(handle: CameraBackend.DeviceHandle, reconcileWhenDone: Boolean = true) {
-        closingCount++
-        handle.close {
-            closingCount = (closingCount - 1).coerceAtLeast(0)
-            if (closingCount == 0) {
-                if (released) {
-                    flushReleaseCallbacks()
-                } else if (reconcileWhenDone) {
-                    reconcile()
-                }
+            }
+            else -> {
+                // Sibling is still OPENING: wait for its onOpened or onOpenFailed.
             }
         }
     }
 
-    private fun closeSilently(handle: CameraBackend.DeviceHandle) {
-        handle.close {}
+    private fun handleOpenFailed(device: TrackedDevice, reason: String, recoverable: Boolean) {
+        if (device !in liveDevices) {
+            return
+        }
+        liveDevices.remove(device)
+        if (released || device.abortRequested || device.attemptId != attemptGeneration) {
+            drain()
+            return
+        }
+        if (device.slot == CameraSlot.INSET) {
+            val pairKey = PairKey(desired?.mainCameraId, device.cameraId)
+            recordInsetFailure(pairKey, calmInsetReason(reason))
+            onInsetCleared()
+            if (device.isConcurrentAttempt) {
+                val mainSibling = liveDevices.firstOrNull {
+                    it.slot == CameraSlot.MAIN && it.attemptId == device.attemptId && !it.abortRequested
+                }
+                if (mainSibling != null && mainSibling.phase == DevicePhase.OPEN_UNCONFIGURED) {
+                    // Main already opened and was waiting for inset: configure main alone at full size.
+                    val singleSize = resolveSingleMainSize(mainSibling.cameraId, desired?.canvasSize ?: mainSibling.plannedSize)
+                    mainSibling.plannedSize = singleSize
+                    mainSibling.isConcurrentAttempt = false
+                    startConfigure(mainSibling)
+                    return
+                }
+            }
+            drain()
+            return
+        }
+        // MAIN failed to open.
+        if (device.isConcurrentAttempt) {
+            // Suppress this concurrent pair, close/abort inset, and let drain() try MainOnly ONCE.
+            val insetId = liveDevices.firstOrNull { it.slot == CameraSlot.INSET && it.attemptId == device.attemptId }?.cameraId
+                ?: desired?.insetCameraId
+            if (insetId != null) {
+                recordInsetFailure(PairKey(device.cameraId, insetId), ConcurrentCameraPlanner.REASON_SESSION_UNSUPPORTED)
+            }
+            onInsetCleared()
+            attemptGeneration++
+            liveDevices.toList().forEach { abortDevice(it) }
+            drain()
+            return
+        }
+        // Single-mode MAIN open failed: stop retrying and report error (+ onLost if async device failure).
+        mainAwaitingExternalRecovery = true
+        lastLostMainId = device.cameraId
+        onMainError(reason)
+        if (recoverable) {
+            onMainLost(device.cameraId)
+        }
+        drain()
+    }
+
+    private fun startConfigure(device: TrackedDevice) {
+        val handle = device.handle ?: return
+        device.phase = DevicePhase.CONFIGURING
+        val size = device.plannedSize
+        handle.configureSession(
+            size,
+            onConfigured = {
+                if (released || device.abortRequested || device.phase != DevicePhase.CONFIGURING || device !in liveDevices) {
+                    return@configureSession
+                }
+                device.phase = DevicePhase.ACTIVE
+                val liveMain = activeMainDevice
+                val liveInset = activeInsetDevice
+                if (liveInset != null) {
+                    reportStatus(null)
+                }
+                onPairConfigured(liveMain?.cameraId, liveMain?.plannedSize, liveInset?.cameraId, liveInset?.plannedSize)
+                drain()
+            },
+            onConfigureFailed = { reason ->
+                if (released || device.abortRequested || device !in liveDevices) {
+                    return@configureSession
+                }
+                if (device.slot == CameraSlot.INSET) {
+                    val pairKey = PairKey(desired?.mainCameraId, device.cameraId)
+                    recordInsetFailure(pairKey, calmInsetReason(reason))
+                    beginClose(device)
+                    return@configureSession
+                }
+                // MAIN session configuration failed.
+                if (device.isConcurrentAttempt) {
+                    val insetId = liveDevices.firstOrNull { it.slot == CameraSlot.INSET }?.cameraId ?: desired?.insetCameraId
+                    if (insetId != null) {
+                        recordInsetFailure(PairKey(device.cameraId, insetId), ConcurrentCameraPlanner.REASON_SESSION_UNSUPPORTED)
+                    }
+                    onInsetCleared()
+                    attemptGeneration++
+                    liveDevices.toList().forEach { abortDevice(it) }
+                    drain()
+                    return@configureSession
+                }
+                mainAwaitingExternalRecovery = true
+                lastLostMainId = device.cameraId
+                onMainError(reason)
+                beginClose(device)
+            },
+        )
+    }
+
+    private fun handleLost(device: TrackedDevice, reason: String) {
+        if (released || device.abortRequested || device !in liveDevices) {
+            return
+        }
+        if (device.slot == CameraSlot.INSET) {
+            // Inset lost: close ONLY inset (drain restores main size if downscaled), no retry storm.
+            val pairKey = PairKey(desired?.mainCameraId, device.cameraId)
+            recordInsetFailure(pairKey, calmInsetReason(reason))
+            beginClose(device)
+            return
+        }
+        // MAIN lost at any phase (including while inset is OPENING or CONFIGURING):
+        // invalidate generation and abort/close ALL devices so a late inset can never configure.
+        attemptGeneration++
+        mainAwaitingExternalRecovery = true
+        lastLostMainId = device.cameraId
+        onInsetCleared()
+        liveDevices.toList().forEach { abortDevice(it) }
+        onMainError(reason)
+        onMainLost(device.cameraId)
+        drain()
+    }
+
+    private fun abortDevice(device: TrackedDevice) {
+        device.abortRequested = true
+        if (device.slot == CameraSlot.INSET) {
+            onInsetCleared()
+        }
+        if (device.handle != null && device.phase != DevicePhase.CLOSING) {
+            beginClose(device)
+        }
+    }
+
+    private fun beginClose(device: TrackedDevice) {
+        if (device.phase == DevicePhase.CLOSING) {
+            return
+        }
+        device.phase = DevicePhase.CLOSING
+        device.abortRequested = true
+        if (device.slot == CameraSlot.INSET) {
+            onInsetCleared()
+        }
+        val handle = device.handle
+        if (handle == null) {
+            liveDevices.remove(device)
+            drain()
+            return
+        }
+        handle.close {
+            liveDevices.remove(device)
+            drain()
+        }
+    }
+
+    private fun recordInsetFailure(key: PairKey, message: String) {
+        suppressedFailure = SuppressedFailure(key, message)
+        reportStatus(message)
     }
 
     private fun flushReleaseCallbacks() {

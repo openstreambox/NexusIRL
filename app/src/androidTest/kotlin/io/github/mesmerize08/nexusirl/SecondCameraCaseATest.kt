@@ -453,7 +453,8 @@ class SecondCameraCaseATest {
             Thread.sleep(150)
         }
 
-        // End on Main camera only (no inset) and verify inset camera, texture and thread counts return to 0.
+        // End on Main camera only (no inset) and verify inset camera, texture and thread counts return to 0,
+        // AND that fresh main camera frames resume cleanly (not black or stuck on a stale timestamp).
         pipeline.setOverlays(emptyList())
         pipeline.updateSceneSources(null, cameraIdWhenNull = cameraId, keepCameraReleased = false, videoSourceWidgets = emptyList())
         assertTrue(
@@ -461,6 +462,32 @@ class SecondCameraCaseATest {
             waitUntil(6_000) { pipeline.activeInsetCameraCount == 0 && pipeline.activeInsetTextureCount == 0 },
         )
         assertTrue("camera-inset thread leaked after 20 switches", waitUntil(6_000) { countThreads("camera-inset") == 0 })
+        var finalMainLuma = 0.0
+        assertTrue(
+            "Main camera did not deliver fresh frames after 20 switches (luma=$finalMainLuma)",
+            waitUntil(6_000) {
+                val bmp = pipeline.snapshot() ?: return@waitUntil false
+                try {
+                    var sum = 0.0
+                    var count = 0
+                    for (y in 0 until bmp.height step 8) {
+                        for (x in 0 until bmp.width step 8) {
+                            val px = bmp.getPixel(x, y)
+                            sum += (
+                                0.299 * ((px ushr 16) and 0xFF) +
+                                    0.587 * ((px ushr 8) and 0xFF) +
+                                    0.114 * (px and 0xFF)
+                                ) / 255.0
+                            count++
+                        }
+                    }
+                    finalMainLuma = if (count == 0) 0.0 else sum / count
+                    finalMainLuma > 0.08
+                } finally {
+                    bmp.recycle()
+                }
+            },
+        )
 
         // Stop pipeline and verify all camera and GL threads return strictly to baseline.
         pipeline.stop()
@@ -469,13 +496,25 @@ class SecondCameraCaseATest {
             waitUntil(6_000) {
                 countThreads("camera") <= baselineCameraThreads &&
                     countThreads("camera-inset") == 0 &&
+                    countThreads("camera-probe") == 0 &&
                     countThreads("video-gl") <= baselineGlThreads
             },
         )
         emit(
-            "SWITCH_20_PROOF insetCameras=${pipeline.activeInsetCameraCount} insetTextures=${pipeline.activeInsetTextureCount} " +
-                "cameraThreads=${countThreads("camera")} (baseline=$baselineCameraThreads) " +
-                "insetThreads=${countThreads("camera-inset")} glThreads=${countThreads("video-gl")} (baseline=$baselineGlThreads)",
+            String.format(
+                Locale.US,
+                "SWITCH_20_PROOF finalMainLuma=%.3f insetCameras=%d insetTextures=%d " +
+                    "cameraThreads=%d (baseline=%d) insetThreads=%d probeThreads=%d glThreads=%d (baseline=%d)",
+                finalMainLuma,
+                pipeline.activeInsetCameraCount,
+                pipeline.activeInsetTextureCount,
+                countThreads("camera"),
+                baselineCameraThreads,
+                countThreads("camera-inset"),
+                countThreads("camera-probe"),
+                countThreads("video-gl"),
+                baselineGlThreads,
+            ),
         )
     }
 
