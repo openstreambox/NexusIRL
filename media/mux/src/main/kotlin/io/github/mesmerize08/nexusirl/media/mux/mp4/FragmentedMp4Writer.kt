@@ -85,6 +85,9 @@ class FragmentedMp4Writer(
     private val pendingAudio = ArrayList<QueuedSample>()
     private var pendingBytes: Long = 0L
 
+    /** True while the last picture in [pendingVideo] is to start the next fragment, see [cutHeldFragment]. */
+    private var cutHeld = false
+
     private val randomAccess = LinkedHashMap<Int, ArrayList<RandomAccessEntry>>()
     private val indexedFragments = ArrayList<IndexedFragment>()
 
@@ -166,7 +169,13 @@ class FragmentedMp4Writer(
     private fun writeVideoSample(data: ByteArray, presentationUs: Long, isKeyFrame: Boolean) {
         val track = videoTrack ?: return
         val payload = Mp4BoxWriter.annexBToMp4Sample(data, track.codec)
+        var holdCut = false
 
+        if (cutHeld && !isKeyFrame) {
+            // A picture shown after B-frames is followed directly by one of them.
+            val heldUs = pendingVideo.last().presentationUs
+            cutHeldFragment(nextVideoStartUs = if (presentationUs > heldUs) heldUs else null)
+        }
         if (pendingVideo.isEmpty()) {
             // If audio-only samples already accumulated before the first video keyframe, flush the
             // audio strictly before this keyframe so this video fragment starts cleanly on the keyframe.
@@ -182,9 +191,13 @@ class FragmentedMp4Writer(
                 flushFragment(cutUs = presentationUs, nextVideoStartUs = presentationUs)
             }
         } else if (isDueWithoutKeyFrame(presentationUs)) {
-            // With reordered frames the smallest timestamp of the next fragment is not known yet.
-            val nextStartUs = if (hasReorderedFrames()) null else presentationUs
-            flushFragment(cutUs = presentationUs, nextVideoStartUs = nextStartUs)
+            // With reordered frames the smallest timestamp of the next fragment is not known yet. Without
+            // any so far this could be the first one: the picture after it tells.
+            if (hasReorderedFrames() || exceedsPendingBytes(payload.size.toLong())) {
+                flushFragment(cutUs = presentationUs, nextVideoStartUs = null)
+            } else {
+                holdCut = true
+            }
         } else {
             enforcePendingBufferLimit(payload.size.toLong(), presentationUs - pendingVideo.minOf { it.presentationUs })
         }
@@ -195,6 +208,22 @@ class FragmentedMp4Writer(
 
         pendingVideo.add(QueuedSample(payload, presentationUs, isKeyFrame))
         pendingBytes += payload.size.toLong()
+        cutHeld = holdCut
+    }
+
+    /**
+     * Writes everything before the last picture, which was due to start a new fragment but waited for
+     * the one after it. [nextVideoStartUs] is null if the last picture may not be the earliest of the
+     * new fragment. Whatever else writes the buffer meanwhile (stop, a keyframe, sound without
+     * pictures) simply takes the waiting picture along.
+     */
+    @Throws(IOException::class)
+    private fun cutHeldFragment(nextVideoStartUs: Long?) {
+        val next = pendingVideo.removeAt(pendingVideo.lastIndex)
+        pendingBytes -= next.data.size.toLong()
+        flushFragment(cutUs = next.presentationUs, nextVideoStartUs = nextVideoStartUs)
+        pendingVideo.add(next)
+        pendingBytes += next.data.size.toLong()
     }
 
     /**
@@ -257,9 +286,12 @@ class FragmentedMp4Writer(
      */
     @Throws(IOException::class)
     private fun enforcePendingBufferLimit(incomingBytes: Long, spanUs: Long) {
+        if (cutHeld && exceedsPendingBytes(incomingBytes)) {
+            // Most of it only waits for the next picture.
+            cutHeldFragment(nextVideoStartUs = null)
+        }
         val exceedsTime = maxPendingFragmentDurationUs > 0L && spanUs >= maxPendingFragmentDurationUs
-        val exceedsBytes = maxPendingFragmentBytes > 0L && pendingBytes + incomingBytes > maxPendingFragmentBytes
-        if (!exceedsTime && !exceedsBytes) return
+        if (!exceedsTime && !exceedsPendingBytes(incomingBytes)) return
         flushFragment(cutUs = null, nextVideoStartUs = null)
         writeFailed = true
         val reason = if (exceedsTime) {
@@ -269,6 +301,9 @@ class FragmentedMp4Writer(
         }
         throw FragmentBufferLimitException(reason)
     }
+
+    private fun exceedsPendingBytes(incomingBytes: Long): Boolean =
+        maxPendingFragmentBytes > 0L && pendingBytes + incomingBytes > maxPendingFragmentBytes
 
     /**
      * Flushes buffered samples, appends the 64-bit `mfra` seek index, and patches `mehd` duration.
@@ -325,6 +360,7 @@ class FragmentedMp4Writer(
     private fun flushFragment(cutUs: Long?, nextVideoStartUs: Long?) {
         val videoToFlush = ArrayList(pendingVideo)
         pendingVideo.clear()
+        cutHeld = false
 
         val audioToFlush: List<QueuedSample>
         val nextAudioUs: Long?
