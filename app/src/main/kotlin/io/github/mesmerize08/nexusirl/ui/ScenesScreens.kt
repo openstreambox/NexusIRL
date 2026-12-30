@@ -143,16 +143,8 @@ fun SceneEditorScreen(store: SettingsStore, sceneId: UUID, onEditWidget: (UUID) 
     var layoutOf by remember { mutableStateOf<UUID?>(null) }
 
     fun update(transform: (SettingsScene) -> SettingsScene) {
-        var updatedScene: SettingsScene? = null
         store.update { db ->
-            db.copy(
-                scenes = db.scenes.map {
-                    if (it.id == sceneId) transform(it).also { s -> updatedScene = s } else it
-                },
-            )
-        }
-        if (StreamController.selectedSceneId.value == sceneId) {
-            Microphones.onSceneChanged(updatedScene)
+            db.copy(scenes = db.scenes.map { if (it.id == sceneId) transform(it) else it })
         }
     }
 

@@ -2,11 +2,16 @@ package io.github.mesmerize08.nexusirl
 
 import android.Manifest
 import android.os.Build
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -83,16 +88,26 @@ class MainScreenSmokeTest {
 
     @Test
     fun rtmpServerCreateStreamMasksKeyAndAppearsInSceneCameraPicker() {
+        val secretKey = "smoke-rtmp-key-99"
         waitForMainScreen()
         compose.onNodeWithText("RTMP server").performScrollTo().performClick()
         compose.waitForIdle()
         compose.onNodeWithText("unencrypted on the local network", substring = true).assertExists()
         compose.onNodeWithText("Add stream").performScrollTo().performClick()
         compose.waitForIdle()
+        // New unsaved key in Create dialog can be edited directly without unlock.
+        compose.onNodeWithText("Stream key").performTextClearance()
+        compose.onNodeWithText("Stream key").performTextInput(secretKey)
         compose.onNodeWithText("Create").performClick()
         compose.waitForIdle()
-        // Opened the created stream's detail page: Publish URLs and unencrypted warning are shown.
+        // Opened the created stream's detail page: publish URL masks the key and only the locked
+        // password field holds the key value (never shown unmasked anywhere on screen).
         compose.onNodeWithText("Publish URLs").performScrollTo().assertExists()
+        compose.onNodeWithText("/live/••••••", substring = true).assertExists()
+        compose.onAllNodes(
+            hasText(secretKey, substring = true) and !SemanticsMatcher.keyIsDefined(SemanticsProperties.Password),
+        ).assertCountEquals(0)
+        compose.onNodeWithText("Tap Show and confirm", substring = true).assertExists()
         back()
         compose.waitForIdle()
         compose.onNodeWithText("My stream").assertExists()
@@ -103,6 +118,13 @@ class MainScreenSmokeTest {
         compose.onNodeWithText("Front").performScrollTo().performClick()
         compose.waitForIdle()
         compose.onNodeWithText("Override microphone").performScrollTo().assertExists()
+        // Open the Camera picker and assert the created RTMP stream appears in it.
+        compose.onNode(
+            hasText("Front") and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button),
+        ).performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("My stream (RTMP)").performClick()
+        compose.waitForIdle()
         back()
         compose.waitForIdle()
         back()

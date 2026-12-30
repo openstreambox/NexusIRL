@@ -90,5 +90,7 @@ class SettingsIngestsTest {
         assertEquals("$id 0", stream.micId)
         assertEquals("rtmp://192.168.1.10:1935/live/secret", SettingsRtmpServer.publishUrl("192.168.1.10", 1935, "secret"))
         assertEquals("rtmp://[fe80::1]:1935/live/secret", SettingsRtmpServer.publishUrl("fe80::1", 1935, "secret"))
+        assertEquals("rtmp://192.168.1.10:1935/live/••••••", SettingsRtmpServer.maskedPublishUrl("192.168.1.10", 1935))
+        assertEquals("rtmp://[fe80::1]:1935/live/••••••", SettingsRtmpServer.maskedPublishUrl("fe80::1", 1935))
     }
 }

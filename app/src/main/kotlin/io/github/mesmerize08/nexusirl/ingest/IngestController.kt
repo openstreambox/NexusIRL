@@ -10,7 +10,6 @@ import io.github.mesmerize08.nexusirl.chat.ChatController
 import io.github.mesmerize08.nexusirl.core.secrets.MissingSecretException
 import io.github.mesmerize08.nexusirl.media.pipeline.VideoPipeline
 import io.github.mesmerize08.nexusirl.media.pipeline.ingest.IngestSource
-import io.github.mesmerize08.nexusirl.remote.RemoteControlAssistantController
 import io.github.mesmerize08.nexusirl.settings.Database
 import io.github.mesmerize08.nexusirl.settings.SceneCamera
 import io.github.mesmerize08.nexusirl.settings.SettingsRtmpServer
@@ -18,9 +17,7 @@ import io.github.mesmerize08.nexusirl.settings.SettingsScene
 import io.github.mesmerize08.nexusirl.settings.SettingsStore
 import io.github.mesmerize08.nexusirl.stream.Microphones
 import io.github.mesmerize08.nexusirl.stream.StreamController
-import io.github.mesmerize08.nexusirl.transport.rtmp.server.RtmpIngestMedia
 import io.github.mesmerize08.nexusirl.transport.rtmp.server.RtmpServer
-import io.github.mesmerize08.nexusirl.transport.rtmp.server.RtmpServerListener
 import io.github.mesmerize08.nexusirl.transport.rtmp.server.RtmpServerSettings
 import io.github.mesmerize08.nexusirl.transport.rtmp.server.RtmpServerStream
 import kotlinx.coroutines.CoroutineScope
@@ -29,11 +26,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
-import java.io.IOException
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.TimeUnit
 import io.github.mesmerize08.nexusirl.media.pipeline.ingest.IngestVideoCodec as PipelineVideoCodec
 import io.github.mesmerize08.nexusirl.transport.rtmp.server.IngestVideoCodec as ServerVideoCodec
 
@@ -50,6 +46,9 @@ data class IngestServerState(
 /** One connected RTMP stream offered as a network microphone. */
 data class NetworkMic(val streamId: UUID, val id: String, val name: String)
 
+/** One local publish URL entry: [maskedUrl] for display, [fullUrl] for authenticated copy. */
+data class PublishUrlEntry(val maskedUrl: String, val fullUrl: String)
+
 /**
  * Owns the RTMP ingest server and its active [IngestSource]s (spec stage 8).
  *
@@ -57,11 +56,10 @@ data class NetworkMic(val streamId: UUID, val id: String, val name: String)
  * live or recording. Starting and stopping [RtmpServer] happens on a dedicated serial thread so
  * stopping never blocks the main thread. Each publish session owns one [IngestSource], closed when
  * publishing stops or the server stops. [IngestSource.onEnded] is always posted to the main thread
- * and never waits on the GL thread.
+ * and never waits on the GL thread; it disconnects that exact publisher so the camera reconnects.
  */
 object IngestController {
     private const val TAG = "IngestController"
-    private const val SERVER_STOP = "Server stop"
     private const val STATS_PERIOD_MILLIS = 1_000L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -82,37 +80,106 @@ object IngestController {
     private var live = false
     private var recording = false
 
-    /** The server config most recently requested on the main thread; null when the server should be stopped. */
-    @Volatile
-    private var desiredSpec: ServerSpec? = null
-
-    /** The running server session; mutated on [controlExecutor] only, read atomically from any thread. */
-    @Volatile
-    private var activeServer: ServerSession? = null
-
     /** Latest `ingestsSoftwareVideoDecoding` setting; applies to new sources only (spec §11). */
     @Volatile
     private var softwareDecoding = false
 
     private var statsTicking = false
 
-    private data class ServerSpec(val port: Int, val streams: List<RtmpServerStream>, val outputChannels: Int)
+    private class RealIngestSource(val raw: IngestSource) : ManagedIngestSource {
+        override val isEnded: Boolean get() = raw.isEnded
+        override val hasVideo: Boolean get() = raw.hasVideo
 
-    private class ActiveSource(
-        val streamId: UUID,
-        val streamName: String,
-        val cameraName: String,
-        val micId: String,
-        val source: IngestSource,
-        val token: Any = Any(),
-    )
+        override fun setVideoConfig(codec: ServerVideoCodec, config: ByteArray) = raw.setVideoConfig(codec.toPipeline(), config)
 
-    private class ServerSession(
-        val spec: ServerSpec,
-        val server: RtmpServer,
-        val sources: ConcurrentHashMap<UUID, ActiveSource>,
-        val bytesReceived: AtomicLong,
-    )
+        override fun addVideo(isKeyFrame: Boolean, ptsNanos: Long, dtsNanos: Long, data: ByteArray) =
+            raw.addVideo(isKeyFrame, ptsNanos, dtsNanos, data)
+
+        override fun setAudioConfig(config: ByteArray) = raw.setAudioConfig(config)
+
+        override fun addAudio(ptsNanos: Long, data: ByteArray) = raw.addAudio(ptsNanos, data)
+
+        override fun close() = raw.close()
+
+        override fun simulateFailureForTest(reason: String) = raw.simulateFailureForTest(reason)
+
+        private fun ServerVideoCodec.toPipeline(): PipelineVideoCodec = when (this) {
+            ServerVideoCodec.H264 -> PipelineVideoCodec.H264
+            ServerVideoCodec.H265 -> PipelineVideoCodec.H265
+        }
+    }
+
+    private class RealRtmpServer(private val raw: RtmpServer) : ManagedRtmpServer {
+        override val port: Int get() = raw.port
+
+        override fun start() = raw.start()
+
+        override fun stop() = raw.stop()
+
+        override fun disconnectPublisher(streamId: UUID, sessionId: Long, reason: String) =
+            raw.disconnectPublisher(streamId, sessionId, reason)
+    }
+
+    private val coordinator: IngestServerCoordinator<RealIngestSource> by lazy {
+        IngestServerCoordinator(
+            executeControl = { task -> controlExecutor.execute(task) },
+            postMain = { task -> mainHandler.post(task) },
+            postMainDelayed = { delayMs, runnable -> mainHandler.postDelayed(runnable, delayMs) },
+            removeMainCallback = { runnable -> mainHandler.removeCallbacks(runnable) },
+            createServer = { spec, listener ->
+                val redactor = store?.redactor()
+                val context = appContext
+                val server = RtmpServer(
+                    settings = RtmpServerSettings(spec.port, spec.streams),
+                    listener = listener,
+                    acceptPeer = { local, remote ->
+                        context != null && IngestNetworkPolicy.isAllowedRtmpPeer(context, local, remote)
+                    },
+                    log = { line -> Log.i(TAG, redactor?.redact(line) ?: line) },
+                )
+                RealRtmpServer(server)
+            },
+            createSource = { stream, outputChannels, onEnded ->
+                RealIngestSource(
+                    IngestSource(
+                        name = stream.name,
+                        latencyNanos = stream.latencyMs.toLong() * 1_000_000L,
+                        softwareDecoding = softwareDecoding,
+                        outputChannels = outputChannels,
+                        onEnded = onEnded,
+                    ),
+                )
+            },
+            onState = { running, port, connectedIds, error ->
+                if (running) {
+                    val wasRunning = mutableState.value.running
+                    if (!wasRunning) {
+                        statsFormatter.reset()
+                    }
+                    val statusText = if (!wasRunning) {
+                        statsFormatter.update(running = true, totalBytes = 0L, clientCount = connectedIds.size)
+                    } else {
+                        mutableState.value.statusText
+                    }
+                    mutableState.value = IngestServerState(
+                        running = true,
+                        port = port,
+                        connectedStreamIds = connectedIds,
+                        statusText = statusText,
+                        error = null,
+                    )
+                    startStatsTick()
+                } else {
+                    stopStatsTick()
+                    statsFormatter.reset()
+                    mutableState.value = IngestServerState(running = false, error = error)
+                }
+            },
+            onToast = ChatController::showToast,
+            onNotify = ::notifyMicsThenPipelines,
+            onLogWarning = { message -> Log.w(TAG, message) },
+        )
+    }
 
     fun start(context: Context) {
         if (started) {
@@ -148,69 +215,65 @@ object IngestController {
     // Public query API for scenes, audio, UI, and future work (automatic scene switching, DJI setup).
 
     /** True while [streamId] has a connected publisher whose decoder has not ended. */
-    fun isStreamConnected(streamId: UUID): Boolean {
-        val active = activeServer?.sources?.get(streamId) ?: return false
-        return !active.source.isEnded
-    }
+    fun isStreamConnected(streamId: UUID): Boolean = coordinator.isStreamConnected(streamId)
 
     /** True while [streamId] is connected AND has already produced a picture. */
-    fun isStreamReady(streamId: UUID): Boolean {
-        val active = activeServer?.sources?.get(streamId) ?: return false
-        return !active.source.isEnded && active.source.hasVideo
-    }
+    fun isStreamReady(streamId: UUID): Boolean = coordinator.isStreamReady(streamId)
 
     /**
-     * Local Wi-Fi / hotspot publish URLs for [streamId], with its resolved key (memory only).
-     * Never returns mobile-data, VPN/Tailscale or loopback addresses; empty if the stream or its
-     * key is missing or Wi-Fi/hotspot is off.
+     * Local Wi-Fi / hotspot / Ethernet publish URL entries for [streamId]. Hides mobile data,
+     * VPN/Tailscale and loopback addresses. [PublishUrlEntry.maskedUrl] masks the key for display;
+     * [PublishUrlEntry.fullUrl] is for authenticated copy only.
      */
-    fun publishUrls(streamId: UUID, settingsStore: SettingsStore? = store): List<String> {
+    fun publishUrlEntries(streamId: UUID, settingsStore: SettingsStore? = store, context: Context? = appContext): List<PublishUrlEntry> {
         val resolvedStore = settingsStore ?: return emptyList()
+        val ctx = context ?: return emptyList()
         val server = resolvedStore.current.rtmpServer
         val stream = server.streams.firstOrNull { it.id == streamId } ?: return emptyList()
         val key = resolveKey(resolvedStore, stream.streamKey)
         if (key.isEmpty()) {
             return emptyList()
         }
-        return RemoteControlAssistantController.localAddresses()
-            .filter(::isWifiLanIpv4)
-            .map { host -> SettingsRtmpServer.publishUrl(host, server.port, key) }
+        return IngestNetworkPolicy.localPublishHosts(ctx).map { host ->
+            PublishUrlEntry(
+                maskedUrl = SettingsRtmpServer.maskedPublishUrl(host, server.port),
+                fullUrl = SettingsRtmpServer.publishUrl(host, server.port, key),
+            )
+        }
     }
 
-    /** The first Wi-Fi / hotspot publish URL for [streamId], or null when unavailable. */
+    /** Local Wi-Fi / hotspot / Ethernet publish URLs for [streamId], with its resolved key (memory only). */
+    fun publishUrls(streamId: UUID, settingsStore: SettingsStore? = store): List<String> =
+        publishUrlEntries(streamId, settingsStore).map { it.fullUrl }
+
+    /** The first local publish URL for [streamId], or null when unavailable. */
     fun publishUrl(streamId: UUID): String? = publishUrls(streamId).firstOrNull()
 
     /** Active, non-ended [IngestSource] for [streamId], for the video and audio pipelines. */
-    fun activeSource(streamId: UUID): IngestSource? = activeServer?.sources?.get(streamId)?.source?.takeIf { !it.isEnded }
+    fun activeSource(streamId: UUID): IngestSource? = coordinator.activeSource(streamId)?.raw
 
     /** Currently connected RTMP streams as network mics, in configured stream order. */
-    fun networkMics(): List<NetworkMic> {
-        val server = activeServer ?: return emptyList()
-        val active = server.sources
-        return server.spec.streams.mapNotNull { stream ->
-            val entry = active[stream.id]
-            if (entry != null && !entry.source.isEnded) {
-                NetworkMic(entry.streamId, entry.micId, entry.cameraName)
-            } else {
-                null
-            }
-        }
-    }
+    fun networkMics(): List<NetworkMic> = coordinator.networkMics()
 
     /** Status text for remote control `topRight.rtmpServer`, or null when the server is off. */
     fun remoteStatusText(): String? = mutableState.value.statusText
 
-    /** Called BEFORE [VideoPipeline.start] so an RTMP scene never opens the built-in camera (spec §11). */
+    /**
+     * Called BEFORE [VideoPipeline.start] so neither an RTMP scene nor a None scene ever opens
+     * the built-in camera, not even briefly on pipeline re-creation.
+     */
     fun attachToNewPipeline(pipeline: VideoPipeline, scene: SettingsScene?) {
-        if (scene?.camera == SceneCamera.RTMP) {
-            pipeline.showIngestSource(activeSource(scene.rtmpCameraId), keepCameraReleased = true)
+        when (scene?.camera) {
+            SceneCamera.RTMP -> pipeline.showIngestSource(activeSource(scene.rtmpCameraId), keepCameraReleased = true)
+            SceneCamera.NONE -> pipeline.showIngestSource(null, keepCameraReleased = true)
+            SceneCamera.BACK, SceneCamera.FRONT, null -> Unit
         }
     }
 
     /**
      * Applies [scene]'s video source to a running [pipeline]: shows the RTMP stream (or black with
-     * the built-in camera released when disconnected), or returns to [fallbackCameraId] for a
-     * camera scene.
+     * the built-in camera released when disconnected or for None), or returns to [fallbackCameraId]
+     * for a camera scene.
      */
     fun applySceneToPipeline(pipeline: VideoPipeline?, scene: SettingsScene?, fallbackCameraId: String?) {
         val video = pipeline ?: return
@@ -221,18 +284,23 @@ object IngestController {
         }
     }
 
+    /** Test hook: simulates a decoder failure on [streamId]'s active source. */
+    internal fun failActiveSourceForTest(streamId: UUID, reason: String = "Simulated decoder failure"): Boolean =
+        coordinator.failActiveSourceForTest(streamId, reason)
+
     /** Stops the server synchronously (for tests). Call off the main thread. */
     internal fun stopForTest() {
-        desiredSpec = null
-        val done = java.util.concurrent.CountDownLatch(1)
-        controlExecutor.execute {
-            try {
-                stopActiveServer()
-            } finally {
-                done.countDown()
+        coordinator.stopSynchronously { task ->
+            val done = CountDownLatch(1)
+            controlExecutor.execute {
+                try {
+                    task()
+                } finally {
+                    done.countDown()
+                }
             }
+            done.await(5, TimeUnit.SECONDS)
         }
-        done.await(5, java.util.concurrent.TimeUnit.SECONDS)
     }
 
     // Lifecycle reconciliation (main thread).
@@ -242,15 +310,10 @@ object IngestController {
         val config = database.rtmpServer
         val shouldRun = config.enabled && (uiVisible || live || recording)
         val spec = if (shouldRun) buildSpec(settingsStore, database) else null
-        if (spec == desiredSpec) {
-            // Even when the server did not restart, stream names in scenes/mics might have changed.
-            return
-        }
-        desiredSpec = spec
-        controlExecutor.execute { applyDesiredSpec() }
+        coordinator.updateDesired(spec)
     }
 
-    private fun buildSpec(settingsStore: SettingsStore, database: Database): ServerSpec {
+    private fun buildSpec(settingsStore: SettingsStore, database: Database): IngestServerSpec {
         val config = database.rtmpServer
         val streams = config.streams.map { stream ->
             RtmpServerStream(
@@ -262,7 +325,7 @@ object IngestController {
         }
         val channels = appContext?.let { StreamController.audioChannelsTarget(it) }
             ?: if (database.audio.preferStereoMic) 2 else 1
-        return ServerSpec(port = config.port, streams = streams, outputChannels = channels)
+        return IngestServerSpec(port = config.port, streams = streams, outputChannels = channels)
     }
 
     private fun resolveKey(settingsStore: SettingsStore, stored: String): String = try {
@@ -271,206 +334,24 @@ object IngestController {
         ""
     }
 
-    // Control thread: start/stop RtmpServer cleanly off the main thread.
-
-    private fun applyDesiredSpec() {
-        val wanted = desiredSpec
-        val current = activeServer
-        if (wanted == current?.spec) {
-            return
-        }
-        stopActiveServer()
-        if (wanted == null) {
-            mainHandler.post { onServerStopped(error = null) }
-            return
-        }
-        if (wanted.port !in 1024..65535) {
-            val message = "Port ${wanted.port} is not allowed on Android (use 1024–65535)"
-            Log.w(TAG, message)
-            mainHandler.post { onServerStopped(error = message) }
-            return
-        }
-        val sources = ConcurrentHashMap<UUID, ActiveSource>()
-        val bytesReceived = AtomicLong()
-        val streamsById = wanted.streams.associateBy { it.id }
-        val redactor = store?.redactor()
-        lateinit var session: ServerSession
-        val listener = object : RtmpServerListener {
-            override fun onPublishStart(streamId: UUID) {
-                val stream = streamsById[streamId] ?: return
-                val cameraName = "${stream.name} (RTMP)"
-                val micId = "${stream.id.toString().uppercase(java.util.Locale.ROOT)} 0"
-                val token = Any()
-                val source = IngestSource(
-                    name = stream.name,
-                    latencyNanos = stream.latencyMs.toLong() * 1_000_000L,
-                    softwareDecoding = softwareDecoding,
-                    outputChannels = wanted.outputChannels,
-                    onEnded = { reason ->
-                        // Spec §11: always post onEnded; never wait on the GL thread from inside it.
-                        mainHandler.post { handleSourceEnded(session, streamId, token, cameraName, reason) }
-                    },
-                )
-                val entry = ActiveSource(streamId, stream.name, cameraName, micId, source, token)
-                sources.put(streamId, entry)?.let { previous ->
-                    // Defensive: RtmpServer stops the previous publisher first, but never leak one.
-                    previous.source.close()
-                }
-                mainHandler.post { handlePublishStarted(session, entry) }
-            }
-
-            override fun onPublishStop(streamId: UUID, reason: String) {
-                val removed = sources.remove(streamId)
-                // Close synchronously on the RTMP executor so the decoding registry place is freed
-                // before a replacement publisher's onPublishStart runs (newest-publisher-wins).
-                removed?.source?.close()
-                val stream = streamsById[streamId]
-                val cameraName = removed?.cameraName ?: stream?.let { "${it.name} (RTMP)" } ?: "RTMP"
-                mainHandler.post { handlePublishStopped(session, streamId, cameraName, reason) }
-            }
-
-            override fun onMedia(streamId: UUID, media: RtmpIngestMedia) {
-                val entry = sources[streamId] ?: return
-                when (media) {
-                    is RtmpIngestMedia.VideoConfig -> {
-                        bytesReceived.addAndGet(media.config.size.toLong())
-                        entry.source.setVideoConfig(media.codec.toPipeline(), media.config)
-                    }
-                    is RtmpIngestMedia.VideoFrame -> {
-                        bytesReceived.addAndGet(media.data.size.toLong())
-                        entry.source.addVideo(
-                            isKeyFrame = media.isKeyFrame,
-                            ptsNanos = media.ptsMs * 1_000_000L,
-                            dtsNanos = media.dtsMs * 1_000_000L,
-                            lengthPrefixed = media.data,
-                        )
-                    }
-                    is RtmpIngestMedia.AudioConfig -> {
-                        bytesReceived.addAndGet(media.audioSpecificConfig.size.toLong())
-                        entry.source.setAudioConfig(media.audioSpecificConfig)
-                    }
-                    is RtmpIngestMedia.AudioFrame -> {
-                        bytesReceived.addAndGet(media.data.size.toLong())
-                        entry.source.addAudio(media.ptsMs * 1_000_000L, media.data)
-                    }
-                }
-            }
-        }
-        val server = RtmpServer(
-            settings = RtmpServerSettings(wanted.port, wanted.streams),
-            listener = listener,
-            acceptPeer = RemoteControlAssistantController::isAllowedLocalAddress,
-            log = { line -> Log.i(TAG, redactor?.redact(line) ?: line) },
-        )
-        session = ServerSession(wanted, server, sources, bytesReceived)
-        try {
-            server.start()
-        } catch (e: IOException) {
-            val message = "Could not listen on port ${wanted.port}: ${e.message ?: e.javaClass.simpleName}"
-            Log.w(TAG, message)
-            mainHandler.post { onServerStopped(error = message) }
-            return
-        }
-        activeServer = session
-        mainHandler.post { onServerStarted(session) }
-    }
-
-    private fun stopActiveServer() {
-        val current = activeServer ?: return
-        activeServer = null
-        current.server.stop()
-        // Close any source that did not go through onPublishStop (spec §11: close every source).
-        for (key in current.sources.keys.toList()) {
-            current.sources.remove(key)?.source?.close()
-        }
-    }
-
-    // Main-thread callbacks and state updates.
-
-    private fun onServerStarted(session: ServerSession) {
-        if (activeServer !== session) {
-            return
-        }
-        statsFormatter.reset()
-        mutableState.value = IngestServerState(
-            running = true,
-            port = session.server.port,
-            connectedStreamIds = connectedIds(session),
-            statusText = statsFormatter.update(running = true, totalBytes = 0L, clientCount = 0),
-        )
-        startStatsTick()
-        notifyPipelinesAndMics()
-    }
-
-    private fun onServerStopped(error: String?) {
-        if (activeServer != null) {
-            return
-        }
-        stopStatsTick()
-        statsFormatter.reset()
-        mutableState.value = IngestServerState(running = false, error = error)
-        if (error != null) {
-            ChatController.showToast("RTMP server: $error")
-        }
-        notifyPipelinesAndMics()
-    }
-
-    private fun handlePublishStarted(session: ServerSession, entry: ActiveSource) {
-        if (activeServer !== session || session.sources[entry.streamId] !== entry) {
-            return
-        }
-        ChatController.showToast("${entry.cameraName} connected")
-        publishConnectedIds(session)
-        notifyPipelinesAndMics()
-    }
-
-    private fun handlePublishStopped(session: ServerSession, streamId: UUID, cameraName: String, reason: String) {
-        if (reason != SERVER_STOP) {
-            val message = if (reason.isNotEmpty()) "$cameraName disconnected ($reason)" else "$cameraName disconnected"
-            ChatController.showToast(message)
-        }
-        if (activeServer === session) {
-            publishConnectedIds(session)
-        }
-        notifyPipelinesAndMics()
-    }
-
-    private fun handleSourceEnded(session: ServerSession, streamId: UUID, token: Any, cameraName: String, reason: String) {
-        val current = session.sources[streamId]
-        if (current?.token !== token) {
-            return
-        }
-        session.sources.remove(streamId, current)
-        ChatController.showToast("$cameraName: $reason")
-        if (activeServer === session) {
-            publishConnectedIds(session)
-        }
-        notifyPipelinesAndMics()
-    }
-
-    private fun connectedIds(session: ServerSession): Set<UUID> =
-        session.sources.entries.filter { !it.value.source.isEnded }.map { it.key }.toSet()
-
-    private fun publishConnectedIds(session: ServerSession) {
-        val ids = connectedIds(session)
-        mutableState.value = mutableState.value.copy(connectedStreamIds = ids)
-    }
-
-    private fun notifyPipelinesAndMics() {
+    /**
+     * Updates microphone selection BEFORE routing audio/video so a disconnect never queues the
+     * stale RTMP mic selection to [SharedAudio].
+     */
+    private fun notifyMicsThenPipelines() {
         val context = appContext ?: return
-        StreamController.onIngestChanged(context)
         Microphones.onIngestChanged()
+        StreamController.onIngestChanged(context)
     }
 
     private val statsTick = object : Runnable {
         override fun run() {
-            val session = activeServer
-            if (session == null) {
+            if (coordinator.activeSession == null) {
                 statsTicking = false
                 return
             }
-            val ids = connectedIds(session)
-            val text = statsFormatter.update(running = true, totalBytes = session.bytesReceived.get(), clientCount = ids.size)
+            val ids = coordinator.connectedIds()
+            val text = statsFormatter.update(running = true, totalBytes = coordinator.bytesReceived(), clientCount = ids.size)
             mutableState.value = mutableState.value.copy(connectedStreamIds = ids, statusText = text)
             mainHandler.postDelayed(this, STATS_PERIOD_MILLIS)
         }
@@ -487,10 +368,5 @@ object IngestController {
     private fun stopStatsTick() {
         statsTicking = false
         mainHandler.removeCallbacks(statsTick)
-    }
-
-    private fun ServerVideoCodec.toPipeline(): PipelineVideoCodec = when (this) {
-        ServerVideoCodec.H264 -> PipelineVideoCodec.H264
-        ServerVideoCodec.H265 -> PipelineVideoCodec.H265
     }
 }

@@ -71,7 +71,11 @@ sealed interface RtmpIngestMedia {
 interface RtmpServerListener {
     fun onPublishStart(streamId: UUID)
 
+    fun onPublishStart(streamId: UUID, sessionId: Long) = onPublishStart(streamId)
+
     fun onPublishStop(streamId: UUID, reason: String)
+
+    fun onPublishStop(streamId: UUID, sessionId: Long, reason: String) = onPublishStop(streamId, reason)
 
     fun onMedia(streamId: UUID, media: RtmpIngestMedia)
 }

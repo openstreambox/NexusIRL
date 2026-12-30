@@ -261,6 +261,19 @@ private fun RtmpServerStreamScreen(store: SettingsStore, streamId: UUID, onBack:
     var streamKey by remember(stream.id, stream.streamKey) { mutableStateOf(savedKey) }
     var latencyText by remember(stream.id, stream.latency) { mutableStateOf(stream.latency.toString()) }
     var addressRefresh by remember { mutableIntStateOf(0) }
+    // Saved stream keys need the screen lock to be shown, edited or copied (once per visit).
+    var unlocked by remember(streamId) { mutableStateOf(false) }
+    val keyLocked = SecretUnlock.needsUnlockSecret(savedKey, unlocked)
+    fun unlockThen(action: () -> Unit) {
+        if (keyLocked) {
+            SecretUnlock.authenticate(context) {
+                unlocked = true
+                action()
+            }
+        } else {
+            action()
+        }
+    }
 
     fun updateStream(transform: (SettingsRtmpServerStream) -> SettingsRtmpServerStream) {
         store.update { db ->
@@ -283,8 +296,8 @@ private fun RtmpServerStreamScreen(store: SettingsStore, streamId: UUID, onBack:
     val parsedLatency = latencyText.toIntOrNull()
 
     val connected = stream.id in ingestState.connectedStreamIds
-    val publishUrls = remember(addressRefresh, rtmpServer.port, savedKey, stream.id) {
-        IngestController.publishUrls(stream.id, store)
+    val publishEntries = remember(addressRefresh, rtmpServer.port, savedKey, stream.id) {
+        IngestController.publishUrlEntries(stream.id, store, context)
     }
 
     Page(title = stream.name, onBack = onBack) {
@@ -314,8 +327,10 @@ private fun RtmpServerStreamScreen(store: SettingsStore, streamId: UUID, onBack:
             SecretTextField(
                 label = stringResource(R.string.rtmp_stream_key),
                 value = streamKey,
-                onValueChange = { if (!rtmpServer.enabled) streamKey = it.trim() },
+                onValueChange = { if (!rtmpServer.enabled && !keyLocked) streamKey = it.trim() },
                 supportingText = keyError,
+                locked = keyLocked,
+                onUnlock = { unlockThen {} },
             )
         }
         if (keyError == null && IngestValidators.isWeakStreamKey(streamKey)) {
@@ -327,13 +342,15 @@ private fun RtmpServerStreamScreen(store: SettingsStore, streamId: UUID, onBack:
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
-                enabled = !rtmpServer.enabled && keyError == null && streamKey.trim() != savedKey,
+                enabled = !rtmpServer.enabled && !keyLocked && keyError == null && streamKey.trim() != savedKey,
                 onClick = { updateStream { it.copy(streamKey = streamKey.trim()) } },
             ) { Text(stringResource(R.string.save)) }
             OutlinedButton(
                 enabled = !rtmpServer.enabled,
                 onClick = {
-                    streamKey = generateSequence { randomHumanString() }.first { it !in otherKeys }
+                    unlockThen {
+                        streamKey = generateSequence { randomHumanString() }.first { it !in otherKeys }
+                    }
                 },
             ) { Text(stringResource(R.string.rtmp_generate_key)) }
         }
@@ -372,15 +389,17 @@ private fun RtmpServerStreamScreen(store: SettingsStore, streamId: UUID, onBack:
         val clipLabel = stringResource(R.string.rtmp_publish_urls)
         when {
             savedKey.isEmpty() -> Text(stringResource(R.string.rtmp_set_key_first), style = MaterialTheme.typography.bodySmall)
-            publishUrls.isEmpty() -> Text(stringResource(R.string.rtmp_no_wifi_address), style = MaterialTheme.typography.bodySmall)
+            publishEntries.isEmpty() -> Text(stringResource(R.string.rtmp_no_wifi_address), style = MaterialTheme.typography.bodySmall)
             else -> {
-                for (url in publishUrls) {
+                for (entry in publishEntries) {
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                        Text(url, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                        Text(entry.maskedUrl, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
                         OutlinedButton(onClick = {
-                            SensitiveClipboard.copy(context, clipLabel, url)
-                            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-                                Toast.makeText(context, R.string.copied_cleared_soon, Toast.LENGTH_SHORT).show()
+                            unlockThen {
+                                SensitiveClipboard.copy(context, clipLabel, entry.fullUrl)
+                                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                                    Toast.makeText(context, R.string.copied_cleared_soon, Toast.LENGTH_SHORT).show()
+                                }
                             }
                         }) { Text(stringResource(R.string.rtmp_copy_url)) }
                     }

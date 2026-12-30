@@ -631,6 +631,57 @@ class RtmpServerTest {
         }
     }
 
+    @Test
+    fun disconnectPublisherClosesExactSessionAndIgnoresStaleSessionId() {
+        val starts = LinkedBlockingQueue<Pair<UUID, Long>>()
+        val stops = LinkedBlockingQueue<Triple<UUID, Long, String>>()
+        val server = RtmpServer(
+            settings = RtmpServerSettings(0, listOf(stream)),
+            listener = object : RtmpServerListener {
+                override fun onPublishStart(streamId: UUID) = Unit
+
+                override fun onPublishStart(streamId: UUID, sessionId: Long) {
+                    starts += streamId to sessionId
+                }
+
+                override fun onPublishStop(streamId: UUID, reason: String) = Unit
+
+                override fun onPublishStop(streamId: UUID, sessionId: Long, reason: String) {
+                    stops += Triple(streamId, sessionId, reason)
+                }
+
+                override fun onMedia(streamId: UUID, media: RtmpIngestMedia) = Unit
+            },
+            acceptPeer = { _, _ -> true },
+        )
+        server.start()
+        try {
+            RawClient(server.port).use { first ->
+                first.publish(KEY)
+                val (id1, session1) = starts.poll(2, TimeUnit.SECONDS) ?: fail("first start missing")
+                assertEquals(stream.id, id1)
+                server.disconnectPublisher(stream.id, session1, "Video decoder failed")
+                assertTrue(first.bytesUntilClosed(2_000) != null, "exact publisher socket must close")
+                val stop1 = stops.poll(2, TimeUnit.SECONDS) ?: fail("first stop missing")
+                assertEquals(Triple(stream.id, session1, "Video decoder failed"), stop1)
+
+                RawClient(server.port).use { second ->
+                    second.publish(KEY)
+                    val (id2, session2) = starts.poll(2, TimeUnit.SECONDS) ?: fail("second start missing")
+                    assertEquals(stream.id, id2)
+                    assertTrue(session2 != session1)
+                    // Late disconnect for the old session must leave the newer publisher untouched.
+                    server.disconnectPublisher(stream.id, session1, "Stale decoder failure")
+                    assertNull(second.bytesUntilClosed(300), "newer publisher must stay connected")
+                    assertNull(stops.poll(100, TimeUnit.MILLISECONDS), "no stop for newer publisher")
+                    assertEquals(setOf(stream.id), server.connectedStreamIds())
+                }
+            }
+        } finally {
+            server.stop()
+        }
+    }
+
     private companion object {
         const val BUDGET = 200_000L
         const val FRAME_SIZE = 50_000

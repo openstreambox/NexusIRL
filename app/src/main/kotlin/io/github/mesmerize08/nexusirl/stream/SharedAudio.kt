@@ -9,6 +9,42 @@ import io.github.mesmerize08.nexusirl.media.pipeline.AudioEncoderFormat
 import io.github.mesmerize08.nexusirl.media.pipeline.AudioEncoderKey
 import io.github.mesmerize08.nexusirl.media.pipeline.AudioPipeline
 import io.github.mesmerize08.nexusirl.media.pipeline.MediaSink
+import java.util.UUID
+
+/** Pure audio routing decision for [SharedAudio]: hardware is only opened when selected. */
+internal sealed interface AudioRoute {
+    data class Ingest(val streamId: UUID, val label: String) : AudioRoute
+    data class Silence(val label: String) : AudioRoute
+    data class Hardware(val label: String) : AudioRoute
+}
+
+internal object AudioRoutePolicy {
+    /** Shown in the status line; silence is sent instead (no permission, busy, or no mic). */
+    const val NO_MICROPHONE = "No microphone (sending silence)"
+
+    fun silenceLabel(name: String): String = "$name (silence)"
+
+    fun decide(
+        selectedName: String?,
+        selectedIngestStreamId: UUID?,
+        sourceAvailable: Boolean,
+        sourceChannels: Int?,
+        pipelineChannels: Int,
+        hardwareAvailable: Boolean,
+    ): AudioRoute {
+        if (selectedName == null) {
+            return AudioRoute.Silence(NO_MICROPHONE)
+        }
+        if (selectedIngestStreamId != null) {
+            return if (sourceAvailable && sourceChannels == pipelineChannels) {
+                AudioRoute.Ingest(selectedIngestStreamId, selectedName)
+            } else {
+                AudioRoute.Silence(silenceLabel(selectedName))
+            }
+        }
+        return AudioRoute.Hardware(if (hardwareAvailable) selectedName else NO_MICROPHONE)
+    }
+}
 
 /**
  * One microphone capture shared by everything that needs audio (the stream and the recording),
@@ -49,6 +85,9 @@ class SharedAudio(
 
     @Volatile
     private var pipeline: AudioPipeline? = null
+
+    /** Last selection routed on the capture-control thread (for status updates on output thread death). */
+    private var routedSelected: AppMic? = null
 
     /** [Microphones] is main-thread only. */
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -111,14 +150,19 @@ class SharedAudio(
     }
 
     private fun start() {
+        val selected = Microphones.selected.value
+        val useHardware = selected != null && selected.ingestStreamId == null
         val audio = AudioPipeline(channels = if (stereo()) 2 else 1)
         pipeline = audio
         // After publishing it: a mute set meanwhile on the main thread is not lost.
         audio.muted = muted
-        // Route to the selected mic before capture starts, then follow later changes.
-        audio.setPreferredDevice(Microphones.selected.value?.device)
+        audio.onIngestOutputEnded = { control { onIngestOutputDied(audio) } }
+        if (useHardware) {
+            // Route to the selected hardware mic before capture starts.
+            audio.setPreferredDevice(selected.device)
+        }
         try {
-            audio.start()
+            audio.start(openMicrophone = useHardware)
         } catch (e: Exception) {
             // No capture: stream and record without audio rather than crash.
             android.util.Log.w("SharedAudio", "Audio failed: $e")
@@ -126,7 +170,7 @@ class SharedAudio(
             microphoneName = NO_MICROPHONE
             return
         }
-        follow(Microphones.selected.value)
+        follow(selected)
         mainHandler.post {
             Microphones.addListener(followListener)
             // A change between the line above and the listener would otherwise be missed.
@@ -139,22 +183,51 @@ class SharedAudio(
         const val DEFAULT_BITRATE = 128_000
 
         /** Shown in the status line; silence is sent instead (no permission, or busy). */
-        private const val NO_MICROPHONE = "No microphone (sending silence)"
+        private const val NO_MICROPHONE = AudioRoutePolicy.NO_MICROPHONE
     }
 
     private val followListener: (AppMic?) -> Unit = { selected -> control { follow(selected) } }
 
-    /** Routes capture to the selected hardware mic or ingest audio source. Capture-control thread. */
+    /** Routes capture to the selected hardware mic, ingest audio source, or silence. Capture-control thread. */
     private fun follow(selected: AppMic?) {
         val audio = pipeline ?: return
+        routedSelected = selected
         val ingestSource = selected?.ingestStreamId?.let(IngestController::activeSource)
-        if (ingestSource != null && ingestSource.outputChannels == audio.channels) {
-            audio.useIngestAudio(ingestSource, videoDelayNanos())
-            microphoneName = selected.name
-        } else {
-            audio.useIngestAudio(null, 0L)
-            audio.setPreferredDevice(selected?.device)
-            microphoneName = if (audio.microphoneAvailable) selected?.name ?: "" else NO_MICROPHONE
+        when (
+            val route = AudioRoutePolicy.decide(
+                selectedName = selected?.name,
+                selectedIngestStreamId = selected?.ingestStreamId,
+                sourceAvailable = ingestSource != null && !ingestSource.isEnded,
+                sourceChannels = ingestSource?.outputChannels,
+                pipelineChannels = audio.channels,
+                hardwareAvailable = audio.microphoneAvailable,
+            )
+        ) {
+            is AudioRoute.Ingest -> {
+                audio.useIngestAudio(checkNotNull(ingestSource), videoDelayNanos())
+                microphoneName = route.label
+            }
+            is AudioRoute.Silence -> {
+                audio.useIngestSilence()
+                microphoneName = route.label
+            }
+            is AudioRoute.Hardware -> {
+                audio.setPreferredDevice(selected?.device)
+                audio.useIngestAudio(null, 0L)
+                // Re-read availability after opening hardware capture (it may have been closed before).
+                microphoneName = if (audio.microphoneAvailable) selected?.name ?: "" else NO_MICROPHONE
+            }
+        }
+    }
+
+    /** Called when an ingest output thread terminates on its own while silence takes over. */
+    private fun onIngestOutputDied(audio: AudioPipeline) {
+        if (pipeline !== audio) {
+            return
+        }
+        val current = routedSelected
+        if (current?.ingestStreamId != null && !audio.isIngestOutputRunning) {
+            microphoneName = AudioRoutePolicy.silenceLabel(current.name)
         }
     }
 
@@ -162,6 +235,7 @@ class SharedAudio(
 
     private fun stopCapture() {
         mainHandler.post { Microphones.removeListener(followListener) }
+        routedSelected = null
         pipeline?.stop()
         pipeline = null
     }

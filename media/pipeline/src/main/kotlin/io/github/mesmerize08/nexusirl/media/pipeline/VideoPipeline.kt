@@ -333,7 +333,7 @@ class VideoPipeline(
             val egl = egl
             val canvas = composed
             val textureRenderer = textureRenderer
-            if (egl == null || canvas == null || textureRenderer == null || !(hasFrame || ingestTexture != null)) {
+            if (egl == null || canvas == null || textureRenderer == null || !(hasFrame || ingestTexture != null || cameraHeldOff)) {
                 snapshotExecutor.execute { onDone(null) }
                 return@post
             }

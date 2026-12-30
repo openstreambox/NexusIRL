@@ -136,6 +136,7 @@ class MainActivity : ComponentActivity() {
         MoblinkController.start(this)
         MoblinkStreamerController.start(this)
         ObsController.start(this)
+        StreamController.ensureDefaultScenes(this)
         Microphones.start(this)
         IngestController.start(this)
         setContent {

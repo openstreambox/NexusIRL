@@ -15,6 +15,7 @@ import io.github.mesmerize08.nexusirl.core.secrets.KeystoreSecretStore
 import io.github.mesmerize08.nexusirl.core.secrets.MissingSecretException
 import io.github.mesmerize08.nexusirl.effects.TextVariables
 import io.github.mesmerize08.nexusirl.ingest.IngestController
+import io.github.mesmerize08.nexusirl.ingest.IngestMicSelector
 import io.github.mesmerize08.nexusirl.location.LocationController
 import io.github.mesmerize08.nexusirl.media.pipeline.CameraFactors
 import io.github.mesmerize08.nexusirl.media.pipeline.CameraInfo
@@ -36,6 +37,7 @@ import io.github.mesmerize08.nexusirl.scene.BrowserWidgets
 import io.github.mesmerize08.nexusirl.scene.LutLoader
 import io.github.mesmerize08.nexusirl.scene.MapWidgets
 import io.github.mesmerize08.nexusirl.scene.SceneEngine
+import io.github.mesmerize08.nexusirl.settings.Database
 import io.github.mesmerize08.nexusirl.settings.QuickButtonType
 import io.github.mesmerize08.nexusirl.settings.SceneCamera
 import io.github.mesmerize08.nexusirl.settings.SceneSwitchTransition
@@ -282,8 +284,7 @@ object StreamController {
         applyQuickButtons(context)
         setTorch(false)
         IngestController.onSettingsChanged(context)
-        val scene = refreshScene(context)
-        Microphones.onSceneChanged(scene)
+        refreshScene(context)
         // Imported LUT files may reuse ids.
         LutLoader.clearCache()
         refreshLuts(context)
@@ -370,7 +371,6 @@ object StreamController {
         mutableSelectedSceneId.value = id
         val scene = refreshScene(context) ?: return
         session?.note("Scene ${scene.name}")
-        Microphones.onSceneChanged(scene)
         val cameras = mutableCamera.value.cameras
         val wanted = when (scene.camera) {
             SceneCamera.FRONT -> cameras.firstOrNull { it.isFront }
@@ -383,12 +383,15 @@ object StreamController {
         }
     }
 
+    /** The scene currently in effect: selected enabled scene, else first enabled scene. */
+    fun effectiveScene(database: Database): SettingsScene? = IngestMicSelector.effectiveScene(database.scenes, mutableSelectedSceneId.value)
+
     /** Pushes the selected scene (or the first enabled one) and its widgets to the compositor. */
     fun refreshScene(context: Context): SettingsScene? {
         val database = settings(context).current
-        val enabled = database.scenes.filter { it.enabled }
-        val scene = enabled.firstOrNull { it.id == mutableSelectedSceneId.value } ?: enabled.firstOrNull()
+        val scene = effectiveScene(database)
         mutableSelectedSceneId.value = scene?.id
+        Microphones.syncEffectiveScene(scene)
         pipeline?.showCamera = scene?.camera != SceneCamera.NONE
         val wantedCamera = when (scene?.camera) {
             SceneCamera.FRONT -> mutableCamera.value.cameras.firstOrNull { it.isFront }?.id ?: cameraId
@@ -905,6 +908,7 @@ object StreamController {
     @SuppressLint("StaticFieldLeak") // Holds only the application context.
     private var pipeline: VideoPipeline? = null
     private var uiVisible = false
+    internal val isUiVisibleForTest: Boolean get() = uiVisible
     private var cameraId: String? = null
     private val mutableCamera = MutableStateFlow(CameraUiState())
     val camera: StateFlow<CameraUiState> = mutableCamera
@@ -979,10 +983,8 @@ object StreamController {
         created.displayRotationDegrees = displayRotationDegrees
         created.stabilization = settings(context).current.videoStabilizationMode != VideoStabilizationMode.OFF
         created.torchLevel = TorchStrength.clamp(settings(context).current.torchLevel)
-        // Spec §11: call showIngestSource before start() so an RTMP scene never opens the camera.
-        val currentScene = settings(context).current.scenes.filter { it.enabled }.let { enabled ->
-            enabled.firstOrNull { it.id == mutableSelectedSceneId.value } ?: enabled.firstOrNull()
-        }
+        // Spec §11: attach RTMP/None before start() so the built-in camera is never opened.
+        val currentScene = effectiveScene(settings(context).current)
         IngestController.attachToNewPipeline(created, currentScene)
         created.start(cameraId)
         previewSurface?.let { created.setPreviewSurface(it) }

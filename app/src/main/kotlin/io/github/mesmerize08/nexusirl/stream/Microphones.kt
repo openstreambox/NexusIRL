@@ -32,13 +32,14 @@ data class AppMic(
 }
 
 /**
- * The connected microphones (network mics at the top, then hardware mics) and the one in use
- * (upstream `ModelAudio` mic state), for the whole app: capture follows it, and the mic picker,
- * scenes (`overrideMic`/`micId`) and remote control show and change it, also while not live.
- * Call from the main thread.
+ * The connected microphones (network mics at the top in Moblin's stream list order, then hardware
+ * mics) and the one in use (upstream `ModelAudio` mic state), for the whole app: capture follows
+ * it, and the mic picker, scenes (`overrideMic`/`micId`) and remote control show and change it,
+ * also while not live. Call from the main thread.
  */
 object Microphones {
-    private const val NETWORK_MIC_PRIORITY = 100
+    /** Higher than any hardware mic priority; earlier streams in Moblin's list rank higher. */
+    private const val NETWORK_MIC_BASE_PRIORITY = 10_000
 
     private var manager: MicrophoneManager? = null
     private var store: SettingsStore? = null
@@ -47,6 +48,7 @@ object Microphones {
     private var defaultMicId: String? = null
     private var autoSwitch = true
     private var sceneOverrideMicId: String? = null
+    private var effectiveSceneKey: Pair<UUID?, String?>? = null
     private var initialized = false
     private val listeners = mutableListOf<(AppMic?) -> Unit>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -64,6 +66,10 @@ object Microphones {
         val settingsStore = StreamController.settings(context)
         store = settingsStore
         defaultMicId = settingsStore.current.mics.defaultMic.takeIf { it.isNotEmpty() }
+        // Derive the effective scene's mic override BEFORE the first microphone choice runs.
+        val initialScene = StreamController.effectiveScene(settingsStore.current)
+        sceneOverrideMicId = IngestMicSelector.sceneOverrideMicId(initialScene)
+        effectiveSceneKey = initialScene?.id to sceneOverrideMicId
         manager = MicrophoneManager(context.applicationContext).also { microphones ->
             configure(microphones, settingsStore.current)
             microphones.preferred = settingsStore.current.mics.defaultMic
@@ -73,8 +79,13 @@ object Microphones {
                 initialized = true
             }
         }
-        // Follows the Bluetooth output only and auto switch settings.
-        scope.launch { settingsStore.database.collect { database -> manager?.let { configure(it, database) } } }
+        // Follow audio settings and scene edits, disables, deletes and imports in one place.
+        scope.launch {
+            settingsStore.database.collect { database ->
+                manager?.let { configure(it, database) }
+                syncEffectiveScene(StreamController.effectiveScene(database))
+            }
+        }
     }
 
     private fun configure(microphones: MicrophoneManager, database: Database) {
@@ -83,7 +94,7 @@ object Microphones {
         microphones.includeBluetooth = !database.debug.bluetoothOutputOnly
     }
 
-    /** Upstream `manualSelectMicById`: picks [id] and remembers it. */
+    /** Upstream `manualSelectMicById`: picks [id] and remembers it (hardware choices only). */
     fun select(id: String) {
         recompute(IngestMicSelector.Reason.MANUAL, manualId = id)
     }
@@ -96,10 +107,19 @@ object Microphones {
         recompute(IngestMicSelector.Reason.DEVICES_OR_INGEST_CHANGED)
     }
 
-    /** Upstream `switchMicIfNeededAfterSceneSwitch`: applies or clears the scene's mic override. */
-    fun onSceneChanged(scene: SettingsScene?) {
-        sceneOverrideMicId = scene?.takeIf { it.overrideMic && it.micId.isNotEmpty() }?.micId
-        if (manager == null) {
+    /**
+     * Applies or clears the mic override for the scene currently in effect (startup, switch, edit,
+     * disable, delete and import). Only recomputes when the effective scene or its override changes.
+     */
+    fun syncEffectiveScene(scene: SettingsScene?) {
+        val overrideId = IngestMicSelector.sceneOverrideMicId(scene)
+        val key = scene?.id to overrideId
+        if (key == effectiveSceneKey) {
+            return
+        }
+        effectiveSceneKey = key
+        sceneOverrideMicId = overrideId
+        if (manager == null || !initialized) {
             return
         }
         recompute(IngestMicSelector.Reason.SCENE_CHANGED)
@@ -114,8 +134,13 @@ object Microphones {
     }
 
     private fun recompute(reason: IngestMicSelector.Reason, manualId: String? = null) {
-        val network = IngestController.networkMics().map { mic ->
-            AppMic(id = mic.id, name = mic.name, ingestStreamId = mic.streamId, priority = NETWORK_MIC_PRIORITY)
+        val network = IngestController.networkMics().mapIndexed { index, mic ->
+            AppMic(
+                id = mic.id,
+                name = mic.name,
+                ingestStreamId = mic.streamId,
+                priority = NETWORK_MIC_BASE_PRIORITY - index,
+            )
         }
         val hardware = hardwareMics.map { mic ->
             AppMic(id = mic.id, name = mic.name, device = mic.device, priority = hardwarePriority(mic.type))
@@ -125,6 +150,7 @@ object Microphones {
             mics = combined,
             id = { it.id },
             priority = { it.priority },
+            isNetwork = { it.ingestStreamId != null },
             currentId = mutableSelected.value?.id,
             previousIds = previousIds,
             defaultMicId = defaultMicId,
@@ -139,10 +165,8 @@ object Microphones {
         mutableSelected.value = result.selected
         listeners.forEach { it(result.selected) }
         val settingsStore = store ?: return
-        val selected = result.selected
-        // Upstream `defaultMic` follows hardware selections; avoid persisting a transient network
-        // mic id as defaultMic when a scene override is active.
-        val toPersist = result.defaultMicId ?: selected?.id
+        // Only hardware choices are persisted to `defaultMic`; network mics never overwrite it.
+        val toPersist = result.defaultMicId
         if (!toPersist.isNullOrEmpty() && toPersist != settingsStore.current.mics.defaultMic) {
             settingsStore.update { it.copy(mics = it.mics.copy(defaultMic = toPersist)) }
         }

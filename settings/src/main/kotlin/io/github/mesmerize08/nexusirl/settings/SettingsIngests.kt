@@ -68,12 +68,16 @@ data class SettingsRtmpServer(
         const val ENABLED_CHECKED_KEY = "nexusirlEnabledChecked"
         const val APP_PATH = "/live"
         const val MIN_RECOMMENDED_KEY_LENGTH = 8
+        const val MASKED_KEY = "••••••"
 
         /** Upstream `rtmpServerStreamUrl`: `rtmp://<host>:<port>/live/<key>`. */
         fun publishUrl(host: String, port: Int, streamKey: String): String {
             val formattedHost = if (':' in host && !host.startsWith("[")) "[$host]" else host
             return "rtmp://$formattedHost:$port$APP_PATH/$streamKey"
         }
+
+        /** Display URL with the stream key masked: `rtmp://<host>:<port>/live/••••••`. */
+        fun maskedPublishUrl(host: String, port: Int): String = publishUrl(host, port, MASKED_KEY)
     }
 }
 

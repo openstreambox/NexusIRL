@@ -32,4 +32,11 @@ class SecretUnlockTest {
         // Only the server, no key: shown on screen anyway.
         assertFalse(SecretUnlock.needsUnlock(savedValue = "srt://host.example:9000", unlocked = false))
     }
+
+    @Test
+    fun savedRawSecretsRequireUnlockOnce() {
+        assertFalse(SecretUnlock.needsUnlockSecret(savedSecret = "", unlocked = false))
+        assertTrue(SecretUnlock.needsUnlockSecret(savedSecret = "my-rtmp-key", unlocked = false))
+        assertFalse(SecretUnlock.needsUnlockSecret(savedSecret = "my-rtmp-key", unlocked = true))
+    }
 }
