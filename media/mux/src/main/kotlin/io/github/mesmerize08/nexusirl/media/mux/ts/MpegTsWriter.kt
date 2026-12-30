@@ -46,6 +46,8 @@ class MpegTsWriter(
     /** Datagram payload size: `mpegtsPacketsPerPacket * 188`, 1316 by default. */
     var payloadSize: Int = 7 * MpegTsPacket.SIZE,
     private val timecodeClock: TimecodeClock? = null,
+    /** The video size may change mid-stream; [setVideoConfig] then carries the stream on. */
+    private val adaptiveResolution: Boolean = false,
 ) {
     enum class OutputMode { BLOCKS, CHUNKED }
 
@@ -138,13 +140,14 @@ class MpegTsWriter(
             is MpegTsVideoConfig.Avc -> ElementaryStreamType.H264
             is MpegTsVideoConfig.Hevc -> ElementaryStreamType.H265
         }
-        // Keep PID 256 continuity intact across mid-stream parameter-set changes (adaptive resolution).
-        if (videoConfig == null) {
+        val previous = videoConfig
+        if (!adaptiveResolution || previous == null) {
             videoContinuityCounter = 0
-        } else {
+        } else if (!hasSameParameterSets(previous, config)) {
             // Repeat parameter sets briefly after a mid-stream resolution switch so that if SRT
             // TLPKTDROP drops the cutover IDR during congestion, following P-frames still carry
             // matching SPS/PPS(/VPS) instead of being parsed against the previous size's headers.
+            // Not when an encoder just sends the same config again.
             repeatConfigUntilPts = lastVideoPts?.let { it + PARAMETER_SET_REPEAT_DURATION } ?: MediaTime.ZERO
         }
         addStreamSpecificData(data)
@@ -171,6 +174,19 @@ class MpegTsWriter(
         val pes = MpegTsPacketizedElementaryStream(VIDEO_STREAM_ID, presentationTimeStamp, decodeTimeStamp, data)
         val packets = pes.arrayOfPackets(VIDEO_PACKET_ID, isSync, null)
         writeVideoData(encode(VIDEO_PACKET_ID, packets))
+    }
+
+    private fun hasSameParameterSets(one: MpegTsVideoConfig, other: MpegTsVideoConfig): Boolean = when (one) {
+        is MpegTsVideoConfig.Avc ->
+            other is MpegTsVideoConfig.Avc &&
+                one.sequenceParameterSet.contentEquals(other.sequenceParameterSet) &&
+                one.pictureParameterSet.contentEquals(other.pictureParameterSet)
+
+        is MpegTsVideoConfig.Hevc ->
+            other is MpegTsVideoConfig.Hevc &&
+                one.videoParameterSet.contentEquals(other.videoParameterSet) &&
+                one.sequenceParameterSet.contentEquals(other.sequenceParameterSet) &&
+                one.pictureParameterSet.contentEquals(other.pictureParameterSet)
     }
 
     private fun shouldRepeatVideoConfig(presentationTimeStamp: MediaTime): Boolean {

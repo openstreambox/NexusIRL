@@ -75,6 +75,8 @@ data class SrtStreamConfig(
     val connectTimeoutSeconds: Double = 6.0,
     val networkInterfaceNames: Map<String, String> = emptyMap(),
     val connectionPriorities: ConnectionPriorities = ConnectionPriorities(),
+    /** The video size may change mid-stream. */
+    val adaptiveResolution: Boolean = false,
 ) {
     companion object {
         /** Upstream `defaultSrtLatency`. */
@@ -113,7 +115,7 @@ class SrtStream(
             executor.execute {
                 write(data, containsAudio)
             }
-        }, payloadSize = payloadSize, timecodeClock = timecodeClock)
+        }, payloadSize = payloadSize, timecodeClock = timecodeClock, adaptiveResolution = config.adaptiveResolution)
     private var audioConfig: MpegTsAudioConfig? = null
     private var videoConfig: MpegTsVideoConfig? = null
     private var writerRunning = false
