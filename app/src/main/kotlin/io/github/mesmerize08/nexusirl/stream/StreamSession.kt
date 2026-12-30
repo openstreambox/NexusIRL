@@ -30,6 +30,7 @@ import io.github.mesmerize08.nexusirl.transport.srt.net.DatagramUdpLinkFactory
 import io.github.mesmerize08.nexusirl.transport.srt.net.InterfaceType
 import io.github.mesmerize08.nexusirl.transport.srt.srtla.BondingConnection
 import io.github.mesmerize08.nexusirl.transport.srt.srtla.ConnectionPriorities
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -350,14 +351,26 @@ class StreamSession(
             executor,
             clock,
             object : SrtStream.Listener {
+                private var moblinkSession = 0L
+
                 override fun onConnected() = handleConnected(eventGeneration)
 
                 override fun onDisconnected(message: String) = handleDisconnected(eventGeneration, message)
 
                 // Upstream moblinkStreamerDestinationAddress: relays tunnel to the SRTLA server.
                 override fun onMoblinkDestinationAddress(host: String, port: Int) {
-                    if (!ending) {
-                        MoblinkStreamerController.startTunnels(host, port)
+                    // Before looking at ending: a stop from here on is newer than this start.
+                    val session = MoblinkStreamerController.reserveTunnelSession()
+                    if (!ending && eventGeneration == generation && !stopped) {
+                        moblinkSession = session
+                        MoblinkStreamerController.startTunnels(host, port, session)
+                    }
+                }
+
+                // Upstream moblinkStreamerRestartTunnel: a relay path failed, ask it for a new tunnel.
+                override fun onMoblinkRestartTunnel(relayId: UUID, failedHost: String, failedPort: Int) {
+                    if (!ending && eventGeneration == generation && !stopped && moblinkSession != 0L) {
+                        MoblinkStreamerController.restartTunnel(relayId, moblinkSession, failedHost, failedPort)
                     }
                 }
             },
@@ -408,7 +421,7 @@ class StreamSession(
                 networks?.current()?.firstOrNull { it.type == InterfaceType.WIFI },
             )
 
-            override fun removeMoblink(tunnel: MoblinkTunnel) = stream.removeMoblink(tunnel.host, tunnel.port)
+            override fun removeMoblink(tunnel: MoblinkTunnel) = stream.removeMoblink(tunnel.host, tunnel.port, tunnel.relayId)
 
             override fun setConnectionPriorities(priorities: ConnectionPriorities) = stream.setConnectionPriorities(priorities)
 

@@ -67,6 +67,9 @@ interface RemoteConnectionListener {
 
     fun onSrtlaAck(sn: Long)
 
+    /** This path carried data to the SRTLA server and received an acknowledgement on it. */
+    fun onDataCarried(connection: RemoteConnection) {}
+
     fun onMoblinkReconnect(connection: RemoteConnection)
 }
 
@@ -249,11 +252,11 @@ class RemoteConnection(
 
     private fun handleFailed(reason: String) {
         lastFailure = reason
+        stop("Connection failed: $reason")
         if (relayId != null) {
             listener?.onMoblinkReconnect(this)
             return
         }
-        stop("Connection failed: $reason")
         reopenTimer = executor.schedule(REOPEN_DELAY_NANOS) { startInternal() }
     }
 
@@ -278,10 +281,10 @@ class RemoteConnection(
     }
 
     private fun reconnect(reason: String) {
+        stop(reason)
         if (relayId != null) {
             listener?.onMoblinkReconnect(this)
         } else {
-            stop(reason)
             startInternal()
         }
     }
@@ -354,8 +357,13 @@ class RemoteConnection(
         if (packet.size % 4 != 0) {
             return
         }
+        var acked = false
         for (offset in 4 until packet.size step 4) {
+            acked = true
             listener?.onSrtlaAck(packet.getUInt32Be(offset))
+        }
+        if (acked && state == State.REGISTERED) {
+            listener?.onDataCarried(this)
         }
     }
 

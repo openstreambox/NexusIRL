@@ -30,7 +30,8 @@ interface SrtlaClientListener {
 
     fun onMoblinkDestinationAddress(address: String, port: Int) {}
 
-    fun onMoblinkRestartTunnel(relayId: UUID) {}
+    /** The path to [relayId]'s tunnel at [failedHost]:[failedPort] failed; it needs a new one. */
+    fun onMoblinkRestartTunnel(relayId: UUID, failedHost: String, failedPort: Int) {}
 }
 
 /**
@@ -62,6 +63,7 @@ class SrtlaClient(
     private var priorities = normalizePriorities(connectionPriorities)
     private var latestFlushDataPacketsTime = clock.nanoTime()
     private var availableInterfaces: List<BondingInterface> = emptyList()
+    private val moblinkRestart = MoblinkTunnelRestart(executor, listener::onMoblinkRestartTunnel)
 
     init {
         if (passThrough) {
@@ -97,7 +99,9 @@ class SrtlaClient(
                 onDisconnected(connectTimeoutMessage())
             }
             state = State.WAIT_FOR_REMOTE_SOCKET_CONNECTED
-            listener.onMoblinkDestinationAddress(host, port)
+            if (!passThrough) {
+                listener.onMoblinkDestinationAddress(host, port)
+            }
         }
     }
 
@@ -111,6 +115,7 @@ class SrtlaClient(
         }
         remoteConnections = ArrayList()
         connectTimer?.cancel()
+        moblinkRestart.stop()
         state = State.IDLE
     }
 
@@ -170,8 +175,14 @@ class SrtlaClient(
      */
     fun addMoblink(host: String, port: Int, relayId: UUID, name: String, via: BondingInterface? = null) {
         executor.execute {
-            if (state == State.IDLE) {
+            if (passThrough || state == State.IDLE) {
                 return@execute
+            }
+            moblinkRestart.onTunnelAdded(relayId)
+            val existing = remoteConnections.filter { it.relayId == relayId }
+            for (old in existing) {
+                stopRemote(old)
+                remoteConnections.remove(old)
             }
             val connection = newRemoteConnection(InterfaceType.OTHER, via, getRelayConnectionPriority(relayId), relayId, name)
             connection.listener = remoteListener
@@ -181,13 +192,15 @@ class SrtlaClient(
         }
     }
 
-    fun removeMoblink(host: String, port: Int) {
+    fun removeMoblink(host: String, port: Int, relayId: UUID) {
         executor.execute {
-            if (state == State.IDLE) {
+            if (passThrough || state == State.IDLE) {
                 return@execute
             }
-            val connection = remoteConnections.firstOrNull { it.destinationHost == host && it.destinationPort == port }
-                ?: return@execute
+            val connection = remoteConnections.firstOrNull {
+                it.relayId == relayId && it.destinationHost == host && it.destinationPort == port
+            } ?: return@execute
+            moblinkRestart.onTunnelRemoved(relayId)
             stopRemote(connection)
             remoteConnections.remove(connection)
         }
@@ -213,6 +226,7 @@ class SrtlaClient(
                     },
                 )
             }
+            moblinkRestart.onPrioritiesChanged { relayId -> getRelayConnectionPriority(relayId) > 0f }
         }
     }
 
@@ -364,8 +378,15 @@ class SrtlaClient(
             }
         }
 
+        override fun onDataCarried(connection: RemoteConnection) {
+            connection.relayId?.let(moblinkRestart::onDataCarried)
+        }
+
         override fun onMoblinkReconnect(connection: RemoteConnection) {
-            connection.relayId?.let { listener.onMoblinkRestartTunnel(it) }
+            val relayId = connection.relayId ?: return
+            val host = connection.destinationHost ?: return
+            val port = connection.destinationPort ?: return
+            moblinkRestart.onPathFailed(relayId, host, port, connection.isEnabled())
         }
     }
 

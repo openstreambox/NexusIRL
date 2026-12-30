@@ -23,13 +23,14 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Runs this device as a Moblink streamer while enabled: other phones on the Wi-Fi running Moblin's
  * or NexusIRL's relay find it (mDNS `_moblink._tcp`) and lend their mobile data as extra SRTLA
  * paths while live. Only LAN, hotspot and Tailscale connections are accepted, never mobile data.
  *
- * Call from the main thread, except [startTunnels] and [stopTunnels] (any thread).
+ * Call from the main thread, except [startTunnels], [stopTunnels] and [restartTunnel] (any thread).
  */
 @SuppressLint("StaticFieldLeak") // Holds only the application context.
 object MoblinkStreamerController {
@@ -40,6 +41,7 @@ object MoblinkStreamerController {
 
     @Volatile
     private var streamer: MoblinkStreamer? = null
+    private val nextTunnelSession = AtomicLong(0)
     private var nsd: NsdManager? = null
     private var registration: NsdManager.RegistrationListener? = null
 
@@ -179,14 +181,30 @@ object MoblinkStreamerController {
         Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)?.takeIf { it.isNotBlank() }
             ?: "${Build.MANUFACTURER} ${Build.MODEL}"
 
+    /**
+     * Reserves the number for the next [startTunnels]. Reserve first and then check that the stream
+     * is not ending: a [stopTunnels] in between has a higher number, so the start is ignored.
+     */
+    fun reserveTunnelSession(): Long = nextTunnelSession.incrementAndGet()
+
     /** Upstream `startTunnels`: an SRTLA stream knows its server. Any thread. */
-    fun startTunnels(host: String, port: Int) {
-        streamer?.let { current -> Thread({ current.startTunnels(host, port) }, "moblink-tunnels").apply { isDaemon = true }.start() }
+    fun startTunnels(host: String, port: Int, session: Long) {
+        streamer?.let { current ->
+            Thread({ current.startTunnels(host, port, session) }, "moblink-tunnels").apply { isDaemon = true }.start()
+        }
     }
 
     /** Upstream `stopTunnels`: the stream ended. Any thread. */
     fun stopTunnels() {
-        streamer?.stopTunnels()
+        val stopGeneration = nextTunnelSession.incrementAndGet()
+        streamer?.stopTunnels(stopGeneration)
+    }
+
+    /** Upstream `restartTunnel`: the path to this tunnel failed, ask the relay for a new one. Any thread. */
+    fun restartTunnel(relayId: UUID, session: Long, failedHost: String, failedPort: Int) {
+        streamer?.let { current ->
+            Thread({ current.restartTunnel(relayId, session, failedHost, failedPort) }, "moblink-restart").apply { isDaemon = true }.start()
+        }
     }
 
     private const val STATUS_MILLIS = 10_000L
