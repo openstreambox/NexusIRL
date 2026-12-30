@@ -89,9 +89,9 @@ object DjiController {
     val statusSummary: StateFlow<DjiDevicesStatusSummary> = mutableStatusSummary
 
     /**
-     * Initializes the controller on app start. Auto-starts `isStarted` devices only if they have an
-     * Android peripheral ID and Bluetooth connect permission is already granted; never prompts and
-     * touches nothing when no device is started.
+     * Initializes the controller on app start. Auto-starts `isStarted` devices that have an Android
+     * peripheral ID, or lets them wait while Bluetooth is off or its permission is missing; never
+     * prompts and touches nothing when no device is started.
      */
     fun start(context: Context) {
         if (appContext != null) {
@@ -113,7 +113,7 @@ object DjiController {
                     }
                 }
         }
-        autoStartIfPermitted()
+        autoStartDevices()
     }
 
     /** Called when the activity enters the foreground so restored permissions can resume retries. */
@@ -166,7 +166,7 @@ object DjiController {
             current.reconcileAfterSettingsImport(canAutoStart = ::canAutoStartNow)
             updateSummaryAndLifecycle()
         } else {
-            autoStartIfPermitted()
+            autoStartDevices()
         }
     }
 
@@ -228,7 +228,7 @@ object DjiController {
         return if (summary.text.isEmpty()) null else summary.text to summary.ok
     }
 
-    private fun autoStartIfPermitted() {
+    private fun autoStartDevices() {
         val devices = store?.current?.djiDevices?.devices.orEmpty()
         val hasLocalStarted = devices.any {
             it.isStarted && DjiPeripheralId.toMacAddress(it.bluetoothPeripheralId) != null
@@ -236,7 +236,7 @@ object DjiController {
         if (!hasLocalStarted) {
             return
         }
-        if (!canAutoStartNow()) {
+        if (!DjiPermissions.hasBleHardware(appContext!!)) {
             return
         }
         ensureCoordinator().autoStartDevices()

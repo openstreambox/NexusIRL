@@ -28,6 +28,9 @@ class DjiRestartCoordinatorTest {
         val toasts = mutableListOf<String>()
         var runtime: Map<UUID, DjiDeviceRuntimeStatus> = emptyMap()
 
+        /** What the app keeps its Bluetooth receiver registered for, as of the last runtime report. */
+        var needsReceiver = false
+
         val coordinator = DjiStreamCoordinator(
             transport = transportOverride ?: camera.transport,
             scheduler = scheduler,
@@ -39,9 +42,14 @@ class DjiRestartCoordinatorTest {
                 devices = devices.map { if (it.id == id) it.copy(isStarted = started) else it }.toMutableList()
             },
             onToast = { toasts += it },
-            onRuntimeChanged = { runtime = it },
+            onRuntimeChanged = ::onRuntimeChanged,
             checkStartPrerequisite = { device -> prerequisite(device) },
         )
+
+        private fun onRuntimeChanged(statuses: Map<UUID, DjiDeviceRuntimeStatus>) {
+            runtime = statuses
+            needsReceiver = coordinator.hasActiveOrSuspendedSessions()
+        }
     }
 
     @Test
@@ -460,5 +468,75 @@ class DjiRestartCoordinatorTest {
 
         cam2.sendBatteryStatus(65)
         assertEquals(65, h.runtime[d2.id]?.batteryPercentage)
+    }
+
+    @Test
+    fun startedCamerasWaitForBluetoothAtAppStartWhateverTheirUrlType() {
+        val server = SettingsDjiDevice(
+            name = "Server",
+            bluetoothPeripheralId = localPeripheral,
+            wifiSsid = "W",
+            serverRtmpStreamId = streamId,
+            autoRestartStream = false,
+            isStarted = true,
+        )
+        val custom = SettingsDjiDevice(
+            name = "Custom",
+            bluetoothPeripheralId = DjiPeripheralId.fromMacAddress("11:22:33:44:55:67"),
+            wifiSsid = "W",
+            rtmpUrlType = SettingsDjiDeviceUrlType.CUSTOM,
+            customRtmpUrl = "rtmp://example.com/live/k",
+            isStarted = true,
+        )
+        val stopped = custom.copy(id = UUID.randomUUID(), isStarted = false)
+        val foreign = server.copy(id = UUID.randomUUID(), bluetoothPeripheralId = UUID.randomUUID())
+        for (afterImport in listOf(false, true)) {
+            var state = DjiStartPrerequisite.BLUETOOTH_UNAVAILABLE
+            val connected = mutableListOf<String>()
+            val h = Harness(
+                listOf(server, custom, stopped, foreign),
+                prerequisite = { state },
+                transportOverride = DjiBleTransport { address, callbacks ->
+                    connected += address
+                    FakeDjiCamera().transport.create(address, callbacks)
+                },
+            )
+            if (afterImport) {
+                h.coordinator.reconcileAfterSettingsImport(canAutoStart = { false })
+            } else {
+                h.coordinator.autoStartDevices()
+            }
+            h.scheduler.advanceMillis(120_000L)
+            assertTrue(connected.isEmpty())
+            assertTrue(h.toasts.isEmpty())
+            assertEquals(0, h.scheduler.pendingCount)
+            assertTrue(h.coordinator.hasActiveOrSuspendedSessions(), "the app must listen for Bluetooth turning on")
+            assertTrue(h.coordinator.isSuspended(server.id) && h.coordinator.isSuspended(custom.id))
+            assertFalse(h.coordinator.isSuspended(stopped.id) || h.coordinator.isSuspended(foreign.id))
+
+            state = DjiStartPrerequisite.READY
+            h.coordinator.onPrerequisitesChanged()
+            assertEquals(listOf("11:22:33:44:55:66", "11:22:33:44:55:67"), connected)
+            assertEquals(DjiDeviceState.STREAMING, h.runtime[custom.id]?.state)
+        }
+    }
+
+    @Test
+    fun lastExpiredTimerReportsThatNoSessionIsLeft() {
+        val custom = SettingsDjiDevice(
+            name = "Custom",
+            bluetoothPeripheralId = localPeripheral,
+            wifiSsid = "W",
+            rtmpUrlType = SettingsDjiDeviceUrlType.CUSTOM,
+            customRtmpUrl = "rtmp://example.com/live/k",
+        )
+        val h = Harness(listOf(custom), camera = FakeDjiCamera(wifiSucceeds = false))
+        h.coordinator.startDevice(custom.id)
+        assertEquals(DjiDeviceState.WIFI_SETUP_FAILED, h.runtime[custom.id]?.state)
+        assertTrue(h.needsReceiver)
+
+        h.scheduler.advanceMillis(DjiStreamCoordinator.NO_PICTURE_TIMEOUT_MILLIS)
+        assertFalse(h.coordinator.hasActiveOrSuspendedSessions())
+        assertFalse(h.needsReceiver, "the app must hear about it to release its Bluetooth receiver")
     }
 }

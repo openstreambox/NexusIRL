@@ -94,6 +94,8 @@ class DjiDevice(private val transport: DjiBleTransport, private val scheduler: D
 
             override fun onConnected() {
                 if (owner != generation) return
+                // The transport may have reconnected; bytes of the old link must not reach the new one.
+                assemblers.clear()
                 connection?.discoverServices()
             }
 

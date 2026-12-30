@@ -55,7 +55,8 @@ internal fun interface DjiGattOpener {
  * - Requests MTU 517 after connecting before service discovery; splits long writes by `max(mtu - 3, 20)`.
  * - Subscribes serially to every characteristic supporting notify or indicate with the right CCCD
  *   value (`0x01, 0x00` for notify; `0x02, 0x00` for indicate). Only FFF4 is mandatory and decides
- *   readiness; failures on other characteristics are logged and skipped.
+ *   readiness; failures on other characteristics are logged and skipped. An optional write that is
+ *   never answered keeps the Android GATT busy, so the session reconnects without it.
  * - Runs strictly one GATT operation at a time (CCCD descriptor write, write-without-response chunks).
  * - Calls `close()` on every end path and guarantees no callbacks reach [DjiBleCallbacks] after close.
  */
@@ -87,6 +88,7 @@ internal class AndroidDjiGattSession(
     private val queue = ArrayDeque<GattOp>()
     private var inFlight: GattOp? = null
     private var notifiedReady = false
+    private val silentSubscriptions = mutableSetOf<String>()
 
     override fun connect() {
         if (closed) return
@@ -130,8 +132,13 @@ internal class AndroidDjiGattSession(
         }
         // Subscribe to optional notify/indicate characteristics first (best-effort), then mandatory
         // FFF4 last so every working subscription is active before FFF4 signals readiness.
+        // Each unanswered one costs a reconnect, so after a few only FFF4 is left.
         val optionalSubs = byUuid.values.filter { info ->
-            info.uuid != FFF4 && info.hasCccd && (info.supportsNotify || info.supportsIndicate)
+            silentSubscriptions.size < MAX_SILENT_SUBSCRIPTIONS &&
+                info.uuid !in silentSubscriptions &&
+                info.uuid != FFF4 &&
+                info.hasCccd &&
+                (info.supportsNotify || info.supportsIndicate)
         }
         for (info in optionalSubs) {
             val cccdValue = if (info.supportsNotify) ENABLE_NOTIFICATION_VALUE else ENABLE_INDICATION_VALUE
@@ -229,19 +236,32 @@ internal class AndroidDjiGattSession(
         if (!everConnected && status == GATT_ERROR_133 && connectRetries < MAX_STATUS_133_RETRIES) {
             connectRetries += 1
             log("dji-gatt: Connect status 133, retrying ($connectRetries/$MAX_STATUS_133_RETRIES)")
-            // closeCurrentGatt increments gattGeneration before closing so late callbacks cannot abort the retry.
-            closeCurrentGatt()
-            retryTimer?.cancel()
-            retryTimer = scheduler.schedule(STATUS_133_RETRY_DELAY_MILLIS) {
-                retryTimer = null
-                if (!closed) {
-                    openGatt()
-                }
-            }
+            reopenGattAfterDelay()
             return
         }
         log("dji-gatt: Disconnected (status=$status)")
         failAndClose(notifyDisconnected = true)
+    }
+
+    private fun reopenGattAfterDelay() {
+        // closeCurrentGatt increments gattGeneration before closing so late callbacks cannot abort the retry.
+        closeCurrentGatt()
+        retryTimer?.cancel()
+        retryTimer = scheduler.schedule(RECONNECT_DELAY_MILLIS) {
+            retryTimer = null
+            if (!closed) {
+                openGatt()
+            }
+        }
+    }
+
+    private fun reconnectWithoutSubscription(characteristicUuid: String) {
+        silentSubscriptions += characteristicUuid
+        everConnected = false
+        connectRetries = 0
+        negotiatedMtu = DEFAULT_MTU
+        discoveredChars = emptyList()
+        reopenGattAfterDelay()
     }
 
     private fun handleMtuChanged(owner: Long, mtu: Int, status: Int) {
@@ -367,8 +387,8 @@ internal class AndroidDjiGattSession(
                     opTimer = null
                     inFlight = null
                     if (next is GattOp.EnableNotify && !next.mandatory) {
-                        log("dji-gatt: Optional CCCD write timed out for ${next.characteristicUuid}, skipping")
-                        pumpQueue()
+                        log("dji-gatt: Optional CCCD write timed out for ${next.characteristicUuid}, reconnecting without it")
+                        reconnectWithoutSubscription(next.characteristicUuid)
                     } else {
                         log("dji-gatt: GATT operation timed out")
                         failAndClose(notifyDisconnected = true)
@@ -431,7 +451,8 @@ internal class AndroidDjiGattSession(
         const val ATT_OVERHEAD = 3
         const val MIN_PAYLOAD_SIZE = 20
         const val MAX_STATUS_133_RETRIES = 2
-        const val STATUS_133_RETRY_DELAY_MILLIS = 500L
+        const val RECONNECT_DELAY_MILLIS = 500L
+        const val MAX_SILENT_SUBSCRIPTIONS = 2
         const val MTU_TIMEOUT_MILLIS = 5_000L
         const val OP_TIMEOUT_MILLIS = 5_000L
 

@@ -45,6 +45,7 @@ private class FakeGattClient : DjiGattClient {
     var failMtu = false
     var failDescriptor = false
     val failSyncDescriptorFor = mutableSetOf<String>()
+    var refuseWhileBusy = false
 
     override fun requestMtu(mtu: Int): Boolean {
         ops += "requestMtu($mtu)"
@@ -63,6 +64,7 @@ private class FakeGattClient : DjiGattClient {
 
     override fun writeDescriptor(characteristicUuid: String, descriptorUuid: String, value: ByteArray): Boolean {
         if (failDescriptor || characteristicUuid in failSyncDescriptorFor) return false
+        if (refuseWhileBusy && inFlightOps > 0) return false
         inFlightOps += 1
         maxConcurrentOps = maxOf(maxConcurrentOps, inFlightOps)
         ops += "writeDescriptor($characteristicUuid,$descriptorUuid)"
@@ -220,13 +222,13 @@ class AndroidDjiGattSessionTest {
         assertEquals(1, openedGatts[0].closeCalls)
         assertEquals(listOf("connecting"), callbacks.events)
 
-        scheduler.advanceMillis(AndroidDjiGattSession.STATUS_133_RETRY_DELAY_MILLIS)
+        scheduler.advanceMillis(AndroidDjiGattSession.RECONNECT_DELAY_MILLIS)
         assertEquals(2, openedGatts.size)
 
         // Second status 133: closes GATT #2 and schedules retry #2.
         gattCallbacks[1].onConnectionStateChange(AndroidDjiGattSession.GATT_ERROR_133, connected = false)
         assertEquals(1, openedGatts[1].closeCalls)
-        scheduler.advanceMillis(AndroidDjiGattSession.STATUS_133_RETRY_DELAY_MILLIS)
+        scheduler.advanceMillis(AndroidDjiGattSession.RECONNECT_DELAY_MILLIS)
         assertEquals(3, openedGatts.size)
 
         // Third status 133: retries exhausted -> closes GATT #3 and notifies disconnect.
@@ -397,12 +399,11 @@ class AndroidDjiGattSessionTest {
         gattCallback.onDescriptorWrite(fff2, DjiDevice.CCCD_UUID, status = 5)
         assertTrue(logs.any { fff2 in it && "skipping" in it })
 
-        // 3. FFF1 (notify) times out -> logged and skipped; FFF0 fails synchronously -> logged and skipped; FFF4 starts next!
+        // 3. FFF1 (notify) succeeds; FFF0 fails synchronously -> logged and skipped; FFF4 starts next!
         assertEquals(3, gatt.descriptorWrites.size)
         assertEquals(fff1, gatt.descriptorWrites[2].first)
         gatt.inFlightOps -= 1
-        scheduler.advanceMillis(AndroidDjiGattSession.OP_TIMEOUT_MILLIS)
-        assertTrue(logs.any { fff1 in it && "skipping" in it })
+        gattCallback.onDescriptorWrite(fff1, DjiDevice.CCCD_UUID, AndroidDjiGattSession.GATT_SUCCESS)
         assertTrue(logs.any { fff0 in it && "skipping" in it })
 
         // 4. FFF4 (mandatory) now runs; completing it signals readiness.
@@ -440,5 +441,93 @@ class AndroidDjiGattSessionTest {
         assertEquals(1, gattFail.closeCalls)
         assertEquals("disconnected", failEvents.events.last())
         assertTrue("notificationsEnabled" !in failEvents.events)
+    }
+
+    /** Android refuses every GATT operation until the unanswered one is done, which only closing ends. */
+    private fun runWithSilentCharacteristics(optional: List<String>, silent: Set<String>): Triple<List<FakeGattClient>, List<String>, Int> {
+        val scheduler = TestScheduler()
+        val gatts = mutableListOf<FakeGattClient>()
+        val gattCallbacks = mutableListOf<DjiGattClientCallback>()
+        val events = mutableListOf<String>()
+        lateinit var session: AndroidDjiGattSession
+        val callbacks = object : DjiBleCallbacks {
+            override fun onConnecting() = Unit
+
+            override fun onConnected() = session.discoverServices()
+
+            override fun onServicesDiscovered() = session.enableNotifications()
+
+            override fun onNotificationsEnabled() {
+                events += "ready"
+            }
+
+            override fun onNotification(characteristicUuid: String, data: ByteArray) = Unit
+
+            override fun onDisconnected() {
+                events += "disconnected"
+            }
+        }
+        session = AndroidDjiGattSession(
+            address = "AA:BB:CC:DD:EE:FF",
+            callbacks = callbacks,
+            opener = { _, cb ->
+                gattCallbacks += cb
+                FakeGattClient().also {
+                    it.refuseWhileBusy = true
+                    gatts += it
+                }
+            },
+            scheduler = scheduler,
+            postMain = { it() },
+        )
+        session.connect()
+        var opened = 0
+        while (opened < gatts.size) {
+            val gatt = gatts[opened]
+            val callback = gattCallbacks[opened]
+            opened += 1
+            callback.onConnectionStateChange(AndroidDjiGattSession.GATT_SUCCESS, connected = true)
+            callback.onMtuChanged(247, AndroidDjiGattSession.GATT_SUCCESS)
+            callback.onServicesDiscovered(
+                AndroidDjiGattSession.GATT_SUCCESS,
+                optional.map { DjiGattCharacteristicInfo(it, supportsNotify = true, hasCccd = true) } + fff4AndFff5Chars(),
+            )
+            var answered = 0
+            while (answered < gatt.descriptorWrites.size && gatt.descriptorWrites[answered].first !in silent) {
+                gatt.inFlightOps -= 1
+                callback.onDescriptorWrite(
+                    gatt.descriptorWrites[answered++].first,
+                    DjiDevice.CCCD_UUID,
+                    AndroidDjiGattSession.GATT_SUCCESS,
+                )
+            }
+            scheduler.advanceMillis(AndroidDjiGattSession.OP_TIMEOUT_MILLIS + AndroidDjiGattSession.RECONNECT_DELAY_MILLIS)
+            // A late answer from the closed connection must not disturb the new one.
+            callback.onDescriptorWrite(silent.first(), DjiDevice.CCCD_UUID, AndroidDjiGattSession.GATT_SUCCESS)
+        }
+        val closedBefore = gatts.sumOf { it.closeCalls }
+        session.disconnect()
+        return Triple(gatts, events, closedBefore)
+    }
+
+    @Test
+    fun unansweredOptionalSubscriptionReconnectsWithoutItAndStillReachesFff4() {
+        val fff1 = "0000fff1-0000-1000-8000-00805f9b34fb"
+        val fff3 = "0000fff3-0000-1000-8000-00805f9b34fb"
+        val (gatts, events, closed) = runWithSilentCharacteristics(listOf(fff1, fff3), silent = setOf(fff1))
+        assertEquals(listOf("ready"), events)
+        assertEquals(2, gatts.size)
+        assertEquals(1, closed, "the busy connection is closed, the new one stays open")
+        assertEquals(listOf(fff1), gatts[0].descriptorWrites.map { it.first })
+        assertEquals(listOf(fff3, DjiDevice.FFF4_UUID), gatts[1].descriptorWrites.map { it.first })
+    }
+
+    @Test
+    fun manyUnansweredOptionalSubscriptionsLeaveOnlyFff4() {
+        val optional = listOf("0", "1", "2", "3").map { "0000fff$it-0000-1000-8000-00805f9b34fb" }
+        val (gatts, events, _) = runWithSilentCharacteristics(optional, silent = optional.toSet())
+        assertEquals(listOf("ready"), events)
+        assertEquals(AndroidDjiGattSession.MAX_SILENT_SUBSCRIPTIONS + 1, gatts.size)
+        assertEquals(listOf(DjiDevice.FFF4_UUID), gatts.last().descriptorWrites.map { it.first })
     }
 }

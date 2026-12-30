@@ -189,11 +189,7 @@ class DjiStreamCoordinator(
             return
         }
         if (!canAutoStart()) {
-            for (settings in eligibleToStart) {
-                if (settings.rtmpUrlType == SettingsDjiDeviceUrlType.SERVER && settings.autoRestartStream) {
-                    suspendedDevices += settings.id
-                }
-            }
+            eligibleToStart.forEach { suspendedDevices += it.id }
             return
         }
         for (settings in eligibleToStart) {
@@ -201,11 +197,20 @@ class DjiStreamCoordinator(
         }
     }
 
-    /** Upstream `autoStartDjiDevices`: only starts devices already marked started and paired on Android. */
+    /**
+     * Upstream `autoStartDjiDevices`: only starts devices already marked started and paired on Android.
+     * As upstream's connection waits for Bluetooth to turn on, a device whose prerequisites are
+     * missing (whatever its URL type) waits for them in [onPrerequisitesChanged].
+     */
     fun autoStartDevices() {
         for (settings in devicesProvider()) {
-            if (settings.isStarted && DjiPeripheralId.toMacAddress(settings.bluetoothPeripheralId) != null) {
+            if (!settings.isStarted || DjiPeripheralId.toMacAddress(settings.bluetoothPeripheralId) == null) {
+                continue
+            }
+            if (checkStartPrerequisite(settings) == DjiStartPrerequisite.READY) {
                 startDevice(settings.id)
+            } else {
+                suspendedDevices += settings.id
             }
         }
     }
@@ -444,13 +449,11 @@ class DjiStreamCoordinator(
     }
 
     private fun startNoPictureTimer(deviceId: UUID) {
-        cancelRestartTimer(deviceId)
-        restartTimers[deviceId] = scheduler.schedule(NO_PICTURE_TIMEOUT_MILLIS) {
-            restartTimers.remove(deviceId)
-            val settings = findSettings(deviceId) ?: return@schedule
+        startTimer(deviceId, NO_PICTURE_TIMEOUT_MILLIS) {
+            val settings = findSettings(deviceId) ?: return@startTimer
             if (checkStartPrerequisite(settings) != DjiStartPrerequisite.READY) {
                 suspendIfAutoRestart(deviceId, settings)
-                return@schedule
+                return@startTimer
             }
             onToast("Failed to start live stream from DJI device ${settings.name}")
             restartIfNeeded(deviceId)
@@ -458,10 +461,16 @@ class DjiStreamCoordinator(
     }
 
     private fun startRestartTimer(deviceId: UUID, delayMillis: Long) {
+        startTimer(deviceId, delayMillis) { restartIfNeeded(deviceId) }
+    }
+
+    private fun startTimer(deviceId: UUID, delayMillis: Long, action: () -> Unit) {
         cancelRestartTimer(deviceId)
         restartTimers[deviceId] = scheduler.schedule(delayMillis) {
             restartTimers.remove(deviceId)
-            restartIfNeeded(deviceId)
+            action()
+            // The expired timer may have been the last active session, with no state change to report it.
+            publishRuntime()
         }
     }
 

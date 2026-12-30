@@ -1,6 +1,7 @@
 package io.github.mesmerize08.nexusirl.settings
 
 import io.github.mesmerize08.nexusirl.core.secrets.InMemorySecretStore
+import io.github.mesmerize08.nexusirl.core.secrets.SecretRef
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.util.UUID
@@ -149,5 +150,41 @@ class SettingsStoreDjiTest {
         // Non-DJI URL handling stays unchanged.
         assertEquals(nonDjiSchemeless, store.current.streams.single().url)
         assertTrue(nonDjiSchemeless in onDisk)
+    }
+
+    @Test
+    fun plainTextBesidePlaceholdersInDjiUrlsIsProtectedAgain() {
+        fun document(url: String) = """{"djiDevices":{"devices":[{"rtmpUrlType":"Custom","customRtmpUrl":"$url"}]}}"""
+        val complete = "rtmp://user:dji-pass-444@live.example:1935/live/dji-key-555"
+        // Imported address, with the placeholders of the one already stored -> what the camera gets.
+        val cases = mapOf(
+            "rtmp://USERlive.example:1935/app/plain-key-666" to "rtmp://user:dji-pass-444@live.example:1935/app/plain-key-666",
+            "rtmp://plain-key-666:x@live.exampleKEY" to "rtmp://plain-key-666:x@live.example/live/dji-key-555",
+            "rtmp://live.exampleKEY/plain-key-666" to "rtmp://live.example/live/dji-key-555/plain-key-666",
+            "live.example/plain-key-666KEY" to "live.example/plain-key-666/live/dji-key-555",
+            "srt://plain-key-666:x@live.exampleKEY" to "srt://plain-key-666:x@live.example/live/dji-key-555",
+            "rtmp://GONElive.example/plain-key-666" to "rtmp://live.example",
+            "rtmp://USERlive.example:1935KEY" to complete,
+        )
+        for ((template, plain) in cases) {
+            val file = File(directory, "mixed-${UUID.randomUUID()}.json")
+            val store = SettingsStore(file, InMemorySecretStore())
+            store.import(document(complete))
+            val (user, key) = SecretRef.findAll(store.current.djiDevices.devices.single().customRtmpUrl).map { it.placeholder }
+            val imported = template.replace("USER", user).replace("KEY", key)
+                .replace("GONE", "{secret:00000000-0000-0000-0000-000000000000}")
+            store.import(document(imported))
+            for (text in listOf(file.readText(), store.exportJson(includeSecrets = false))) {
+                assertFalse("plain-key-666" in text, "$template: $text")
+                assertFalse("dji-pass-444" in text, "$template: $text")
+                assertFalse("dji-key-555" in text, "$template: $text")
+            }
+            val stored = store.current.djiDevices.devices.single().customRtmpUrl
+            assertEquals(plain, store.resolve(stored), template)
+            assertTrue("\"$plain\"" in store.exportJson(includeSecrets = true), template)
+            // Saving again changes nothing.
+            store.update { it.copy(remoteControl = it.remoteControl.copy()) }
+            assertEquals(stored, store.current.djiDevices.devices.single().customRtmpUrl, template)
+        }
     }
 }
