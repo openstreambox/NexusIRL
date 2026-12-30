@@ -72,6 +72,9 @@ class VideoPipelineIngestTest {
     private class CountingSink : MediaSink {
         val frames = AtomicInteger()
 
+        /** Presentation time and arrival of every frame in seconds. */
+        val times = CopyOnWriteArrayList<Pair<Double, Double>>()
+
         override fun setAudioConfig(config: MpegTsAudioConfig, sampleRate: Int) {}
 
         override fun setVideoConfig(config: MpegTsVideoConfig) {}
@@ -79,6 +82,7 @@ class VideoPipelineIngestTest {
         override fun writeAudio(frame: ByteArray, presentationTimeStamp: MediaTime) {}
 
         override fun writeVideo(accessUnit: ByteArray, presentationTimeStamp: MediaTime, decodeTimeStamp: MediaTime?, isSync: Boolean) {
+            times.add(presentationTimeStamp.seconds to System.nanoTime() / 1e9)
             frames.incrementAndGet()
         }
     }
@@ -121,6 +125,16 @@ class VideoPipelineIngestTest {
             }
         }
         return sum / count
+    }
+
+    /** Whether [condition] holds within [timeoutMillis]; returns as soon as it does. */
+    private fun awaitTrue(timeoutMillis: Long, condition: () -> Boolean): Boolean {
+        val deadline = System.nanoTime() + timeoutMillis * 1_000_000
+        while (!condition()) {
+            if (System.nanoTime() >= deadline) return false
+            Thread.sleep(20)
+        }
+        return true
     }
 
     /** Waits up to [timeoutMillis] for a snapshot whose luminance passes [test]; returns the last luminance. */
@@ -288,17 +302,23 @@ class VideoPipelineIngestTest {
             assertTrue("not black without the source: $luminance", luminance < 0.05)
         }
         val rendered = source.lastRenderedPtsNanos
-        val frames = sink.frames.get()
-        Thread.sleep(600)
-        // Reopening the emulated camera after an ingest source can take >600 ms before its
-        // capture-time frames pass the ingest timeline's last PTS.
-        val moreFramesDeadline = System.nanoTime() + 2_000_000_000
-        while (sink.frames.get() <= frames + 5 && System.nanoTime() < moreFramesDeadline) {
-            Thread.sleep(50)
+        val detached = sink.times.size
+        assertTrue("nothing encoded before detaching", detached > 0)
+        if (cameraUsable()) {
+            // The emulated camera holds up rendering while it opens, so the rate counts from its first image.
+            assertTrue("the camera gave no picture: $errors", awaitTrue(5000) { pipeline.snapshot() != null })
         }
+        val running = sink.times.size
+        assertTrue(
+            "not back at a steady rate after detaching: ${sink.times.drop(detached)}",
+            awaitTrue(3000) { sink.times.drop(running).windowed(7).any { it.last().second - it.first().second <= 0.6 } },
+        )
+        // Black, then the camera, continue the output: no pause, no hole and no step back at either change.
+        val steps = sink.times.drop(detached - 1).zipWithNext { (time, arrival), (nextTime, nextArrival) ->
+            nextTime - time to nextArrival - arrival
+        }
+        assertTrue("pause, hole or step back after detaching: $steps", steps.all { it.first > 0 && it.first < 1 && it.second < 1 })
         assertEquals("source still driven after detaching", rendered, source.lastRenderedPtsNanos)
-        // With a usable camera its frames (or black until its first) keep coming as well.
-        assertTrue("no frames encoded after detaching", sink.frames.get() > frames + 5)
         assertFalse("the pipeline closed the source", source.isEnded)
         assertNull("ended", ended.peek())
     }
