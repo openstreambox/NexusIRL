@@ -1,12 +1,26 @@
-// Port of Moblin/View/Settings/Chat/ChatSettingsView.swift @97e26d2 (v1 subset: appearance,
-// maximum age and the bot; filters and text to speech come later).
+// Port of Moblin/View/Settings/Chat/ChatSettingsView.swift @6c649424f (appearance, maximum age,
+// text to speech and the bot; filters and fonts come later).
 package io.github.mesmerize08.nexusirl.ui
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import io.github.mesmerize08.nexusirl.R
+import io.github.mesmerize08.nexusirl.chat.ChatSpeechController
 import io.github.mesmerize08.nexusirl.settings.SettingsChat
 import io.github.mesmerize08.nexusirl.settings.SettingsStore
 import kotlin.math.roundToInt
@@ -16,9 +30,32 @@ import kotlin.math.roundToInt
 fun ChatSettingsScreen(store: SettingsStore, onBack: () -> Unit) {
     val database by store.database.collectAsState()
     val chat = database.chat
+    var showTextToSpeech by remember { mutableStateOf(false) }
+    BackHandler(enabled = showTextToSpeech) { showTextToSpeech = false }
+    if (showTextToSpeech) {
+        ChatTextToSpeechScreen(store, onBack = { showTextToSpeech = false })
+        return
+    }
     fun update(transform: (SettingsChat) -> SettingsChat) = store.update { it.copy(chat = transform(it.chat)) }
     Page(title = stringResource(R.string.chat), onBack = onBack) {
         SwitchRow(stringResource(R.string.enabled), chat.enabled) { on -> update { it.copy(enabled = on) } }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(stringResource(R.string.text_to_speech), modifier = Modifier.weight(1f))
+            TextButton(onClick = { showTextToSpeech = true }) { Text(stringResource(R.string.tts_settings)) }
+            Switch(
+                checked = chat.textToSpeechEnabled,
+                onCheckedChange = { on ->
+                    update { it.copy(textToSpeechEnabled = on) }
+                    if (!on) {
+                        ChatSpeechController.clearQueue()
+                    }
+                },
+            )
+        }
         SliderRow(stringResource(R.string.font_size), chat.fontSize, 10f..40f, "${chat.fontSize.roundToInt()}") { size ->
             update { it.copy(fontSize = size.roundToInt().toFloat()) }
         }

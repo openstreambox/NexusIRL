@@ -314,6 +314,7 @@ class TwitchEventSub(
         color: RgbColor,
         kind: ChatHighlightKind = ChatHighlightKind.OTHER,
         userColor: RgbColor? = null,
+        isFromOtherChannel: Boolean = false,
     ) = ChatPost(
         platform = ChatPlatform.TWITCH,
         messageId = null,
@@ -328,6 +329,7 @@ class TwitchEventSub(
         isModerator = false,
         bits = null,
         highlight = ChatHighlight(kind, title, barColor = color),
+        isFromOtherChannel = isFromOtherChannel,
     )
 
     private fun alert(
@@ -529,7 +531,7 @@ class TwitchEventSub(
         fun chatAlert(type: TwitchAlertType, user: String, text: String, title: String, color: RgbColor, streak: Int? = null) {
             val textSegments = makeChatPostTextSegments(text)
             val segments = textSegments + fragmentSegments(event, startId = textSegments.size)
-            val post = post(user, segments, title, color, userColor = userColor)
+            val post = post(user, segments, title, color, userColor = userColor, isFromOtherChannel = sharedChat)
             listener.onTwitchAlert(TwitchAlert(type, user, withMessage(text, event), null, post, streak, sharedChat))
         }
 

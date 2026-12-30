@@ -33,6 +33,7 @@ import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import io.github.mesmerize08.nexusirl.R
+import io.github.mesmerize08.nexusirl.chat.ChatSpeechController
 import io.github.mesmerize08.nexusirl.settings.QuickButtonType
 import io.github.mesmerize08.nexusirl.settings.SettingsQuickButton
 import io.github.mesmerize08.nexusirl.settings.SettingsStore
@@ -63,6 +64,8 @@ val SUPPORTED_QUICK_BUTTONS = setOf(
     QuickButtonType.PORTRAIT,
     QuickButtonType.OBS,
     QuickButtonType.CONNECTION_PRIORITIES,
+    QuickButtonType.PAUSE_TTS,
+    QuickButtonType.SKIP_CURRENT_TTS,
 )
 
 /** Enabled quick buttons in their configured order (upstream pages are shown one after another). */
@@ -98,6 +101,7 @@ fun QuickButtonBar(
                 QuickButtonType.RECORD -> recording != null
                 QuickButtonType.SNAPSHOT, QuickButtonType.WIDGETS, QuickButtonType.LUTS, QuickButtonType.MIC,
                 QuickButtonType.BITRATE, QuickButtonType.OBS, QuickButtonType.CONNECTION_PRIORITIES,
+                QuickButtonType.SKIP_CURRENT_TTS,
                 -> false
                 QuickButtonType.PORTRAIT -> database.portrait
                 else -> button.isOn
@@ -142,6 +146,7 @@ fun QuickButtonBar(
                         QuickButtonType.OBS -> onObs()
                         // Upstream opens the current stream's connection priorities panel.
                         QuickButtonType.CONNECTION_PRIORITIES -> onConnectionPriorities()
+                        QuickButtonType.SKIP_CURRENT_TTS -> ChatSpeechController.skipCurrentMessage()
                         QuickButtonType.TORCH -> StreamController.setQuickButton(context, button.type, !camera.torch)
                         else -> StreamController.setQuickButton(context, button.type, !button.isOn)
                     }

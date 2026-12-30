@@ -1,5 +1,6 @@
-// Port of Moblin/Various/Settings/SettingsChat.swift `SettingsChat` and SettingsScene.swift
-// `SettingsWidgetChat` @97e26d2 (v1 subsets). Keys and defaults match upstream.
+// Port of Moblin/Various/Settings/SettingsChat.swift `SettingsChat` (@6c649424f for text to
+// speech, @97e26d2 for appearance/bot) and SettingsScene.swift `SettingsWidgetChat` @97e26d2.
+// Keys and defaults match upstream.
 @file:OptIn(ExperimentalSerializationApi::class)
 
 package io.github.mesmerize08.nexusirl.settings
@@ -41,6 +42,23 @@ data class SettingsChat(
     val botCommandPermissions: SettingsChatBotPermissions = SettingsChatBotPermissions(),
     val aliases: List<SettingsChatBotAlias> = emptyList(),
     val botCommandSnapshot: SettingsChatBotCommandSnapshot = SettingsChatBotCommandSnapshot(),
+    val textToSpeechEnabled: Boolean = false,
+    val textToSpeechDefaultLanguage: String? = null,
+    val textToSpeechDetectLanguagePerMessage: Boolean = false,
+    val textToSpeechSayUsername: Boolean = true,
+    val textToSpeechSayEmotes: Boolean = false,
+    val textToSpeechRate: SFloat = 0.4f,
+    val textToSpeechSayVolume: SFloat = 0.6f,
+    val textToSpeechLanguageVoices: Map<String, SettingsVoice> = emptyMap(),
+    val textToSpeechSubscribersOnly: Boolean = false,
+    val textToSpeechSharedChat: Boolean = true,
+    val textToSpeechFilter: Boolean = true,
+    val textToSpeechFilterMentions: Boolean = true,
+    val textToSpeechFilterMentionsOnlyAtStart: Boolean = false,
+    val textToSpeechBluetoothSpeakerOnly: Boolean = false,
+    val textToSpeechPauseBetweenMessages: SDouble = 1.0,
+    val ttsMonster: SettingsTtsMonster = SettingsTtsMonster(),
+    val elevenLabs: SettingsElevenLabs = SettingsElevenLabs(),
     @Transient override var extra: JsonObject = JsonObject(emptyMap()),
 ) : SwiftPreserving {
     object Serializer : SwiftPreservingSerializer<SettingsChat>(generatedSerializer())

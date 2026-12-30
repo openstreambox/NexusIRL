@@ -209,4 +209,31 @@ class YouTubeLiveChatTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun preConnectMessagesAreMarkedNotLive() {
+        val connectedAtMillis = 1_700_000_100_000L
+        val oldTimestampUsec = (connectedAtMillis - 10_000L) * 1_000L
+        val freshTimestampUsec = (connectedAtMillis + 5_000L) * 1_000L
+        val data = getLiveChat(
+            listOf(
+                action(
+                    """"liveChatTextMessageRenderer": {"authorName": {"simpleText": "Old"}, "timestampUsec": "$oldTimestampUsec", "message": {"runs": [{"text": "before connect"}]}}""",
+                ),
+                action(
+                    """"liveChatTextMessageRenderer": {"authorName": {"simpleText": "New"}, "timestampUsec": "$freshTimestampUsec", "message": {"runs": [{"text": "after connect"}]}}""",
+                ),
+            ),
+        )
+        val posts = mutableListOf<ChatPost>()
+        YouTubeLiveChat(
+            "video",
+            object : ChatListener {
+                override fun onPost(post: ChatPost) {
+                    posts += post
+                }
+            },
+        ).handleGetLiveChat(data, connectedAtMillis)
+        assertEquals(listOf(false, true), posts.map { it.live })
+    }
 }

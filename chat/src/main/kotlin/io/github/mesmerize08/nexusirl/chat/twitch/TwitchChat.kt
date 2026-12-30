@@ -135,6 +135,7 @@ class TwitchChat(
                 isModerator = isPrivate && message.moderator,
                 bits = message.bits,
                 highlight = highlight,
+                isFromOtherChannel = message.sourceRoomId != null && message.roomId != null && message.sourceRoomId != message.roomId,
             ),
         )
     }
