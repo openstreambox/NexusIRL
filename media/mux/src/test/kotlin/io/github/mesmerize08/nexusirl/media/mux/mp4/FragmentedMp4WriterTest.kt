@@ -1394,19 +1394,27 @@ class FragmentedMp4WriterTest {
     }
 
     /** Writes numbered pictures and sound in the order given and checks what is in the file against it. */
-    private inner class HeldCut(private val file: File, maxPendingBytes: Long = FragmentedMp4Writer.DEFAULT_MAX_PENDING_FRAGMENT_BYTES) :
-        AutoCloseable {
+    private inner class HeldCut(
+        private val file: File,
+        maxPendingBytes: Long = FragmentedMp4Writer.DEFAULT_MAX_PENDING_FRAGMENT_BYTES,
+        private val codec: Mp4VideoCodec = Mp4VideoCodec.AVC,
+    ) : AutoCloseable {
         private val channel = openChannel(file)
         private val picturesUs = ArrayList<Long>()
         private val soundUs = ArrayList<Long>()
         val writer = FragmentedMp4Writer(channel, syncOnFlush = false, maxPendingFragmentBytes = maxPendingBytes)
-        private val video = writer.addVideoTrack(
-            Mp4VideoCodec.AVC,
-            640,
-            360,
-            listOf(byteArrayOf(0x67, 0x42, 0x10, 0x1F)),
-            listOf(byteArrayOf(0x68, 0x42)),
-        )
+        private val video = if (codec == Mp4VideoCodec.AVC) {
+            writer.addVideoTrack(codec, 640, 360, listOf(byteArrayOf(0x67, 0x42, 0x10, 0x1F)), listOf(byteArrayOf(0x68, 0x42)))
+        } else {
+            writer.addVideoTrack(
+                codec,
+                640,
+                360,
+                listOf(byteArrayOf(0x42, 0x01) + ByteArray(20) { 1 }),
+                listOf(byteArrayOf(0x44, 0x01, 1)),
+                listOf(byteArrayOf(0x40, 0x01, 1)),
+            )
+        }
         private val audio = writer.addAudioTrack(48_000, 2, aacConfig)
 
         init {
@@ -1416,8 +1424,12 @@ class FragmentedMp4WriterTest {
         private fun number(id: Int) = byteArrayOf((id / 100 + 1).toByte(), (id % 100 + 1).toByte())
 
         fun picture(millis: Int, key: Boolean = false, bytes: Int = 10) {
-            val header = byteArrayOf(0, 0, 0, 1, if (key) 0x65 else 0x41)
-            val data = header + ByteArray(bytes) { 0x55 } + number(picturesUs.size)
+            val type = when {
+                codec == Mp4VideoCodec.AVC -> byteArrayOf(if (key) 0x65 else 0x41)
+                // CRA: pictures after it may be shown before it.
+                else -> byteArrayOf(if (key) 0x2A else 0x02, 0x01)
+            }
+            val data = byteArrayOf(0, 0, 0, 1) + type + ByteArray(bytes) { 0x55 } + number(picturesUs.size)
             writer.writeSample(video, data, millis * 1_000L, key)
             picturesUs.add(millis * 1_000L)
         }
@@ -1487,6 +1499,65 @@ class FragmentedMp4WriterTest {
     }
 
     @Test
+    fun pictureShownBeforeTheHevcKeyFrameInFrontOfItIsNotDecodedTooLate(@TempDir dir: File) {
+        // Once as the first picture that is shown after a later one, once with B-frames from the start.
+        val inOrder = (0..960 step 40).toList()
+        val reordered = listOf(0) + (40..960 step 80).flatMap { listOf(it + 40, it) }
+        for ((name, before) in listOf("in_order" to inOrder, "reordered" to reordered)) {
+            HeldCut(File(dir, "$name.mp4"), codec = Mp4VideoCodec.HEVC).use { recording ->
+                for (millis in before) {
+                    recording.soundUntil(millis)
+                    recording.picture(millis, key = millis == 0)
+                }
+                recording.soundUntil(1_400)
+                recording.picture(1_400, key = true)
+                for (millis in listOf(1_000, 1_480, 1_440, 1_560, 1_520)) {
+                    recording.soundUntil(millis)
+                    recording.picture(millis)
+                }
+                recording.writer.stop()
+                val pictures = recording.assertTruthful()
+                assertEquals(2, recording.writer.flushedFragments, name)
+                assertEquals(
+                    before.size,
+                    pictures.indexOfFirst {
+                        it.fragment == 1
+                    },
+                    "$name: the fragment does not start with the keyframe",
+                )
+            }
+        }
+    }
+
+    @Test
+    fun h264KeyFrameEndsTheFragmentAtOnce(@TempDir dir: File) {
+        HeldCut(File(dir, "h264.mp4")).use { recording ->
+            for (millis in 0..960 step 40) {
+                recording.picture(millis, key = millis == 0)
+            }
+            recording.picture(1_000, key = true)
+            assertEquals(1, recording.writer.flushedFragments)
+        }
+    }
+
+    @Test
+    fun hevcKeyFramesWithoutBFramesLeaveNoHoleBetweenTheFragments(@TempDir dir: File) {
+        HeldCut(File(dir, "hevc_in_order.mp4"), codec = Mp4VideoCodec.HEVC).use { recording ->
+            for (millis in (0..2_960 step 40) + listOf(3_400, 3_440, 4_000, 4_400, 4_440, 5_000, 5_040)) {
+                recording.soundUntil(millis)
+                recording.picture(millis, key = millis % 1_000 == 0)
+            }
+            recording.writer.stop()
+            val pictures = recording.assertTruthful()
+            assertEquals(6, recording.writer.flushedFragments)
+            for ((picture, next) in pictures.zipWithNext()) {
+                assertEquals(picture.pts, picture.dts)
+                assertEquals(next.pts - picture.pts, picture.duration, "Hole after $picture")
+            }
+        }
+    }
+
+    @Test
     fun cutsWithoutBFramesLeaveNoHoleBetweenTheFragments(@TempDir dir: File) {
         HeldCut(File(dir, "in_order.mp4")).use { recording ->
             // Even pictures, then a camera that leaves some out, also around the cuts.
@@ -1507,25 +1578,33 @@ class FragmentedMp4WriterTest {
 
     @Test
     fun aHeldCutPutsAtMostOneMorePictureAtRisk(@TempDir dir: File) {
-        val file = File(dir, "at_risk.mp4")
-        HeldCut(file).use { recording ->
-            for (millis in 0..6_000 step 40) {
-                recording.soundUntil(millis)
-                recording.picture(millis, key = millis == 0)
-                // What a crash would leave now.
-                val writtenUntil = recording.samples().lastOrNull()?.let { (it.pts + it.duration) / 90L } ?: 0L
-                assertTrue(millis - writtenUntil <= 1_000L, "At $millis ms the file ends at $writtenUntil ms")
+        for (codec in Mp4VideoCodec.entries) {
+            HeldCut(File(dir, "at_risk_$codec.mp4"), codec = codec).use { recording ->
+                for (millis in 0..6_000 step 40) {
+                    recording.soundUntil(millis)
+                    recording.picture(millis, key = millis == 0 || codec == Mp4VideoCodec.HEVC && millis % 1_000 == 0)
+                    // What a crash would leave now.
+                    val writtenUntil = recording.samples().lastOrNull()?.let { (it.pts + it.duration) / 90L } ?: 0L
+                    assertTrue(millis - writtenUntil <= 1_000L, "$codec: at $millis ms the file ends at $writtenUntil ms")
+                }
             }
         }
     }
 
     @Test
     fun everythingIsWrittenOnceWhateverComesWhileACutIsHeld(@TempDir dir: File) {
-        fun check(name: String, maxPendingBytes: Long = FragmentedMp4Writer.DEFAULT_MAX_PENDING_FRAGMENT_BYTES, then: HeldCut.() -> Unit) {
-            HeldCut(File(dir, "$name.mp4"), maxPendingBytes).use { recording ->
+        // The cut is held at an ordinary picture, or at a keyframe with HEVC.
+        fun check(
+            name: String,
+            maxPendingBytes: Long = FragmentedMp4Writer.DEFAULT_MAX_PENDING_FRAGMENT_BYTES,
+            atHevcKeyFrame: Boolean = false,
+            then: HeldCut.() -> Unit,
+        ) {
+            val codec = if (atHevcKeyFrame) Mp4VideoCodec.HEVC else Mp4VideoCodec.AVC
+            HeldCut(File(dir, "$name.mp4"), maxPendingBytes, codec).use { recording ->
                 for (millis in 0..1_000 step 40) {
                     recording.soundUntil(millis)
-                    recording.picture(millis, key = millis == 0)
+                    recording.picture(millis, key = millis == 0 || atHevcKeyFrame && millis == 1_000)
                 }
                 assertEquals(0, recording.writer.flushedFragments, "$name: the cut is not held")
                 recording.then()
@@ -1562,20 +1641,47 @@ class FragmentedMp4WriterTest {
             picture(1_200)
             picture(1_160)
         }
+        check("hevc stop", atHevcKeyFrame = true) {}
+        check("hevc picture", atHevcKeyFrame = true) {
+            picture(1_040)
+            assertEquals(1, writer.flushedFragments)
+        }
+        check("hevc two keyframes", atHevcKeyFrame = true) {
+            picture(1_040, key = true)
+            assertEquals(1, writer.flushedFragments)
+            soundUntil(2_000)
+            picture(2_000, key = true)
+            picture(2_040, key = true)
+            assertEquals(2, writer.flushedFragments)
+        }
+        check("hevc stalled video", atHevcKeyFrame = true) {
+            soundUntil(5_000)
+            assertTrue(writer.flushedFragments >= 3, "${writer.flushedFragments} fragments")
+            picture(5_000, key = true)
+            picture(5_040)
+        }
+        check("hevc sound over the limit", maxPendingBytes = 4_000L, atHevcKeyFrame = true) {
+            soundUntil(1_200, bytes = 320)
+            assertEquals(1, writer.flushedFragments)
+            picture(1_200)
+            picture(1_160)
+        }
     }
 
     @Test
     fun aPictureTooBigToHoldTheCutForDoesNotEndTheRecording(@TempDir dir: File) {
-        HeldCut(File(dir, "big_picture.mp4"), maxPendingBytes = 4_000L).use { recording ->
-            for (millis in 0..960 step 40) {
-                recording.soundUntil(millis)
-                recording.picture(millis, key = millis == 0)
+        for (codec in Mp4VideoCodec.entries) {
+            HeldCut(File(dir, "big_picture_$codec.mp4"), maxPendingBytes = 4_000L, codec = codec).use { recording ->
+                for (millis in 0..960 step 40) {
+                    recording.soundUntil(millis)
+                    recording.picture(millis, key = millis == 0)
+                }
+                recording.picture(1_000, key = codec == Mp4VideoCodec.HEVC, bytes = 3_500)
+                assertEquals(1, recording.writer.flushedFragments)
+                recording.picture(1_040)
+                recording.writer.stop()
+                recording.assertTruthful()
             }
-            recording.picture(1_000, bytes = 3_500)
-            assertEquals(1, recording.writer.flushedFragments)
-            recording.picture(1_040)
-            recording.writer.stop()
-            recording.assertTruthful()
         }
     }
 

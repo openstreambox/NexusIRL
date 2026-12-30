@@ -171,8 +171,8 @@ class FragmentedMp4Writer(
         val payload = Mp4BoxWriter.annexBToMp4Sample(data, track.codec)
         var holdCut = false
 
-        if (cutHeld && !isKeyFrame) {
-            // A picture shown after B-frames is followed directly by one of them.
+        if (cutHeld && (!isKeyFrame || pendingVideo.last().isKeyFrame)) {
+            // A picture shown after B-frames is followed directly by one of them, a keyframe too.
             val heldUs = pendingVideo.last().presentationUs
             cutHeldFragment(nextVideoStartUs = if (presentationUs > heldUs) heldUs else null)
         }
@@ -188,7 +188,13 @@ class FragmentedMp4Writer(
         } else if (isKeyFrame) {
             val fragmentStartUs = pendingVideo.minOf { it.presentationUs }
             if (!pendingVideo[0].isKeyFrame || presentationUs - fragmentStartUs >= minKeyframeCutUs) {
-                flushFragment(cutUs = presentationUs, nextVideoStartUs = presentationUs)
+                // With HEVC the pictures after a keyframe may be shown before it. An H.264 one is the earliest.
+                val mayNotBeEarliest = track.codec == Mp4VideoCodec.HEVC
+                if (mayNotBeEarliest && !exceedsPendingBytes(payload.size.toLong())) {
+                    holdCut = true
+                } else {
+                    flushFragment(cutUs = presentationUs, nextVideoStartUs = if (mayNotBeEarliest) null else presentationUs)
+                }
             }
         } else if (isDueWithoutKeyFrame(presentationUs)) {
             // With reordered frames the smallest timestamp of the next fragment is not known yet. Without
@@ -214,8 +220,8 @@ class FragmentedMp4Writer(
     /**
      * Writes everything before the last picture, which was due to start a new fragment but waited for
      * the one after it. [nextVideoStartUs] is null if the last picture may not be the earliest of the
-     * new fragment. Whatever else writes the buffer meanwhile (stop, a keyframe, sound without
-     * pictures) simply takes the waiting picture along.
+     * new fragment. Whatever else writes the buffer meanwhile (stop, a keyframe after an ordinary
+     * picture, sound without pictures) simply takes the waiting picture along.
      */
     @Throws(IOException::class)
     private fun cutHeldFragment(nextVideoStartUs: Long?) {

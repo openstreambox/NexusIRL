@@ -16,8 +16,9 @@ import org.junit.runner.RunWith
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * A recording is cut at every keyframe, and the new part starts at the time of that keyframe. So no
- * picture that comes after a keyframe may be shown before it. H.265 would allow that.
+ * A recording is cut at every keyframe. With H.264 the new part starts at the time of that keyframe,
+ * so no picture that comes after it may be shown before it. With H.265 such pictures are allowed and
+ * Android's software encoder makes them. A recording expects them directly after the keyframe.
  */
 @RunWith(AndroidJUnit4::class)
 class EncoderFrameOrderTest {
@@ -41,7 +42,7 @@ class EncoderFrameOrderTest {
     fun h264ShowsNothingBeforeAnEarlierKeyFrame() = check(IngestVideoCodec.H264)
 
     @Test
-    fun hevcShowsNothingBeforeAnEarlierKeyFrame() = check(IngestVideoCodec.H265)
+    fun hevcShowsEarlierPicturesOnlyDirectlyAfterTheKeyFrame() = check(IngestVideoCodec.H265)
 
     private fun check(codec: IngestVideoCodec) {
         assumeTrue(TestEncoder.has(codec))
@@ -77,10 +78,15 @@ class EncoderFrameOrderTest {
         Log.i("EncoderFrameOrder", "$codec: ${pictures.size} pictures, $keyFrames keyframes, $reordered B-frames")
         assertTrue("only $keyFrames keyframes in ${pictures.size} pictures", keyFrames >= 5)
         var keyFrameUs = Long.MIN_VALUE
+        var earlierAllowed = false
         for (picture in pictures) {
-            assertTrue("$codec: $picture is shown before the keyframe at $keyFrameUs", picture.timeUs >= keyFrameUs)
             if (picture.isKeyFrame) {
                 keyFrameUs = picture.timeUs
+                earlierAllowed = codec == IngestVideoCodec.H265
+            } else if (picture.timeUs >= keyFrameUs) {
+                earlierAllowed = false
+            } else {
+                assertTrue("$codec: $picture is shown before the keyframe at $keyFrameUs", earlierAllowed)
             }
         }
     }
