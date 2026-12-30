@@ -159,6 +159,8 @@ class StreamConfigTest {
         assertFalse(defaultConfig.video.adaptiveResolution)
         assertEquals(1.0, defaultConfig.video.adaptiveResolutionThresholdsFactor)
         assertTrue(defaultConfig.rtmpAdaptiveBitrateEnabled)
+        // Settings stored before the switch existed.
+        assertTrue(StreamConfig.from(stream("""{"rtmp":{}}"""), "rtmp://h/app/k").rtmpAdaptiveBitrateEnabled)
 
         val enabled = StreamConfig.from(
             stream(

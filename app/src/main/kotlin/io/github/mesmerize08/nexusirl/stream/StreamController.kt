@@ -20,6 +20,7 @@ import io.github.mesmerize08.nexusirl.media.pipeline.CameraInfo
 import io.github.mesmerize08.nexusirl.media.pipeline.CameraSource
 import io.github.mesmerize08.nexusirl.media.pipeline.EffectSettings
 import io.github.mesmerize08.nexusirl.media.pipeline.EncoderCapabilities
+import io.github.mesmerize08.nexusirl.media.pipeline.EncoderCleanup
 import io.github.mesmerize08.nexusirl.media.pipeline.Mp4Recorder
 import io.github.mesmerize08.nexusirl.media.pipeline.SceneSwitchTransitionKind
 import io.github.mesmerize08.nexusirl.media.pipeline.TorchStrength
@@ -567,10 +568,11 @@ object StreamController {
 
     /**
      * Whether [canvas] needs a new pipeline while queued work (a stop, a recording being finished)
-     * still uses the current one: replacing it then would stop it under that work.
+     * still uses the current one: replacing it then would stop it under that work. Also while an
+     * encoder that hung is still to be released, as no new one starts before that.
      */
-    private fun pipelineBusy(canvas: VideoEncoderSettings): Boolean =
-        pipeline != null && !pipelineMatches(canvas) && captureControl.pending > 0
+    private fun pipelineBusy(canvas: VideoEncoderSettings): Boolean = EncoderCleanup.shared.pending ||
+        (pipeline != null && !pipelineMatches(canvas) && captureControl.pending > 0)
 
     private const val STILL_STOPPING = "Still finishing the last stream or recording; try again in a moment"
 

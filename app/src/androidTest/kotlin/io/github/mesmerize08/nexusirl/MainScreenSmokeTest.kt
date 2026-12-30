@@ -2,7 +2,12 @@ package io.github.mesmerize08.nexusirl
 
 import android.Manifest
 import android.os.Build
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.SemanticsNodeInteraction
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -10,6 +15,7 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.RuleChain
@@ -95,6 +101,35 @@ class MainScreenSmokeTest {
         // The summary shows the server, never the key.
         compose.onNodeWithText("rtmp://127.0.0.1:1935", substring = true).assertExists()
         compose.onNodeWithText("ci-secret-key", substring = true).assertDoesNotExist()
+    }
+
+    /** On for a new stream; once the streamer switched it off it is still off after saving. */
+    @Test
+    fun rtmpAdaptiveBitrateCanBeSwitchedOff() {
+        waitForMainScreen()
+        compose.onNodeWithText("Streams").performScrollTo().performClick()
+        compose.onNodeWithText("Add stream").performClick()
+        compose.onNodeWithText("Name").performTextInput("RTMP test")
+        compose.onNodeWithText("Stream URL").performTextInput("rtmp://127.0.0.1:1935/live/key")
+        compose.onNodeWithText("Adaptive bitrate").performScrollTo()
+        beside("Adaptive bitrate", isToggleable()).assertIsOn().performClick()
+        beside("Adaptive bitrate", isToggleable()).assertIsOff()
+        compose.onNodeWithText("Save").performClick()
+        compose.waitForIdle()
+
+        compose.onNodeWithText("RTMP test").performScrollTo()
+        beside("RTMP test", hasText("Edit")).performClick()
+        compose.onNodeWithText("Adaptive bitrate").performScrollTo()
+        beside("Adaptive bitrate", isToggleable()).assertIsOff()
+    }
+
+    /** The node in the same row as [label]: a row does not link its parts for accessibility services. */
+    private fun beside(label: String, matcher: SemanticsMatcher): SemanticsNodeInteraction {
+        val row = compose.onNodeWithText(label).fetchSemanticsNode().boundsInRoot.center.y
+        val nodes = compose.onAllNodes(matcher)
+        val index = nodes.fetchSemanticsNodes().indexOfFirst { row in it.boundsInRoot.top..it.boundsInRoot.bottom }
+        assertTrue("nothing beside $label", index >= 0)
+        return nodes[index]
     }
 
     private companion object {

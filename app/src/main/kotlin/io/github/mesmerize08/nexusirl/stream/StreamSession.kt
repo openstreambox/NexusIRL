@@ -124,7 +124,7 @@ class StreamSession(
 
     /** What is attached to the encoders for the current destination (its key frame gate). */
     private var attached: MediaSink? = null
-    private var keyFrameRetry: Cancellable? = null
+    private val keyFrameRetry = KeyFrameRetry(executor) { encoder?.requestKeyFrame() }
     private var generation = 0
     private var reconnectTimer: Cancellable? = null
     private var stopped = false
@@ -250,7 +250,9 @@ class StreamSession(
         done.await(3, TimeUnit.SECONDS)
         powerManager.removeThermalStatusListener(thermalListener)
         audio.remove(fanOut)
-        encoder?.stop()
+        if (encoder?.stop() == false) {
+            log.line("The video encoder is still being released")
+        }
         encoder = null
         executor.shutdown()
         // Retry messages no longer apply once the user ended the stream.
@@ -292,8 +294,7 @@ class StreamSession(
     }
 
     private fun stopDestination() {
-        keyFrameRetry?.cancel()
-        keyFrameRetry = null
+        keyFrameRetry.stop()
         attached?.let { fanOut.remove(it) }
         attached = null
         destination?.stop()
@@ -306,22 +307,12 @@ class StreamSession(
             return
         }
         // Like processor.startEncoding(stream): attach, replay formats, and start on a key frame.
-        // Video waits for a key frame, and one is asked for until it arrives: an encoder may
-        // ignore a request made just after its own first key frame (seen on Qualcomm), which
-        // left viewers without a picture until the next periodic one, seconds later.
+        // Video waits for a key frame, and one is asked for until it arrives.
         destination?.let { current ->
             val gate = KeyFrameGate(ByteCountingSink(current, sentBytes))
             attached = gate
             fanOut.add(gate)
-            encoder?.requestKeyFrame()
-            keyFrameRetry = executor.scheduleRepeating(KEY_FRAME_RETRY_NANOS) {
-                if (gate.started) {
-                    keyFrameRetry?.cancel()
-                    keyFrameRetry = null
-                } else {
-                    encoder?.requestKeyFrame()
-                }
-            }
+            keyFrameRetry.start(gate)
         }
         liveSince = clock.nanoTime()
         update(status.copy(state = StreamState.LIVE, detail = if (encoder == null) status.detail else ""))
@@ -349,7 +340,12 @@ class StreamSession(
 
     private fun startSrt(eventGeneration: Int): Destination {
         val stream = SrtStream(
-            SrtStreamConfig(url = url, latency = config.srtLatency, connectionPriorities = connectionPriorities),
+            SrtStreamConfig(
+                url = url,
+                latency = config.srtLatency,
+                connectionPriorities = connectionPriorities,
+                adaptiveResolution = config.video.adaptiveResolution,
+            ),
             DatagramUdpLinkFactory(),
             executor,
             clock,
@@ -516,6 +512,7 @@ class StreamSession(
     private inner class ExtraRtmpDestination(private val destination: RtmpDestination) {
         private var stream: RtmpStream? = null
         private var attached: MediaSink? = null
+        private val keyFrameRetry = KeyFrameRetry(executor) { encoder?.requestKeyFrame() }
         private var retry: Cancellable? = null
         private var connection = 0
 
@@ -571,7 +568,7 @@ class StreamSession(
             val gate = KeyFrameGate(ByteCountingSink(sink, extraBytes))
             attached = gate
             fanOut.add(gate)
-            encoder?.requestKeyFrame()
+            keyFrameRetry.start(gate)
             log.line("Multi stream ${destination.name} live")
             onMessage("\uD83C\uDF89 You are LIVE at multi stream ${destination.name} \uD83C\uDF89")
         }
@@ -590,6 +587,7 @@ class StreamSession(
         }
 
         private fun disconnect() {
+            keyFrameRetry.stop()
             attached?.let { fanOut.remove(it) }
             attached = null
             stream?.disconnect()
@@ -680,8 +678,6 @@ class StreamSession(
 
     private companion object {
         val REDACTOR = Redactor()
-
-        const val KEY_FRAME_RETRY_NANOS = 250_000_000L
 
         /** Upstream: "Attempting again in 5 seconds." */
         const val RECONNECT_DELAY_NANOS = 5_000_000_000L
