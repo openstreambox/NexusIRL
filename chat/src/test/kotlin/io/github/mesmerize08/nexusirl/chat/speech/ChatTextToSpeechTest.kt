@@ -26,6 +26,7 @@ class ChatTextToSpeechTest {
         val languageCode: String,
         val rate: Float,
         val volume: Float,
+        val bluetoothOnly: Boolean = false,
     )
 
     private class FakeSpeaker(
@@ -44,8 +45,16 @@ class ChatTextToSpeechTest {
 
         override fun availableVoices(): List<DeviceSpeechVoice> = voices
 
-        override fun speak(text: String, voiceId: String?, languageCode: String, rate: Float, volume: Float, onFinished: () -> Unit) {
-            spoken += SpokenUtterance(text, voiceId, languageCode, rate, volume)
+        override fun speak(
+            text: String,
+            voiceId: String,
+            languageCode: String,
+            rate: Float,
+            volume: Float,
+            bluetoothOnly: Boolean,
+            onFinished: () -> Unit,
+        ) {
+            spoken += SpokenUtterance(text, voiceId, languageCode, rate, volume, bluetoothOnly)
             currentFinish = onFinished
         }
 
@@ -579,6 +588,31 @@ class ChatTextToSpeechTest {
         speaker.finishCurrent()
         scheduler.advanceMillis(1_000)
         assertEquals(listOf("while on bt"), speaker.spoken.map { it.text })
+    }
+
+    @Test
+    fun bluetoothOnlyAppliesToChatButNotToSamplesAndStopsAMessageStartedWithoutIt() {
+        val speaker = FakeSpeaker()
+        val scheduler = FakeScheduler()
+        val tts = ChatTextToSpeech(speaker, scheduler, clockNanos = { scheduler.nowNanos }, defaultSystemLanguage = { "en" })
+        tts.setSayUsername(false)
+        tts.setPauseBetweenMessages(0.5)
+
+        tts.say("m1", "A", "u1", "before", isRedemption = false)
+        tts.setBluetoothSpeakerOnly(true)
+        assertEquals(1, speaker.stopCount)
+        tts.say("m2", "B", "u2", "after", isRedemption = false)
+        scheduler.advanceMillis(500)
+        // Setting it again must not disturb the message that already follows it.
+        tts.setBluetoothSpeakerOnly(true)
+        assertEquals(1, speaker.stopCount)
+        speaker.finishCurrent()
+        tts.sayVoicePreview("en", "en-us-local", 0.4f, 0.6f, "sample")
+        scheduler.advanceMillis(500)
+        assertEquals(
+            listOf("before" to false, "after" to true, "sample" to false),
+            speaker.spoken.map { it.text to it.bluetoothOnly },
+        )
     }
 
     @Test

@@ -15,11 +15,14 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.mesmerize08.nexusirl.chat.AndroidLanguageDetector
 import io.github.mesmerize08.nexusirl.chat.AndroidSpeechSpeaker
+import io.github.mesmerize08.nexusirl.chat.AndroidSpeechTrack
 import io.github.mesmerize08.nexusirl.chat.ChatController
 import io.github.mesmerize08.nexusirl.chat.ChatPlatform
 import io.github.mesmerize08.nexusirl.chat.ChatPost
 import io.github.mesmerize08.nexusirl.chat.ChatSpeechController
+import io.github.mesmerize08.nexusirl.chat.EngineSpeech
 import io.github.mesmerize08.nexusirl.chat.SpeechEngineStatus
+import io.github.mesmerize08.nexusirl.chat.SpeechTrack
 import io.github.mesmerize08.nexusirl.chat.UtteranceOutcome
 import io.github.mesmerize08.nexusirl.chat.makeChatPostTextSegments
 import io.github.mesmerize08.nexusirl.chat.speech.DeviceSpeechVoice
@@ -43,6 +46,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
 /**
@@ -105,6 +109,7 @@ class ChatTextToSpeechInstrumentedTest {
                     languageCode = offlineVoice.languageCode,
                     rate = 0.5f,
                     volume = 0.6f,
+                    bluetoothOnly = false,
                     onFinished = { speakLatch.countDown() },
                 )
                 assertTrue("Real TTS utterance timed out", speakLatch.await(10, TimeUnit.SECONDS))
@@ -115,6 +120,51 @@ class ChatTextToSpeechInstrumentedTest {
             val detector = AndroidLanguageDetector(context)
             detector.probe()
             android.util.Log.i("ChatTtsTest", "Android TextClassifier language detection available=${detector.available.value}")
+        } finally {
+            speaker.shutdown()
+        }
+    }
+
+    /** The emulator has no Bluetooth output, so a real track must stay silent; with a confirmed route it plays to the end. */
+    @Test
+    fun bluetoothOnlySpeechNeedsAConfirmedRouteForTheWholeMessage() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val audioDir = EngineSpeech.audioDir(context.cacheDir)
+        val initLatch = CountDownLatch(1)
+        val outcomes = LinkedBlockingQueue<UtteranceOutcome>()
+        val tracks = CopyOnWriteArrayList<CountingTrack>()
+        var route: (CountingTrack) -> Boolean = { it.real.isOnBluetooth() }
+        val speaker = AndroidSpeechSpeaker(
+            context = context,
+            onReady = {},
+            onStatusChanged = { status, _ -> if (status == SpeechEngineStatus.READY) initLatch.countDown() },
+            onAudioOutputChanged = {},
+            onUtteranceOutcome = { outcomes += it },
+            openTrack = { format, volume ->
+                CountingTrack(AndroidSpeechTrack(format, volume, AndroidSpeechSpeaker.AUDIO_ATTRIBUTES), route).also { tracks += it }
+            },
+        )
+        try {
+            assertTrue("Text to speech did not get ready", initLatch.await(8, TimeUnit.SECONDS))
+            val voice = speaker.availableVoices().first { !it.isNetworkRequired }
+            fun speak(): UtteranceOutcome? {
+                speaker.speak("Bluetooth route check", voice.id, voice.languageCode, 0.5f, 0.6f, bluetoothOnly = true) {}
+                return outcomes.poll(20, TimeUnit.SECONDS)
+            }
+
+            assertEquals(UtteranceOutcome.STOPPED, speak())
+            assertEquals(0, tracks[0].speechBytes)
+
+            route = { true }
+            assertEquals(UtteranceOutcome.DONE, speak())
+            val wholeMessage = tracks[1].speechBytes
+            assertTrue("A confirmed route must play speech", wholeMessage > 0)
+
+            route = { it.speechBytes < wholeMessage / 2 }
+            assertEquals(UtteranceOutcome.STOPPED, speak())
+            assertTrue(tracks[2].speechBytes in 1 until wholeMessage)
+
+            assertEquals(emptyList<String>(), audioDir.list()?.toList().orEmpty())
         } finally {
             speaker.shutdown()
         }
@@ -355,6 +405,24 @@ class ChatTextToSpeechInstrumentedTest {
         assertTrue("Condition timed out after ${timeoutMillis}ms", condition())
     }
 
+    /** A real track with a route the test can decide. */
+    private class CountingTrack(val real: SpeechTrack, private val route: (CountingTrack) -> Boolean) : SpeechTrack by real {
+        @Volatile
+        var speechBytes = 0
+
+        override fun isOnBluetooth(): Boolean = route(this)
+
+        override fun write(bytes: ByteArray, offset: Int, size: Int): Int {
+            val written = real.write(bytes, offset, size)
+            for (i in offset until offset + written) {
+                if (bytes[i] != 0.toByte()) {
+                    speechBytes += 1
+                }
+            }
+            return written
+        }
+    }
+
     private class ControllableSpeaker : SpeechSpeaker {
         val spoken = CopyOnWriteArrayList<String>()
 
@@ -365,7 +433,15 @@ class ChatTextToSpeechInstrumentedTest {
             DeviceSpeechVoice("en-test-voice", "en-US", "en", "English (Test)"),
         )
 
-        override fun speak(text: String, voiceId: String?, languageCode: String, rate: Float, volume: Float, onFinished: () -> Unit) {
+        override fun speak(
+            text: String,
+            voiceId: String,
+            languageCode: String,
+            rate: Float,
+            volume: Float,
+            bluetoothOnly: Boolean,
+            onFinished: () -> Unit,
+        ) {
             spoken += text
             currentFinish = onFinished
         }

@@ -23,8 +23,8 @@ data class DeviceSpeechVoice(
 /** One language offered by the installed voices (upstream `TextToSpeechLanguage`). */
 data class TextToSpeechLanguage(val name: String, val code: String)
 
-/** Voice chosen for an utterance: [voiceId] is null when falling back to the engine's locale default. */
-data class ResolvedSpeechVoice(val voiceId: String?, val languageCode: String)
+/** Installed voice chosen for an utterance. */
+data class ResolvedSpeechVoice(val voiceId: String, val languageCode: String)
 
 object TextToSpeechVoiceResolver {
     /** Upstream `saysByLanguage` (Moblin/Various/ChatTextToSpeech.swift @6c649424f). */

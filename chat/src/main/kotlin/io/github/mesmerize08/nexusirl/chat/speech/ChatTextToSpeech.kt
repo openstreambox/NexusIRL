@@ -23,17 +23,29 @@ interface SpeechSpeaker {
     /** False while the platform speech engine is still initializing asynchronously. */
     fun isReady(): Boolean = true
 
-    /** Whether Android's active playback route for speech is confirmed to be Bluetooth. */
+    /**
+     * Whether speech would be played over Bluetooth, as far as this can be told before playing. A
+     * message is only heard over Bluetooth if it is also spoken with `bluetoothOnly`.
+     */
     fun isOutputBluetoothConfirmed(): Boolean = true
 
     fun availableVoices(): List<DeviceSpeechVoice>
 
     /**
-     * Speaks [text] with [voiceId] (null for engine default) in [languageCode], at Moblin [rate]
-     * (`0.3..0.6`) and [volume] (`0.3..1.0`). Always invokes [onFinished] when done or on error,
-     * unless [stop] was called first.
+     * Speaks [text] with [voiceId], one of [availableVoices], in [languageCode], at Moblin [rate]
+     * (`0.3..0.6`) and [volume] (`0.3..1.0`). Stays silent if that voice cannot be used, and with
+     * [bluetoothOnly] from the moment the output is not confirmed to be Bluetooth. Always invokes
+     * [onFinished] when done, stopped early or on error, unless [stop] was called first.
      */
-    fun speak(text: String, voiceId: String?, languageCode: String, rate: Float, volume: Float, onFinished: () -> Unit)
+    fun speak(
+        text: String,
+        voiceId: String,
+        languageCode: String,
+        rate: Float,
+        volume: Float,
+        bluetoothOnly: Boolean,
+        onFinished: () -> Unit,
+    )
 
     /** Immediately stops any current speech. */
     fun stop()
@@ -66,8 +78,11 @@ object SpeechPolicy {
 
     /**
      * Upstream `SettingsChatFilter.isMatching(user:segments:)` (`SettingsChat.swift` @6c649424f).
-     * Word segments in NexusIRL carry a trailing space, so text segments are trimmed before
-     * comparing against [SettingsChatFilter.messageStartWords].
+     *
+     * Difference from upstream: text segments are trimmed before they are compared with
+     * [SettingsChatFilter.messageStartWords]. In both apps each word segment of a message carries a
+     * trailing space. Upstream compares it untrimmed, so there a rule of several words never matches
+     * a message, as only its last word is compared as a prefix. Here such a rule matches.
      */
     fun matchesChatFilter(filter: SettingsChatFilter, user: String?, segments: List<ChatPostSegment>): Boolean {
         if (!filter.enabled) {
@@ -253,7 +268,7 @@ class ChatTextToSpeech(
             filterEnabled = chat.textToSpeechFilter
             filterMentionsEnabled = chat.textToSpeechFilterMentions
             filterMentionsOnlyAtStart = chat.textToSpeechFilterMentionsOnlyAtStart
-            bluetoothSpeakerOnly = chat.textToSpeechBluetoothSpeakerOnly
+            updateBluetoothSpeakerOnly(chat.textToSpeechBluetoothSpeakerOnly)
             this.streamerMentions = streamerMentions.map { it.lowercase(Locale.ROOT) }
         }
     }
@@ -419,7 +434,7 @@ class ChatTextToSpeech(
 
     fun setPauseBetweenMessages(value: Double) = scheduler.execute { this.pauseBetweenMessages = value }
 
-    fun setBluetoothSpeakerOnly(value: Boolean) = scheduler.execute { this.bluetoothSpeakerOnly = value }
+    fun setBluetoothSpeakerOnly(value: Boolean) = scheduler.execute { updateBluetoothSpeakerOnly(value) }
 
     fun reset(running: Boolean) {
         scheduler.execute {
@@ -470,6 +485,15 @@ class ChatTextToSpeech(
             queue.removeFirst()
         }
         queue.addLast(item)
+    }
+
+    private fun updateBluetoothSpeakerOnly(value: Boolean) {
+        val isTurnedOn = value && !bluetoothSpeakerOnly
+        bluetoothSpeakerOnly = value
+        if (isTurnedOn && currentlyPlayingMessage?.isPreview == false) {
+            // The current message was started without keeping it on Bluetooth.
+            skipCurrentMessageInternal()
+        }
     }
 
     private fun skipCurrentMessageInternal() {
@@ -671,6 +695,7 @@ class ChatTextToSpeech(
             languageCode = voice.languageCode,
             rate = message.previewRate ?: rate,
             volume = message.previewVolume ?: volume,
+            bluetoothOnly = bluetoothSpeakerOnly && !message.isPreview,
             onFinished = { sayFinished(generation) },
         )
     }

@@ -33,7 +33,15 @@ class ChatParserToSpeechTest {
         private val speaker = object : SpeechSpeaker {
             override fun availableVoices() = listOf(DeviceSpeechVoice("en-local", "en-US", "en", "English"))
 
-            override fun speak(text: String, voiceId: String?, languageCode: String, rate: Float, volume: Float, onFinished: () -> Unit) {
+            override fun speak(
+                text: String,
+                voiceId: String,
+                languageCode: String,
+                rate: Float,
+                volume: Float,
+                bluetoothOnly: Boolean,
+                onFinished: () -> Unit,
+            ) {
                 spoken += text
                 currentFinish = onFinished
             }

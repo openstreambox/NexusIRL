@@ -74,6 +74,8 @@ object ChatSpeechController {
         }
         val app = context.applicationContext
         appContext = app
+        // Nothing is being spoken yet, so any rendered message was left by a killed process.
+        EngineSpeech.audioDir(app.cacheDir).deleteRecursively()
         val settings = StreamController.settings(app)
         store = settings
         val newScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)

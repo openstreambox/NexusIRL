@@ -10,19 +10,13 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
-import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
-import android.speech.tts.Voice
 import androidx.core.content.ContextCompat
 import io.github.mesmerize08.nexusirl.chat.speech.DeviceSpeechVoice
-import io.github.mesmerize08.nexusirl.chat.speech.SpeechPolicy
 import io.github.mesmerize08.nexusirl.chat.speech.SpeechSpeaker
-import io.github.mesmerize08.nexusirl.chat.speech.TextToSpeechVoiceResolver
-import java.util.Locale
-import java.util.concurrent.atomic.AtomicLong
 
 /** Lifecycle state of Android's on-device [TextToSpeech] engine. */
 enum class SpeechEngineStatus {
@@ -41,14 +35,14 @@ enum class UtteranceOutcome {
 }
 
 /**
- * Pure, fail-closed Bluetooth route confirmation helpers.
+ * Pure, fail-closed Bluetooth route helpers.
  *
- * On Android 13+ (API 33+), `AudioManager.getAudioDevicesForAttributes(AUDIO_ATTRIBUTES)` reports
- * the exact route Android selects for our speech attributes; we require a non-empty list where
- * every routed device is a Bluetooth output (a mixed Bluetooth+speaker route fails closed).
- * On Android 10 to 12 (API 29–32), `getAudioDevicesForAttributes` is unavailable, so we require a
- * connected Bluetooth output with A2DP or SCO active, speakerphone off, and no competing wired/USB
- * output that could silently take precedence.
+ * [isConfirmed] judges a route Android reports: it requires a non-empty list where every routed
+ * device is a Bluetooth output (a mixed Bluetooth+speaker route fails closed). It decides whether
+ * [BluetoothOnlyPlayback] may be heard, and on Android 13+ also whether a message is worth
+ * preparing. On Android 10 to 12 (API 29–32) there is no route to ask for before playing, so
+ * [isPossibleLegacy] only rules out what cannot work: it stays true while a headset is connected
+ * and media plays on the phone.
  */
 internal object BluetoothOutputRoute {
     fun isBluetoothOutputType(type: Int, sdkInt: Int = Build.VERSION.SDK_INT): Boolean {
@@ -85,10 +79,10 @@ internal object BluetoothOutputRoute {
         return sdkInt >= Build.VERSION_CODES.S && type == AudioDeviceInfo.TYPE_HDMI_EARC
     }
 
-    fun isConfirmedApi33(routedDeviceTypes: List<Int>, sdkInt: Int = Build.VERSION.SDK_INT): Boolean =
+    fun isConfirmed(routedDeviceTypes: List<Int>, sdkInt: Int = Build.VERSION.SDK_INT): Boolean =
         routedDeviceTypes.isNotEmpty() && routedDeviceTypes.all { isBluetoothOutputType(it, sdkInt) }
 
-    fun isConfirmedLegacy(
+    fun isPossibleLegacy(
         connectedOutputTypes: List<Int>,
         bluetoothA2dpOn: Boolean,
         bluetoothScoOn: Boolean,
@@ -142,26 +136,23 @@ internal class TransientAudioFocus(private val request: () -> Int, private val a
 /**
  * Android [TextToSpeech] implementation of [SpeechSpeaker] with fail-closed transient ducking
  * audio focus (released after every utterance), [AudioAttributes.ALLOW_CAPTURE_BY_NONE] (so TTS
- * never enters shared phone audio capture), and active Bluetooth route confirmation.
+ * never enters shared phone audio capture). [EngineSpeech] speaks the messages.
  */
-class AndroidSpeechSpeaker(
+class AndroidSpeechSpeaker internal constructor(
     context: Context,
     private val onReady: () -> Unit,
     private val onStatusChanged: (SpeechEngineStatus, List<DeviceSpeechVoice>) -> Unit,
     private val onAudioOutputChanged: (isBluetoothOutput: Boolean) -> Unit,
     internal val onUtteranceOutcome: ((UtteranceOutcome) -> Unit)? = null,
+    private val openTrack: (SpeechAudioFormat, Float) -> SpeechTrack = { format, volume ->
+        AndroidSpeechTrack(format, volume, AUDIO_ATTRIBUTES)
+    },
 ) : SpeechSpeaker {
     private val appContext = context.applicationContext
     private val audioManager = appContext.getSystemService(AudioManager::class.java)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val lock = Any()
-    private val utteranceCounter = AtomicLong(0)
-
     private var tts: TextToSpeech? = null
-    private var voiceObjects: Map<String, Voice> = emptyMap()
-
-    @Volatile
-    private var cachedVoices: List<DeviceSpeechVoice> = emptyList()
 
     @Volatile
     private var isShutdown = false
@@ -174,24 +165,10 @@ class AndroidSpeechSpeaker(
     var isBluetoothOutput: Boolean = queryBluetoothOutput(audioManager)
         private set
 
-    private var activeUtteranceId: String? = null
-    private var activeOnFinished: (() -> Unit)? = null
-
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
         when (change) {
             AudioManager.AUDIOFOCUS_LOSS, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                val callback = synchronized(lock) {
-                    val pending = activeOnFinished
-                    activeUtteranceId = null
-                    activeOnFinished = null
-                    runCatching { tts?.stop() }
-                    focus.release()
-                    pending
-                }
-                if (callback != null) {
-                    onUtteranceOutcome?.invoke(UtteranceOutcome.STOPPED)
-                    callback.invoke()
-                }
+                speech.interrupt()
             }
         }
     }
@@ -211,6 +188,18 @@ class AndroidSpeechSpeaker(
         abandon = { audioManager?.abandonAudioFocusRequest(focusRequest) },
     )
 
+    private val speech = EngineSpeech(
+        audioDir = EngineSpeech.audioDir(appContext.cacheDir),
+        focus = focus,
+        openTrack = { format, volume -> openTrack(format, volume) },
+        onOutcome = { outcome ->
+            if (outcome == UtteranceOutcome.ERROR) {
+                android.util.Log.w(TAG, "TTS message was not spoken to its end")
+            }
+            onUtteranceOutcome?.invoke(outcome)
+        },
+    )
+
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
             refreshAudioOutput()
@@ -224,6 +213,8 @@ class AndroidSpeechSpeaker(
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                // Sent shortly before Android moves to the phone speaker.
+                speech.interrupt(bluetoothOnly = true)
                 refreshAudioOutput()
             }
         }
@@ -279,191 +270,75 @@ class AndroidSpeechSpeaker(
             val engine = tts
             if (initStatus != TextToSpeech.SUCCESS || engine == null) {
                 status = SpeechEngineStatus.UNAVAILABLE
-                cachedVoices = emptyList()
-                voiceObjects = emptyMap()
                 false
             } else {
                 try {
                     engine.setAudioAttributes(AUDIO_ATTRIBUTES)
                     engine.setOnUtteranceProgressListener(progressListener)
-                    val (mapped, objects) = loadVoices(engine)
-                    cachedVoices = mapped
-                    voiceObjects = objects
+                    speech.attach(AndroidSpeechEngine(engine))
                     // Automatic selection uses installed offline voices only; if none exist, report NO_VOICES.
-                    status = if (mapped.any { !it.isNetworkRequired }) SpeechEngineStatus.READY else SpeechEngineStatus.NO_VOICES
-                    mapped.isNotEmpty()
+                    status = if (speech.voices.any { !it.isNetworkRequired }) {
+                        SpeechEngineStatus.READY
+                    } else {
+                        SpeechEngineStatus.NO_VOICES
+                    }
+                    speech.voices.isNotEmpty()
                 } catch (e: Exception) {
                     android.util.Log.w(TAG, "TextToSpeech init setup failed: $e")
-                    cachedVoices = emptyList()
-                    voiceObjects = emptyMap()
+                    speech.detach()
                     status = SpeechEngineStatus.UNAVAILABLE
                     false
                 }
             }
         }
-        onStatusChanged(status, cachedVoices)
+        onStatusChanged(status, speech.voices)
         if (wakeQueue) {
             onReady()
         }
     }
 
-    private fun loadVoices(engine: TextToSpeech): Pair<List<DeviceSpeechVoice>, Map<String, Voice>> {
-        val rawVoices = runCatching { engine.voices }.getOrNull().orEmpty()
-        val objects = LinkedHashMap<String, Voice>()
-        val mapped = mutableListOf<DeviceSpeechVoice>()
-        for (voice in rawVoices) {
-            val locale = voice.locale ?: continue
-            val code = TextToSpeechVoiceResolver.normalizeLanguageCode(locale.language)
-            if (code.isEmpty()) {
-                continue
-            }
-            val features = runCatching { voice.features }.getOrNull().orEmpty()
-            if (TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED in features) {
-                continue
-            }
-            objects[voice.name] = voice
-            mapped += DeviceSpeechVoice(
-                id = voice.name,
-                languageTag = locale.toLanguageTag(),
-                languageCode = code,
-                displayName = TextToSpeechVoiceResolver.formatVoiceDisplayName(voice.name, locale, voice.isNetworkConnectionRequired),
-                isNetworkRequired = voice.isNetworkConnectionRequired,
-            )
-        }
-        if (mapped.isEmpty()) {
-            // Minimal engines may not expose getVoices() yet still speak the default locale offline.
-            val fallbackLocale = runCatching { engine.defaultVoice?.locale }.getOrNull() ?: Locale.getDefault()
-            val availability = runCatching { engine.isLanguageAvailable(fallbackLocale) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
-            if (availability >= TextToSpeech.LANG_AVAILABLE) {
-                val code = TextToSpeechVoiceResolver.normalizeLanguageCode(fallbackLocale.language)
-                if (code.isNotEmpty()) {
-                    mapped += DeviceSpeechVoice(
-                        id = "",
-                        languageTag = fallbackLocale.toLanguageTag(),
-                        languageCode = code,
-                        displayName = fallbackLocale.displayName.ifBlank { code },
-                        isNetworkRequired = false,
-                    )
-                }
-            }
-        }
-        mapped.sortWith(compareBy<DeviceSpeechVoice> { it.isNetworkRequired }.thenBy { it.displayName.lowercase(Locale.ROOT) })
-        return mapped to objects
-    }
-
     private val progressListener = object : UtteranceProgressListener() {
         override fun onStart(utteranceId: String?) = Unit
 
-        override fun onDone(utteranceId: String?) = completeUtterance(utteranceId, UtteranceOutcome.DONE)
+        override fun onDone(utteranceId: String?) = speech.onEngineDone(utteranceId)
 
         @Deprecated("Deprecated in Java")
-        override fun onError(utteranceId: String?) = completeUtterance(utteranceId, UtteranceOutcome.ERROR)
+        override fun onError(utteranceId: String?) = speech.finish(utteranceId, UtteranceOutcome.ERROR)
 
         override fun onError(utteranceId: String?, errorCode: Int) {
             android.util.Log.w(TAG, "TTS utterance error $errorCode")
-            completeUtterance(utteranceId, UtteranceOutcome.ERROR)
+            speech.finish(utteranceId, UtteranceOutcome.ERROR)
         }
 
-        override fun onStop(utteranceId: String?, interrupted: Boolean) = completeUtterance(utteranceId, UtteranceOutcome.STOPPED)
-    }
-
-    private fun completeUtterance(utteranceId: String?, outcome: UtteranceOutcome) {
-        val callback = synchronized(lock) {
-            if (utteranceId == null || utteranceId != activeUtteranceId) {
-                return
-            }
-            activeUtteranceId = null
-            // Release transient audio focus after every utterance.
-            focus.release()
-            activeOnFinished.also { activeOnFinished = null }
-        }
-        onUtteranceOutcome?.invoke(outcome)
-        callback?.invoke()
+        override fun onStop(utteranceId: String?, interrupted: Boolean) = speech.finish(utteranceId, UtteranceOutcome.STOPPED)
     }
 
     override fun isReady(): Boolean = status == SpeechEngineStatus.READY || status == SpeechEngineStatus.NO_VOICES
 
     override fun isOutputBluetoothConfirmed(): Boolean = refreshAudioOutput()
 
-    override fun availableVoices(): List<DeviceSpeechVoice> = cachedVoices
+    override fun availableVoices(): List<DeviceSpeechVoice> = speech.voices
 
-    override fun speak(text: String, voiceId: String?, languageCode: String, rate: Float, volume: Float, onFinished: () -> Unit) {
-        val failed = synchronized(lock) {
-            val engine = tts
-            val canSpeak = status == SpeechEngineStatus.READY ||
-                (status == SpeechEngineStatus.NO_VOICES && !voiceId.isNullOrEmpty() && voiceObjects.containsKey(voiceId))
-            if (isShutdown || engine == null || !canSpeak) {
-                true
-            } else if (!focus.acquire()) {
-                true
-            } else {
-                val id = "tts-${utteranceCounter.incrementAndGet()}"
-                activeUtteranceId = id
-                activeOnFinished = onFinished
-                try {
-                    engine.setAudioAttributes(AUDIO_ATTRIBUTES)
-                    val selectedVoice = voiceId?.takeIf { it.isNotEmpty() }?.let { voiceObjects[it] }
-                    if (selectedVoice != null) {
-                        engine.voice = selectedVoice
-                    } else {
-                        engine.language = Locale.forLanguageTag(languageCode)
-                    }
-                    engine.setSpeechRate(SpeechPolicy.moblinRateToAndroidSpeechRate(rate))
-                    val params = Bundle().apply {
-                        putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volume.coerceIn(0.3f, 1.0f))
-                    }
-                    val result = engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, id)
-                    if (result != TextToSpeech.SUCCESS) {
-                        activeUtteranceId = null
-                        activeOnFinished = null
-                        focus.release()
-                        true
-                    } else {
-                        false
-                    }
-                } catch (e: Exception) {
-                    android.util.Log.w(TAG, "TTS speak failed: $e")
-                    activeUtteranceId = null
-                    activeOnFinished = null
-                    focus.release()
-                    true
-                }
-            }
-        }
-        if (failed) {
-            onUtteranceOutcome?.invoke(UtteranceOutcome.ERROR)
-            onFinished()
-        }
-    }
+    override fun speak(
+        text: String,
+        voiceId: String,
+        languageCode: String,
+        rate: Float,
+        volume: Float,
+        bluetoothOnly: Boolean,
+        onFinished: () -> Unit,
+    ) = speech.speak(text, voiceId, rate, volume, bluetoothOnly, onFinished)
 
-    override fun stop() {
-        synchronized(lock) {
-            activeUtteranceId = null
-            activeOnFinished = null
-            runCatching { tts?.stop() }
-            focus.release()
-        }
-    }
+    override fun stop() = speech.stop()
 
-    override fun onIdle() {
-        synchronized(lock) {
-            if (activeUtteranceId == null) {
-                focus.release()
-            }
-        }
-    }
+    override fun onIdle() = speech.onIdle()
 
     fun shutdown() {
         synchronized(lock) {
             isShutdown = true
-            activeUtteranceId = null
-            activeOnFinished = null
-            runCatching { tts?.stop() }
+            speech.detach()
             runCatching { tts?.shutdown() }
             tts = null
-            cachedVoices = emptyList()
-            voiceObjects = emptyMap()
-            focus.release()
             status = SpeechEngineStatus.IDLE
         }
         if (monitorsRegistered) {
@@ -499,11 +374,11 @@ class AndroidSpeechSpeaker(
             return try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     val routed = manager.getAudioDevicesForAttributes(AUDIO_ATTRIBUTES).map { it.type }
-                    BluetoothOutputRoute.isConfirmedApi33(routed)
+                    BluetoothOutputRoute.isConfirmed(routed)
                 } else {
                     val outputs = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { it.type }
                     @Suppress("DEPRECATION")
-                    BluetoothOutputRoute.isConfirmedLegacy(
+                    BluetoothOutputRoute.isPossibleLegacy(
                         connectedOutputTypes = outputs,
                         bluetoothA2dpOn = manager.isBluetoothA2dpOn,
                         bluetoothScoOn = manager.isBluetoothScoOn,

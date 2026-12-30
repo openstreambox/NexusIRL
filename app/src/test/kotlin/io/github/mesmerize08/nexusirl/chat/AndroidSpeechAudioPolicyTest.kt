@@ -13,28 +13,28 @@ class AndroidSpeechAudioPolicyTest {
     fun api33RouteConfirmationRequiresAllRoutedOutputsToBeBluetooth() {
         val api33 = Build.VERSION_CODES.TIRAMISU
         // Bluetooth headset connected, but Android routes speech to built-in speaker -> NOT confirmed.
-        assertFalse(BluetoothOutputRoute.isConfirmedApi33(listOf(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER), api33))
+        assertFalse(BluetoothOutputRoute.isConfirmed(listOf(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER), api33))
         // Mixed Bluetooth + speaker route -> fail closed.
         assertFalse(
-            BluetoothOutputRoute.isConfirmedApi33(
+            BluetoothOutputRoute.isConfirmed(
                 listOf(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER),
                 api33,
             ),
         )
         // Empty route -> fail closed.
-        assertFalse(BluetoothOutputRoute.isConfirmedApi33(emptyList(), api33))
+        assertFalse(BluetoothOutputRoute.isConfirmed(emptyList(), api33))
         // Confirmed Bluetooth A2DP / BLE headset route -> allowed.
-        assertTrue(BluetoothOutputRoute.isConfirmedApi33(listOf(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP), api33))
-        assertTrue(BluetoothOutputRoute.isConfirmedApi33(listOf(AudioDeviceInfo.TYPE_BLE_HEADSET), api33))
+        assertTrue(BluetoothOutputRoute.isConfirmed(listOf(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP), api33))
+        assertTrue(BluetoothOutputRoute.isConfirmed(listOf(AudioDeviceInfo.TYPE_BLE_HEADSET), api33))
     }
 
     @Test
-    fun legacyRouteConfirmationFailsClosedWhenUnconfirmedOrAmbiguous() {
+    fun legacyRouteCheckRulesOutWhatCannotBeBluetooth() {
         val api30 = Build.VERSION_CODES.R
         val btConnected = listOf(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP)
         // BT connected, but neither A2DP nor SCO active -> fail closed.
         assertFalse(
-            BluetoothOutputRoute.isConfirmedLegacy(
+            BluetoothOutputRoute.isPossibleLegacy(
                 connectedOutputTypes = btConnected,
                 bluetoothA2dpOn = false,
                 bluetoothScoOn = false,
@@ -44,7 +44,7 @@ class AndroidSpeechAudioPolicyTest {
         )
         // Speakerphone forced on -> fail closed.
         assertFalse(
-            BluetoothOutputRoute.isConfirmedLegacy(
+            BluetoothOutputRoute.isPossibleLegacy(
                 connectedOutputTypes = btConnected,
                 bluetoothA2dpOn = true,
                 bluetoothScoOn = false,
@@ -54,7 +54,7 @@ class AndroidSpeechAudioPolicyTest {
         )
         // Wired headset also plugged in -> route is ambiguous on API 29-32, fail closed.
         assertFalse(
-            BluetoothOutputRoute.isConfirmedLegacy(
+            BluetoothOutputRoute.isPossibleLegacy(
                 connectedOutputTypes = btConnected + AudioDeviceInfo.TYPE_WIRED_HEADSET,
                 bluetoothA2dpOn = true,
                 bluetoothScoOn = false,
@@ -62,9 +62,9 @@ class AndroidSpeechAudioPolicyTest {
                 sdkInt = api30,
             ),
         )
-        // BT connected, A2DP active, no speakerphone, no competing wired/USB output -> confirmed.
+        // BT connected, A2DP active, no speakerphone, no competing wired/USB output -> possible; the track decides.
         assertTrue(
-            BluetoothOutputRoute.isConfirmedLegacy(
+            BluetoothOutputRoute.isPossibleLegacy(
                 connectedOutputTypes = btConnected,
                 bluetoothA2dpOn = true,
                 bluetoothScoOn = false,
