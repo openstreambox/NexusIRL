@@ -14,6 +14,7 @@ import io.github.mesmerize08.nexusirl.chat.ChatController
 import io.github.mesmerize08.nexusirl.core.secrets.KeystoreSecretStore
 import io.github.mesmerize08.nexusirl.core.secrets.MissingSecretException
 import io.github.mesmerize08.nexusirl.effects.TextVariables
+import io.github.mesmerize08.nexusirl.ingest.IngestController
 import io.github.mesmerize08.nexusirl.location.LocationController
 import io.github.mesmerize08.nexusirl.media.pipeline.CameraFactors
 import io.github.mesmerize08.nexusirl.media.pipeline.CameraInfo
@@ -280,7 +281,9 @@ object StreamController {
         ensureBundledLuts(context)
         applyQuickButtons(context)
         setTorch(false)
-        refreshScene(context)
+        IngestController.onSettingsChanged(context)
+        val scene = refreshScene(context)
+        Microphones.onSceneChanged(scene)
         // Imported LUT files may reuse ids.
         LutLoader.clearCache()
         refreshLuts(context)
@@ -367,11 +370,12 @@ object StreamController {
         mutableSelectedSceneId.value = id
         val scene = refreshScene(context) ?: return
         session?.note("Scene ${scene.name}")
+        Microphones.onSceneChanged(scene)
         val cameras = mutableCamera.value.cameras
         val wanted = when (scene.camera) {
             SceneCamera.FRONT -> cameras.firstOrNull { it.isFront }
             SceneCamera.BACK -> cameras.firstOrNull { !it.isFront }
-            SceneCamera.NONE -> null
+            SceneCamera.NONE, SceneCamera.RTMP -> null
         }
         val force = settings(context).current.forceSceneSwitchTransition
         if (wanted != null && (force || wanted.id != mutableCamera.value.current?.id)) {
@@ -386,6 +390,12 @@ object StreamController {
         val scene = enabled.firstOrNull { it.id == mutableSelectedSceneId.value } ?: enabled.firstOrNull()
         mutableSelectedSceneId.value = scene?.id
         pipeline?.showCamera = scene?.camera != SceneCamera.NONE
+        val wantedCamera = when (scene?.camera) {
+            SceneCamera.FRONT -> mutableCamera.value.cameras.firstOrNull { it.isFront }?.id ?: cameraId
+            SceneCamera.BACK -> mutableCamera.value.cameras.firstOrNull { !it.isFront }?.id ?: cameraId
+            else -> cameraId
+        }
+        IngestController.applySceneToPipeline(pipeline, scene, wantedCamera)
         scenes(context).setScene(scene, database.widgets)
         val browserWidgetIds = scene?.widgets.orEmpty().map { it.widgetId }.toSet()
         browsers(
@@ -432,9 +442,20 @@ object StreamController {
     val audioChannels: Int
         get() = sharedAudio?.channels ?: 1
 
+    /** Channels new ingest sources must output so they match [SharedAudio]'s pipeline (spec §11). */
+    fun audioChannelsTarget(context: Context): Int =
+        sharedAudio?.activeChannels ?: if (settings(context).current.audio.preferStereoMic) 2 else 1
+
+    /** Called by [IngestController] when a publisher starts, stops or ends. Main thread. */
+    fun onIngestChanged(context: Context) {
+        refreshScene(context)
+        sharedAudio?.refreshIngest()
+    }
+
     private fun audio(context: Context): SharedAudio = sharedAudio ?: SharedAudio(
         context,
         stereo = { settings(context).current.audio.preferStereoMic },
+        videoDelayNanos = { 1_000_000_000L / (pipeline?.settings?.fps ?: 30) },
         control = captureControl::post,
     ).also {
         sharedAudio = it
@@ -530,6 +551,7 @@ object StreamController {
         obsStream?.let(ObsController::onGoLive)
         // Upstream starts looking up the YouTube live video when going live.
         ChatController.fetchYouTubeVideoId()
+        IngestController.updateLifecycle(context, uiVisible = uiVisible, live = isLive, recording = activeRecording != null)
         updateForegroundService(context)
         return null
     }
@@ -632,6 +654,7 @@ object StreamController {
         val active = ActiveRecording()
         activeRecording = active
         mutableRecording.value = RecordingState(name, SystemClock.elapsedRealtime())
+        IngestController.updateLifecycle(context, uiVisible = uiVisible, live = isLive, recording = activeRecording != null)
         updateForegroundService(context)
         val appContext = context.applicationContext
         captureControl.run({
@@ -825,6 +848,7 @@ object StreamController {
 
     private fun afterCaptureEnded(context: Context) {
         updateForegroundService(context)
+        IngestController.updateLifecycle(context, uiVisible = uiVisible, live = isLive, recording = activeRecording != null)
         if (isCapturing) {
             return
         }
@@ -905,6 +929,7 @@ object StreamController {
     fun setUiVisible(context: Context, visible: Boolean) {
         android.util.Log.d(TAG, "UI visible $visible, live ${session != null}, recording ${activeRecording != null}")
         uiVisible = visible
+        IngestController.updateLifecycle(context, uiVisible = visible, live = isLive, recording = activeRecording != null)
         if (visible) {
             refreshPreview(context)
         } else if (!isCapturing) {
@@ -954,11 +979,17 @@ object StreamController {
         created.displayRotationDegrees = displayRotationDegrees
         created.stabilization = settings(context).current.videoStabilizationMode != VideoStabilizationMode.OFF
         created.torchLevel = TorchStrength.clamp(settings(context).current.torchLevel)
+        // Spec §11: call showIngestSource before start() so an RTMP scene never opens the camera.
+        val currentScene = settings(context).current.scenes.filter { it.enabled }.let { enabled ->
+            enabled.firstOrNull { it.id == mutableSelectedSceneId.value } ?: enabled.firstOrNull()
+        }
+        IngestController.attachToNewPipeline(created, currentScene)
         created.start(cameraId)
         previewSurface?.let { created.setPreviewSurface(it) }
         pipeline = created
         scenes(context).setPipeline(created)
         refreshScene(context)
+        sharedAudio?.refreshIngest()
         applyEffects(context)
         refreshLuts(context)
         if (mutableCamera.value.cameras.isEmpty()) {

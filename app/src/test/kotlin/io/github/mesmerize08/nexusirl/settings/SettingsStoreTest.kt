@@ -492,5 +492,34 @@ class SettingsStoreTest {
         assertTrue(SettingsStore(file, secrets).current.rtmpServer.enabled, "an import did not re-arm the migration")
     }
 
+    @Test
+    fun iosMoblinImportKeepsUnknownKeysAndNeverEnablesRtmpServer() {
+        val file = File(directory, "settings.json")
+        val store = SettingsStore(file, InMemorySecretStore())
+        val iosJson = """
+            {
+              "rtmpServer": {
+                "enabled": true,
+                "port": 11935,
+                "streams": [
+                  {"id": "0B3B5C3E-6D5A-4D47-9D7B-6B7C1D8F2A11", "name": "Drone", "streamKey": "$rtmpKey", "latency": 500, "iosStreamFuture": 42}
+                ],
+                "iosServerFuture": "kept"
+              },
+              "iosTopFuture": true
+            }
+        """.trimIndent()
+        store.import(iosJson)
+        assertFalse(store.current.rtmpServer.enabled)
+        assertEquals(11935, store.current.rtmpServer.port)
+        assertEquals(rtmpKey, store.resolve(store.current.rtmpServer.streams.single().streamKey))
+        assertFalse(rtmpKey in file.readText())
+        val exported = store.exportJson(includeSecrets = false)
+        assertTrue("\"iosStreamFuture\":42" in exported, exported)
+        assertTrue("\"iosServerFuture\":\"kept\"" in exported, exported)
+        assertTrue("\"iosTopFuture\":true" in exported, exported)
+        assertFalse(rtmpKey in exported, exported)
+    }
+
     private val rtmpMarker = "nexusirlEnabledChecked"
 }

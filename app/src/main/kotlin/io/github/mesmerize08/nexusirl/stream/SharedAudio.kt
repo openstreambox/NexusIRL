@@ -3,12 +3,12 @@ package io.github.mesmerize08.nexusirl.stream
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import io.github.mesmerize08.nexusirl.ingest.IngestController
 import io.github.mesmerize08.nexusirl.media.pipeline.AudioConsumers
 import io.github.mesmerize08.nexusirl.media.pipeline.AudioEncoderFormat
 import io.github.mesmerize08.nexusirl.media.pipeline.AudioEncoderKey
 import io.github.mesmerize08.nexusirl.media.pipeline.AudioPipeline
 import io.github.mesmerize08.nexusirl.media.pipeline.MediaSink
-import io.github.mesmerize08.nexusirl.media.pipeline.Microphone
 
 /**
  * One microphone capture shared by everything that needs audio (the stream and the recording),
@@ -25,6 +25,8 @@ class SharedAudio(
     context: Context,
     /** Whether to capture in stereo; read when capture starts (upstream `preferStereoMic`). */
     private val stereo: () -> Boolean = { false },
+    /** Video pipeline frame interval (1e9 / fps) so ingest audio aligns with the picture (spec §11). */
+    private val videoDelayNanos: () -> Long = { 33_333_333L },
     /** Runs on the capture-control thread. */
     private val control: (() -> Unit) -> Unit,
 ) {
@@ -67,6 +69,16 @@ class SharedAudio(
     /** Channels being captured: 1 or 2, and 1 while stopped. */
     val channels: Int
         get() = pipeline?.channels ?: 1
+
+    /** Channels of the running audio pipeline, or null while stopped. */
+    val activeChannels: Int?
+        get() = pipeline?.channels
+
+    /** Re-applies the active ingest audio source (on connect, disconnect, end or fps change). */
+    fun refreshIngest() {
+        val selected = Microphones.selected.value
+        control { follow(selected) }
+    }
 
     val levelDbfs: Float
         get() = pipeline?.levelDbfs ?: -160f
@@ -130,13 +142,20 @@ class SharedAudio(
         private const val NO_MICROPHONE = "No microphone (sending silence)"
     }
 
-    private val followListener: (Microphone?) -> Unit = { selected -> control { follow(selected) } }
+    private val followListener: (AppMic?) -> Unit = { selected -> control { follow(selected) } }
 
-    /** Routes capture to the selected mic. Capture-control thread. */
-    private fun follow(selected: Microphone?) {
+    /** Routes capture to the selected hardware mic or ingest audio source. Capture-control thread. */
+    private fun follow(selected: AppMic?) {
         val audio = pipeline ?: return
-        audio.setPreferredDevice(selected?.device)
-        microphoneName = if (audio.microphoneAvailable) selected?.name ?: "" else NO_MICROPHONE
+        val ingestSource = selected?.ingestStreamId?.let(IngestController::activeSource)
+        if (ingestSource != null && ingestSource.outputChannels == audio.channels) {
+            audio.useIngestAudio(ingestSource, videoDelayNanos())
+            microphoneName = selected.name
+        } else {
+            audio.useIngestAudio(null, 0L)
+            audio.setPreferredDevice(selected?.device)
+            microphoneName = if (audio.microphoneAvailable) selected?.name ?: "" else NO_MICROPHONE
+        }
     }
 
     private fun stop() = stopCapture()

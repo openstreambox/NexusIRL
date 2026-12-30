@@ -9,6 +9,7 @@ import android.os.Build
 import androidx.core.content.FileProvider
 import io.github.mesmerize08.nexusirl.BuildConfig
 import io.github.mesmerize08.nexusirl.core.secrets.Redactor
+import io.github.mesmerize08.nexusirl.ingest.IngestController
 import io.github.mesmerize08.nexusirl.media.pipeline.EncoderCapabilities
 import io.github.mesmerize08.nexusirl.moblink.MoblinkController
 import io.github.mesmerize08.nexusirl.moblink.MoblinkStreamerController
@@ -116,6 +117,8 @@ object Diagnostics {
                     "web ${database.remoteControl.web.enabled}",
                 "Moblink: relay running ${MoblinkController.isRunning}, " +
                     "streamer ${MoblinkStreamerController.relays.value?.size?.let { "$it relays" } ?: "off"}",
+                "RTMP server: enabled ${database.rtmpServer.enabled}, port ${database.rtmpServer.port}, " +
+                    "streams ${database.rtmpServer.streams.size}, connected ${IngestController.state.value.connectedStreamIds.size}",
                 "Location ${database.location.enabled}",
             ),
         )

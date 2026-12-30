@@ -476,6 +476,9 @@ class IngestSource(
         private val registry = IngestDecodingRegistry(MAX_DECODING)
 
         /** Sources that hold one of the [MAX_DECODING] places. */
+        val decodingSourceCount: Int get() = registry.count
+
+        /** Sources that hold one of the [MAX_DECODING] places (for module tests). */
         internal val decodingSources: Int get() = registry.count
     }
 }

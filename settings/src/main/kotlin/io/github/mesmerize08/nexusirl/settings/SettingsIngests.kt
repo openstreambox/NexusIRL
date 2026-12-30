@@ -16,6 +16,7 @@ import kotlinx.serialization.Transient
 import kotlinx.serialization.json.JsonObject
 import java.security.SecureRandom
 import java.util.Base64
+import java.util.Locale
 import java.util.UUID
 
 /**
@@ -34,8 +35,11 @@ data class SettingsRtmpServerStream(
 ) : SwiftPreserving {
     object Serializer : SwiftPreservingSerializer<SettingsRtmpServerStream>(generatedSerializer())
 
-    /** Upstream `rtmpCamera(name:)`: how the stream is named as a camera. */
+    /** Upstream `rtmpCamera(name:)`: how the stream is named as a camera and network mic. */
     val camera: String get() = "$name (RTMP)"
+
+    /** Upstream `SettingsMicsMic.id` for this stream: `"<UUID> 0"`. */
+    val micId: String get() = "${id.toString().uppercase(Locale.ROOT)} 0"
 
     val latencySeconds: Double get() = latency / 1000.0
 }
@@ -62,10 +66,18 @@ data class SettingsRtmpServer(
 
     companion object {
         const val ENABLED_CHECKED_KEY = "nexusirlEnabledChecked"
+        const val APP_PATH = "/live"
+        const val MIN_RECOMMENDED_KEY_LENGTH = 8
+
+        /** Upstream `rtmpServerStreamUrl`: `rtmp://<host>:<port>/live/<key>`. */
+        fun publishUrl(host: String, port: Int, streamKey: String): String {
+            val formattedHost = if (':' in host && !host.startsWith("[")) "[$host]" else host
+            return "rtmp://$formattedHost:$port$APP_PATH/$streamKey"
+        }
     }
 }
 
-/** Upstream `isValidIngestLatency` and `isValidPort`: an error message, or null when valid. */
+/** Upstream `isValidIngestLatency`, `isValidPort`, `streamKeyInUseError` and `isValidNonEmpty`. */
 object IngestValidators {
     fun latency(value: String): String? {
         val latency = value.toIntOrNull() ?: return "Not a number"
@@ -82,6 +94,16 @@ object IngestValidators {
         if (port > 65535uL) return "Too big"
         return null
     }
+
+    fun streamKey(value: String, existingKeys: Collection<String>): String? {
+        val trimmed = value.trim()
+        if (trimmed.isEmpty()) return "Empty"
+        if (trimmed in existingKeys) return "Already in use"
+        return null
+    }
+
+    /** Short keys are accepted (decision 2) with a warning in the stream screen. */
+    fun isWeakStreamKey(value: String): Boolean = value.trim().length in 1 until SettingsRtmpServer.MIN_RECOMMENDED_KEY_LENGTH
 }
 
 private val secureRandom = SecureRandom()
