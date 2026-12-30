@@ -144,6 +144,11 @@ object AutoSceneSwitcherController {
         store?.current?.let(::syncState)
     }
 
+    /** Called by [StreamController.selectScene], also when [sceneId] is already on air (main thread). */
+    fun onSceneSelected(sceneId: UUID) {
+        switcher?.onSceneSelected(sceneId)
+    }
+
     /** Called by [StreamController.onIngestChanged] when an RTMP publisher starts, stops or ends. */
     fun onIngestChanged(context: Context) {
         start(context)
@@ -155,8 +160,8 @@ object AutoSceneSwitcherController {
     /**
      * Matches Moblin's `isSceneVideoSourceActive`: phone cameras and "None" count as active.
      *
-     * For RTMP scenes we query [IngestController.isStreamVideoAvailable] (video config, a
-     * startable buffered key frame or already-started decoder, and recent video within 5 s):
+     * For RTMP scenes we query [IngestController.isStreamVideoAvailable] (video config, no
+     * gap since a key frame that a decoder can start or go on from, and video within 5 s):
      * `isStreamReady` stays false off-air because decoding is lazy, while `isStreamConnected`
      * alone would accept an audio-only or stalled publisher.
      */

@@ -26,6 +26,9 @@ import java.util.UUID
  * - Entry times `<= 0` (e.g. from an imported file) fall back to [FALLBACK_TIME_SECONDS] at
  *   runtime so they cannot cause a switch storm.
  * - "No scene to auto switch to" is logged once per unavailable stretch, not every second.
+ * - A scene lost on air while no other scene is usable stays on air, and every [update] tries again
+ *   regardless of its hold time, until another scene is usable, the source recovers, or the user
+ *   selects a scene or changes the switcher. Attempts that find nothing do not use up the round.
  * - A saved `switcherId` that does not match any configured switcher is treated as off, and
  *   [setSwitcher] refuses unknown ids.
  */
@@ -50,6 +53,9 @@ class AutoSceneSwitcher(
     private var loggedNoScene = false
     private var lastObservedOnAirSceneId: UUID? = null
     private var lastObservedOnAirActive = false
+
+    /** The source of [lastObservedOnAirSceneId] was lost while on air and has not come back. */
+    private var onAirSourceLost = false
 
     private fun resolvedSwitcherId(switchers: SettingsAutoSceneSwitchers): UUID? =
         switchers.switcherId?.takeIf { id -> switchers.switchers.any { it.id == id } }
@@ -89,6 +95,12 @@ class AutoSceneSwitcher(
     }
 
     /**
+     * Records that [sceneId] was selected, also when it is the scene already on air: selecting a
+     * scene whose source is lost means waiting for it, which [onSelectedSceneChanged] cannot tell.
+     */
+    fun onSceneSelected(sceneId: UUID) = syncObservedOnAir(sceneId)
+
+    /**
      * Synchronizes runtime state with updated settings (edits while running or settings import).
      * Ordinary edits retain what is left of the current round; new entries arrive on the next
      * refill. When [reset] is true (settings import) or the resolved switcher id changed, the
@@ -109,16 +121,18 @@ class AutoSceneSwitcher(
     /** Upstream `updateAutoSceneSwitcher(now:forceSwitch:)`: call once per second (or on loss). */
     fun update(forceSwitch: Boolean = false) {
         val autoSwitcher = activeSwitcher() ?: return
-        val lostOnAir = if (forceSwitch) false else onAirSourceWasLost(autoSwitcher)
+        val lostOnAir = isOnAirSourceLost(autoSwitcher)
         val now = clock.nanoTime()
         val dueAt = switchTimeNanos
         if (dueAt != null && !forceSwitch && !lostOnAir && now < dueAt) {
             return
         }
+        val restOfRound = ArrayList(sceneIds)
         fillIfNeeded(autoSwitcher)
         if (!trySwitchToNextScene(autoSwitcher, now)) {
             fillIfNeeded(autoSwitcher)
             if (!trySwitchToNextScene(autoSwitcher, now)) {
+                sceneIds.addAll(restOfRound)
                 if (!loggedNoScene) {
                     loggedNoScene = true
                     log("No scene to auto switch to")
@@ -129,11 +143,12 @@ class AutoSceneSwitcher(
 
     /**
      * Upstream `updateAutoSceneSwitcherVideoSourceDisconnected`: forces a switch only when the
-     * scene on air was active and its video source is no longer active.
+     * scene on air was active and its video source is no longer active. When no scene is usable
+     * then, [update] keeps trying.
      */
     fun onVideoSourceDisconnected() {
         val autoSwitcher = activeSwitcher() ?: return
-        if (onAirSourceWasLost(autoSwitcher)) {
+        if (isOnAirSourceLost(autoSwitcher)) {
             update(forceSwitch = true)
         }
     }
@@ -147,15 +162,30 @@ class AutoSceneSwitcher(
     private fun syncObservedOnAir(sceneId: UUID?) {
         lastObservedOnAirSceneId = sceneId
         lastObservedOnAirActive = sceneId?.let(isSceneVideoSourceActive) == true
+        onAirSourceLost = false
     }
 
-    private fun onAirSourceWasLost(autoSwitcher: SettingsAutoSceneSwitcher): Boolean {
-        val onAirId = currentOnAirSceneId(autoSwitcher) ?: return false
+    /**
+     * Observes the scene on air: true from the moment its source goes from active to inactive until
+     * the source recovers or another scene is on air. A scene that was already inactive when it was
+     * selected is not lost: the user waits for it.
+     */
+    private fun isOnAirSourceLost(autoSwitcher: SettingsAutoSceneSwitcher): Boolean {
+        val onAirId = currentOnAirSceneId(autoSwitcher)
+        if (onAirId == null || onAirId != lastObservedOnAirSceneId) {
+            syncObservedOnAir(onAirId)
+            return false
+        }
         val activeNow = isSceneVideoSourceActive(onAirId)
-        val lost = onAirId == lastObservedOnAirSceneId && lastObservedOnAirActive && !activeNow
-        lastObservedOnAirSceneId = onAirId
+        if (activeNow && onAirSourceLost) {
+            onAirSourceLost = false
+            // One of the switcher's scenes is usable again: that stretch is over.
+            if (autoSwitcher.scenes.any { it.sceneId == onAirId }) loggedNoScene = false
+        } else if (!activeNow && lastObservedOnAirActive) {
+            onAirSourceLost = true
+        }
         lastObservedOnAirActive = activeNow
-        return lost
+        return onAirSourceLost
     }
 
     private fun fillIfNeeded(autoSwitcher: SettingsAutoSceneSwitcher) {
@@ -211,6 +241,7 @@ class AutoSceneSwitcher(
         currentSwitcherSceneId = switcherScene.id
         lastObservedOnAirSceneId = sceneId
         lastObservedOnAirActive = true
+        onAirSourceLost = false
         loggedNoScene = false
     }
 

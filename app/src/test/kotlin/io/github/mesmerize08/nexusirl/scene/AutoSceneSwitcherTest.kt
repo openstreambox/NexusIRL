@@ -601,4 +601,126 @@ class AutoSceneSwitcherTest {
         h.tickSeconds()
         assertEquals(rtmpScene.id, h.currentSelected)
     }
+
+    /** On the action camera for 300 s, with the drone as the only other entry and still offline. */
+    private fun onActionCamWithoutABackup(): Harness {
+        val sw = SettingsAutoSceneSwitcher(
+            scenes = listOf(
+                SettingsAutoSceneSwitcherScene(sceneId = rtmpScene.id, time = 300),
+                SettingsAutoSceneSwitcherScene(sceneId = rtmpScene2.id, time = 5),
+            ),
+        )
+        val h = Harness(SettingsAutoSceneSwitchers(switcherId = sw.id, switchers = listOf(sw)))
+        h.connectedRtmp += rtmpStreamId
+        h.tickSeconds()
+        assertEquals(listOf(2L to rtmpScene.id), h.selectedHistory)
+        return h
+    }
+
+    @Test
+    fun lostSceneWithoutABackupIsLeftAsSoonAsAnotherSceneIsUsable() {
+        val h = onActionCamWithoutABackup()
+        h.connectedRtmp -= rtmpStreamId
+        h.tickSeconds(3)
+        assertEquals(1, h.selectedHistory.size)
+        assertEquals(1, h.logs.size)
+        h.connectedRtmp += rtmpStream2Id
+        h.tickSeconds()
+        assertEquals(6L to rtmpScene2.id, h.selectedHistory.last())
+        assertEquals(1, h.logs.size)
+    }
+
+    @Test
+    fun disconnectEventWithoutABackupIsRetriedOnEveryTick() {
+        val h = onActionCamWithoutABackup()
+        h.connectedRtmp -= rtmpStreamId
+        h.switcher.onVideoSourceDisconnected()
+        h.switcher.onVideoSourceDisconnected()
+        h.tickSeconds(3)
+        assertEquals(1, h.selectedHistory.size)
+        assertEquals(1, h.logs.size)
+        h.connectedRtmp += rtmpStream2Id
+        h.tickSeconds()
+        assertEquals(6L to rtmpScene2.id, h.selectedHistory.last())
+    }
+
+    @Test
+    fun recoveryOfALostSceneKeepsItsHoldTimeAndTheRound() {
+        val h = onActionCamWithoutABackup()
+        h.connectedRtmp -= rtmpStreamId
+        h.tickSeconds(3)
+        h.connectedRtmp += rtmpStreamId
+        h.tickSeconds()
+        // Back on the camera: another usable scene does not cut its hold time (2 s + 300 s) short.
+        h.connectedRtmp += rtmpStream2Id
+        h.tickSeconds(295)
+        assertEquals(1, h.selectedHistory.size)
+        // Then the round goes on with the next entry; the failed attempts did not use it up.
+        h.tickSeconds()
+        assertEquals(302L to rtmpScene2.id, h.selectedHistory.last())
+    }
+
+    @Test
+    fun everyLossWithoutABackupLogsOnce() {
+        val h = onActionCamWithoutABackup()
+        h.connectedRtmp -= rtmpStreamId
+        h.tickSeconds(5)
+        assertEquals(1, h.logs.size)
+        h.connectedRtmp += rtmpStreamId
+        h.tickSeconds(5)
+        assertEquals(1, h.logs.size)
+        h.connectedRtmp -= rtmpStreamId
+        h.tickSeconds(5)
+        assertEquals(2, h.logs.size)
+        h.connectedRtmp += rtmpStream2Id
+        h.tickSeconds()
+        assertEquals(rtmpScene2.id, h.currentSelected)
+    }
+
+    @Test
+    fun manualChoiceOfAnOfflineCameraEndsTheRetries() {
+        val h = onActionCamWithoutABackup()
+        val offline = rtmpScene.copy(id = UUID.randomUUID(), name = "Helmet", rtmpCameraId = UUID.randomUUID())
+        h.scenes += offline
+        h.connectedRtmp -= rtmpStreamId
+        h.tickSeconds(3)
+        h.currentSelected = offline.id
+        h.switcher.onSelectedSceneChanged(offline.id)
+        h.connectedRtmp += rtmpStream2Id
+        h.switcher.onVideoSourceDisconnected()
+        // Waits for the camera until the hold time that was running ends (2 s + 300 s).
+        h.tickSeconds(296)
+        assertEquals(offline.id, h.currentSelected)
+        h.tickSeconds()
+        assertEquals(rtmpScene2.id, h.currentSelected)
+    }
+
+    @Test
+    fun selectingTheLostSceneAgainEndsTheRetries() {
+        val h = onActionCamWithoutABackup()
+        h.connectedRtmp -= rtmpStreamId
+        h.tickSeconds(3)
+        h.switcher.onSceneSelected(rtmpScene.id)
+        h.connectedRtmp += rtmpStream2Id
+        h.tickSeconds(10)
+        assertEquals(rtmpScene.id, h.currentSelected)
+        // The camera came back and is lost once more: that is a new loss.
+        h.connectedRtmp += rtmpStreamId
+        h.tickSeconds()
+        h.connectedRtmp -= rtmpStreamId
+        h.tickSeconds()
+        assertEquals(rtmpScene2.id, h.currentSelected)
+    }
+
+    @Test
+    fun switchingOffEndsTheRetries() {
+        val h = onActionCamWithoutABackup()
+        h.connectedRtmp -= rtmpStreamId
+        h.tickSeconds(3)
+        assertTrue(h.switcher.setSwitcher(null))
+        h.connectedRtmp += rtmpStream2Id
+        h.switcher.onVideoSourceDisconnected()
+        h.tickSeconds(10)
+        assertEquals(1, h.selectedHistory.size)
+    }
 }

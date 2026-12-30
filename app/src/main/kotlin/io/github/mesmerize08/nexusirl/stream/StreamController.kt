@@ -375,6 +375,7 @@ object StreamController {
     /** Selects a scene (upstream `selectScene`): its widgets are shown and its camera is used. */
     fun selectScene(context: Context, id: UUID) {
         mutableSelectedSceneId.value = id
+        AutoSceneSwitcherController.onSceneSelected(id)
         val scene = refreshScene(context) ?: return
         session?.note("Scene ${scene.name}")
         val cameras = mutableCamera.value.cameras
