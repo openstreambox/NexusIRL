@@ -59,7 +59,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import java.io.File
-import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -600,24 +599,22 @@ object StreamController {
     }
 
     private var activeRecording: ActiveRecording? = null
-
-    @Volatile
     private var activeRecordingUri: Uri? = null
     private var pendingRecordingsRecovered = false
     private val mutableRecording = MutableStateFlow<RecordingState?>(null)
     val recording: StateFlow<RecordingState?> = mutableRecording
 
-    /** Finishes leftover `IS_PENDING` recordings from an earlier crash, once per app launch. */
+    /** Finishes leftover `IS_PENDING` recordings from an earlier crash, serialized on [captureControl]. */
     fun recoverPendingRecordings(context: Context) {
         if (pendingRecordingsRecovered) {
             return
         }
         pendingRecordingsRecovered = true
         val appContext = context.applicationContext
-        Thread({
+        captureControl.post {
             val activeId = activeRecordingUri?.let { runCatching { ContentUris.parseId(it) }.getOrNull() }
             RecordingRecovery.recoverMediaStore(appContext, activeRecordingId = activeId)
-        }, "recording-recovery").start()
+        }
     }
 
     /**
@@ -722,17 +719,19 @@ object StreamController {
             reorderedVideo = encoderSettings.bFrames,
             onWriteFailure = onWriteFailure,
             onRequestKeyFrame = { encoderRef?.requestKeyFrame() },
+            onClose = { runCatching { descriptor.close() } },
         )
         val encoder = video.startEncoder(encoderSettings, recorder)
         encoderRef = encoder
         if (encoder == null) {
             recorder.stop()
-            descriptor.close()
             activeRecordingUri = null
             resolver.delete(uri, null, null)
             return null
         }
-        audio.add(recorder, bitrate = audioBitrate)
+        if (audio.add(recorder, bitrate = audioBitrate) == null) {
+            recorder.setNoAudio()
+        }
         return RecordingFile(uri, descriptor, recorder, video, encoder, audio)
     }
 
@@ -762,38 +761,24 @@ object StreamController {
         // Encoder first (its release waits for the last frame), then audio, then finalise the file.
         file.video.stopEncoder(file.encoder)
         file.audio.remove(file.recorder)
-        val playable = try {
-            file.recorder.stop()
-        } finally {
-            try {
-                file.descriptor.close()
-            } catch (e: IOException) {
-                // Storage trouble; the result below already says whether the file is good.
-            }
-        }
+        val playable = file.recorder.stop()
         val resolver = context.contentResolver
-        val published = playable &&
-            try {
+        val result = RecordingRecovery.finalizeRecordingEntry(
+            playable = playable,
+            hasPlayableOutput = file.recorder.hasPlayableOutput,
+            stopTimedOut = file.recorder.stopTimedOut,
+            failed = file.recorder.failed,
+            publish = {
                 resolver.update(file.uri, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null) > 0
-            } catch (e: Exception) {
-                false
-            }
-        if (!published) {
-            try {
+            },
+            deletePlaceholder = {
                 resolver.delete(file.uri, null, null)
-            } catch (e: Exception) {
-                // Left pending: MediaStore removes pending items after a while.
-            }
-        }
+            },
+        )
         if (activeRecordingUri == file.uri) {
             activeRecordingUri = null
         }
-        return when {
-            published && file.recorder.failed -> RecordingResult.CUT_SHORT
-            published -> RecordingResult.SAVED
-            file.recorder.failed || playable -> RecordingResult.FAILED
-            else -> RecordingResult.NOTHING_RECORDED
-        }
+        return result
     }
 
     /**

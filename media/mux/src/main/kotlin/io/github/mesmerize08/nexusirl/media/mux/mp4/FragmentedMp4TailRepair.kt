@@ -5,18 +5,41 @@ import java.nio.ByteBuffer
 import java.nio.channels.SeekableByteChannel
 
 /**
- * Finds the end of the last complete fragmented-MP4 unit (`ftyp`, `moov`, complete `(moof, mdat)`
- * pairs, and optional `mfra`) in a file that may have been truncated mid-write by a crash or full
- * disk, and computes in-place `moov` duration patches so Android's MediaStore / MediaExtractor
- * report the recovered duration immediately.
+ * Inspects and repairs fragmented-MP4 files (`ftyp`, `moov`, complete `(moof, mdat)` pairs, and
+ * optional `mfra`) that may have been truncated mid-write by a crash or full disk, and computes
+ * crash-safe in-place `moov` duration and staged `sidx` patches.
+ *
+ * Only an incomplete trailing box/fragment is ever truncated; a malformed header in the interior
+ * leaves the file untouched and is reported via [InspectResult.Malformed].
  */
 object FragmentedMp4TailRepair {
-    /** One in-place byte patch (`offset` in the file -> replacement bytes). */
-    data class Patch(val offset: Long, val bytes: ByteArray)
+    /** One in-place byte patch (`offset` in the file -> replacement bytes); sync before next patch if [syncAfter]. */
+    data class Patch(val offset: Long, val bytes: ByteArray, val syncAfter: Boolean = false)
 
-    fun findLastCompleteLength(channel: SeekableByteChannel): Long? {
+    /** Result of inspecting a fragmented MP4 file's top-level box structure. */
+    sealed class InspectResult {
+        /** Ends cleanly on a complete box boundary with at least one complete fragment. */
+        data class Complete(val validLength: Long) : InspectResult()
+
+        /** Contains at least one complete fragment followed by a truncated trailing box/fragment. */
+        data class TruncatedTail(val validLength: Long) : InspectResult()
+
+        /** Encountered a malformed box header; callers must leave the file unchanged. */
+        data class Malformed(val offset: Long, val reason: String) : InspectResult()
+
+        /** Contains no complete fragments yet (empty, init-only, or truncated inside fragment 1). */
+        data object NoCompleteFragment : InspectResult()
+    }
+
+    private val KNOWN_TOP_LEVEL_TYPES = setOf(
+        "ftyp", "moov", "free", "skip", "sidx", "moof", "mdat", "mfra", "styp", "wide", "meta", "uuid", "udta", "pdin",
+    )
+
+    private val ZERO_SIZE_FORBIDDEN_TYPES = setOf("ftyp", "moov", "moof", "sidx", "mfra", "free", "skip")
+
+    fun inspect(channel: SeekableByteChannel): InspectResult {
         val fileSize = channel.size()
-        if (fileSize < 16L) return null
+        if (fileSize < 16L) return InspectResult.NoCompleteFragment
 
         val header = ByteBuffer.allocate(16)
         var offset = 0L
@@ -26,47 +49,80 @@ object FragmentedMp4TailRepair {
         var completeFragments = 0
         var lastCompleteEnd = 0L
 
-        while (offset + 8L <= fileSize) {
-            val box = readBoxHeader(channel, header, offset, fileSize) ?: break
-            if (box.size > fileSize - offset) {
-                // This box was truncated mid-write.
-                break
+        while (offset < fileSize) {
+            if (fileSize - offset < 8L) {
+                return if (completeFragments > 0) InspectResult.TruncatedTail(lastCompleteEnd) else InspectResult.NoCompleteFragment
             }
-            val boxEnd = offset + box.size
-            when (box.type) {
-                "ftyp" -> sawFtyp = true
-                "moov" -> sawMoov = true
-                "moof" -> pendingMoof = true
-                "mdat" -> {
-                    if (pendingMoof && sawFtyp && sawMoov) {
-                        pendingMoof = false
-                        completeFragments++
-                        lastCompleteEnd = boxEnd
-                    }
+            when (val parsed = readBoxHeaderStrict(channel, header, offset, fileSize)) {
+                is HeaderRead.Malformed -> return InspectResult.Malformed(offset, parsed.reason)
+                is HeaderRead.Truncated -> {
+                    return if (completeFragments > 0) InspectResult.TruncatedTail(lastCompleteEnd) else InspectResult.NoCompleteFragment
                 }
-                "mfra" -> {
-                    if (completeFragments > 0 && !pendingMoof) {
-                        lastCompleteEnd = boxEnd
+                is HeaderRead.Valid -> {
+                    val box = parsed.header
+                    if (box.size > fileSize - offset) {
+                        if (box.type !in KNOWN_TOP_LEVEL_TYPES) {
+                            return InspectResult.Malformed(offset, "Unknown top-level box '${box.type}' exceeds file size")
+                        }
+                        if (box.type == "moof" && offset + box.headerSize + 8L <= fileSize) {
+                            val child = readBoxHeaderStrict(channel, header, offset + box.headerSize, fileSize)
+                            if (child is HeaderRead.Malformed || (child is HeaderRead.Valid && child.header.type != "mfhd")) {
+                                return InspectResult.Malformed(offset, "Malformed moof payload at $offset")
+                            }
+                        }
+                        return if (completeFragments > 0) {
+                            InspectResult.TruncatedTail(lastCompleteEnd)
+                        } else {
+                            InspectResult.NoCompleteFragment
+                        }
                     }
-                }
-                else -> {
-                    if (completeFragments > 0 && !pendingMoof) {
-                        lastCompleteEnd = boxEnd
+                    val boxEnd = offset + box.size
+                    when (box.type) {
+                        "ftyp" -> sawFtyp = true
+                        "moov" -> sawMoov = true
+                        "moof" -> pendingMoof = true
+                        "mdat" -> {
+                            if (pendingMoof && sawFtyp && sawMoov) {
+                                pendingMoof = false
+                                completeFragments++
+                                lastCompleteEnd = boxEnd
+                            }
+                        }
+                        "mfra" -> {
+                            if (completeFragments > 0 && !pendingMoof) {
+                                lastCompleteEnd = boxEnd
+                            }
+                        }
+                        else -> {
+                            if (completeFragments > 0 && !pendingMoof) {
+                                lastCompleteEnd = boxEnd
+                            }
+                        }
                     }
+                    offset = boxEnd
                 }
             }
-            offset = boxEnd
         }
 
-        return if (completeFragments > 0) lastCompleteEnd else null
+        if (completeFragments == 0) return InspectResult.NoCompleteFragment
+        return if (pendingMoof || lastCompleteEnd < fileSize) {
+            InspectResult.TruncatedTail(lastCompleteEnd)
+        } else {
+            InspectResult.Complete(lastCompleteEnd)
+        }
     }
 
-    /** Truncates a trailing incomplete fragment in place; returns true if the file was shortened. */
+    fun findLastCompleteLength(channel: SeekableByteChannel): Long? = when (val result = inspect(channel)) {
+        is InspectResult.Complete -> result.validLength
+        is InspectResult.TruncatedTail -> result.validLength
+        is InspectResult.Malformed, InspectResult.NoCompleteFragment -> null
+    }
+
+    /** Truncates a trailing incomplete fragment in place; returns true only if the file was shortened. */
     fun trimTrailingIncompleteFragment(channel: SeekableByteChannel): Boolean {
-        val currentSize = channel.size()
-        val validLength = findLastCompleteLength(channel) ?: return false
-        if (validLength < currentSize) {
-            channel.truncate(validLength)
+        val result = inspect(channel) as? InspectResult.TruncatedTail ?: return false
+        if (result.validLength < channel.size()) {
+            channel.truncate(result.validLength)
             return true
         }
         return false
@@ -74,16 +130,19 @@ object FragmentedMp4TailRepair {
 
     /**
      * Scans complete `moof` boxes up to [validLength] and returns in-place patches for version-1
-     * `mvhd`, `tkhd`, `mdhd`, and the reserved `free`/`mehd` slot inside `mvex`. Returns empty
-     * when the file is not a recognizable version-1 fragmented MP4 or has no complete fragments.
+     * `mvhd`, `tkhd`, `mdhd`, the reserved `free`/`mehd` slot inside `mvex`, and a two-phase
+     * crash-safe `sidx` index (unless a `sidx` box already precedes the first `moof`).
+     *
+     * Presentation timestamps and durations include `trun` composition-time offsets.
      */
     fun computeDurationPatches(channel: SeekableByteChannel, validLength: Long = channel.size()): List<Patch> {
         if (validLength < 16L) return emptyList()
         val header = ByteBuffer.allocate(16)
         var offset = 0L
         var moovRange: LongRange? = null
-        var sidxSlotOffset = -1L
-        var sidxSlotSize = 0
+        var sawSidxBeforeMoof = false
+        var freeRunStart = -1L
+        var freeRunEnd = -1L
         var firstMoofOffset = -1L
         val completeMoofs = ArrayList<Triple<Long, Long, Long>>() // (payloadStart, moofEnd, fragmentTotalBytes)
         var pendingMoofStart = -1L
@@ -93,34 +152,41 @@ object FragmentedMp4TailRepair {
         while (offset + 8L <= validLength) {
             val box = readBoxHeader(channel, header, offset, validLength) ?: break
             if (box.size > validLength - offset) break
+            val boxEnd = offset + box.size
             when (box.type) {
-                "moov" -> moovRange = (offset + box.headerSize) until (offset + box.size)
+                "moov" -> moovRange = (offset + box.headerSize) until boxEnd
+                "sidx" -> {
+                    if (moovRange != null && firstMoofOffset < 0L) {
+                        sawSidxBeforeMoof = true
+                    }
+                }
                 "free" -> {
-                    if (moovRange != null &&
-                        firstMoofOffset < 0L &&
-                        sidxSlotOffset < 0L &&
-                        box.size >= (Mp4BoxWriter.SIDX_V1_HEADER_SIZE + Mp4BoxWriter.SIDX_ENTRY_SIZE + 8).toLong() &&
-                        box.size <= Int.MAX_VALUE.toLong()
-                    ) {
-                        sidxSlotOffset = offset
-                        sidxSlotSize = box.size.toInt()
+                    if (moovRange != null && firstMoofOffset < 0L && !sawSidxBeforeMoof) {
+                        val minSlot = (Mp4BoxWriter.SIDX_V1_HEADER_SIZE + Mp4BoxWriter.SIDX_ENTRY_SIZE + 8).toLong()
+                        if (freeRunStart >= 0L && offset == freeRunEnd) {
+                            // Coalesce contiguous free boxes (e.g. an interrupted split free slot).
+                            freeRunEnd = boxEnd
+                        } else if (box.size >= minSlot) {
+                            freeRunStart = offset
+                            freeRunEnd = boxEnd
+                        }
                     }
                 }
                 "moof" -> {
                     if (firstMoofOffset < 0L) firstMoofOffset = offset
                     pendingMoofStart = offset
                     pendingMoofPayloadStart = offset + box.headerSize
-                    pendingMoofEnd = offset + box.size
+                    pendingMoofEnd = boxEnd
                 }
                 "mdat" -> {
                     if (pendingMoofStart >= 0L) {
-                        val totalBytes = (offset + box.size) - pendingMoofStart
+                        val totalBytes = boxEnd - pendingMoofStart
                         completeMoofs.add(Triple(pendingMoofPayloadStart, pendingMoofEnd, totalBytes))
                         pendingMoofStart = -1L
                     }
                 }
             }
-            offset += box.size
+            offset = boxEnd
         }
 
         val moov = moovRange ?: return emptyList()
@@ -156,31 +222,30 @@ object FragmentedMp4TailRepair {
 
         if (mvhdTimescale <= 0L || mvhdDurationOffset < 0L || trackTimescales.isEmpty()) return emptyList()
 
-        // Compute end tick per track and per-fragment sidx entries across complete moofs.
+        // Compute presentation end tick per track and per-fragment timing across complete moofs.
         val trackEndTicks = LinkedHashMap<Int, Long>()
         val refTrackId = trackTimescales.keys.first()
         val refTimescale = trackTimescales[refTrackId] ?: return emptyList()
-        val sidxEntries = ArrayList<SegmentIndexEntry>(completeMoofs.size)
-        var earliestPtsTicks = -1L
+        val sidxRecords = ArrayList<Triple<Long, Long, Long>>(completeMoofs.size) // (size, startPts, endPts)
 
         for ((moofPayloadStart, moofEnd, fragmentTotalBytes) in completeMoofs) {
-            val fragDurations = LinkedHashMap<Int, Pair<Long, Long>>() // trackId -> (baseDecodeTime, durationSum)
-            scanMoofTrackDurations(channel, header, moofPayloadStart, moofEnd, trackEndTicks, fragDurations)
-            val refEntry = fragDurations[refTrackId]
-            val segDur = if (refEntry != null) {
-                if (earliestPtsTicks < 0L) earliestPtsTicks = refEntry.first
-                refEntry.second
+            val fragTimings = LinkedHashMap<Int, FragmentTrackTiming>()
+            scanMoofTrackDurations(channel, header, moofPayloadStart, moofEnd, trackEndTicks, fragTimings)
+            val refTiming = fragTimings[refTrackId]
+            val (startPts, endPts) = if (refTiming != null) {
+                refTiming.startPtsTicks to refTiming.endPtsTicks
             } else {
-                val otherEntry = fragDurations.entries.firstOrNull()
+                val otherEntry = fragTimings.entries.firstOrNull()
                 if (otherEntry != null) {
                     val otherScale = trackTimescales[otherEntry.key] ?: refTimescale
-                    if (earliestPtsTicks < 0L) earliestPtsTicks = rescaleTicks(otherEntry.value.first, otherScale, refTimescale)
-                    rescaleTicks(otherEntry.value.second, otherScale, refTimescale)
+                    val s = rescaleTicks(otherEntry.value.startPtsTicks, otherScale, refTimescale)
+                    val e = rescaleTicks(otherEntry.value.endPtsTicks, otherScale, refTimescale)
+                    s to maxOf(e, s + 1L)
                 } else {
-                    1L
+                    0L to 1L
                 }
             }
-            sidxEntries.add(SegmentIndexEntry(fragmentTotalBytes, segDur.coerceAtLeast(1L)))
+            sidxRecords.add(Triple(fragmentTotalBytes, startPts, maxOf(endPts, startPts + 1L)))
         }
         if (trackEndTicks.isEmpty()) return emptyList()
 
@@ -199,19 +264,44 @@ object FragmentedMp4TailRepair {
         if (mehdOffset >= 0L) {
             patches.add(Patch(mehdOffset, Mp4BoxWriter.buildMehdV1(maxMovieDuration)))
         }
-        if (sidxSlotOffset >= 0L && sidxSlotOffset + sidxSlotSize == firstMoofOffset && sidxEntries.isNotEmpty()) {
-            Mp4BoxWriter.buildSidxPatchForSlot(
+
+        val slotSizeLong = if (freeRunStart >= 0L && freeRunEnd == firstMoofOffset) freeRunEnd - freeRunStart else 0L
+        if (!sawSidxBeforeMoof &&
+            slotSizeLong >= (Mp4BoxWriter.SIDX_V1_HEADER_SIZE + Mp4BoxWriter.SIDX_ENTRY_SIZE + 8).toLong() &&
+            slotSizeLong <= Int.MAX_VALUE.toLong() &&
+            sidxRecords.isNotEmpty()
+        ) {
+            val earliestPts = sidxRecords[0].second
+            val sidxEntries = ArrayList<SegmentIndexEntry>(sidxRecords.size)
+            for (i in sidxRecords.indices) {
+                val (fragBytes, curStart, curEnd) = sidxRecords[i]
+                val span = if (i + 1 < sidxRecords.size) {
+                    maxOf(curEnd - curStart, sidxRecords[i + 1].second - curStart)
+                } else {
+                    curEnd - curStart
+                }
+                sidxEntries.add(SegmentIndexEntry(fragBytes, span.coerceAtLeast(1L)))
+            }
+            Mp4BoxWriter.buildStagedSidxWriteForSlot(
+                slotOffset = freeRunStart,
                 referenceTrackId = refTrackId,
                 timescale = refTimescale.toInt(),
-                earliestPresentationTime = earliestPtsTicks.coerceAtLeast(0L),
+                earliestPresentationTime = earliestPts,
                 entries = sidxEntries,
-                slotSize = sidxSlotSize,
-            )?.let { sidxPatch ->
-                patches.add(Patch(sidxSlotOffset, sidxPatch))
+                slotSize = slotSizeLong.toInt(),
+            )?.let { staged ->
+                // Stage 1: write payload + trailing free header and sync.
+                patches.add(Patch(staged.bodyOffset, staged.bodyBytes, syncAfter = true))
+                // Stage 2: switch the 8-byte header from [slotSize]["free"] to [sidxSize]["sidx"] and sync.
+                patches.add(Patch(staged.headerOffset, staged.headerBytes, syncAfter = true))
             }
         }
         return patches
     }
+
+    private data class FragmentTrackTiming(val startPtsTicks: Long, val endPtsTicks: Long)
+
+    private data class TrunTiming(val decodeDurationSum: Long, val minPtsOffset: Long, val maxEndPtsOffset: Long, val hasSamples: Boolean)
 
     private fun parseTrak(
         channel: SeekableByteChannel,
@@ -283,7 +373,7 @@ object FragmentedMp4TailRepair {
         start: Long,
         end: Long,
         trackEndTicks: MutableMap<Int, Long>,
-        fragDurations: MutableMap<Int, Pair<Long, Long>>,
+        fragTimings: MutableMap<Int, FragmentTrackTiming>,
     ) {
         var pos = start
         while (pos + 8L <= end) {
@@ -291,7 +381,7 @@ object FragmentedMp4TailRepair {
             val payloadStart = pos + box.headerSize
             val boxEnd = pos + box.size
             if (box.type == "traf") {
-                scanTraf(channel, header, payloadStart, boxEnd, trackEndTicks, fragDurations)
+                scanTraf(channel, header, payloadStart, boxEnd, trackEndTicks, fragTimings)
             }
             pos = boxEnd
         }
@@ -303,11 +393,14 @@ object FragmentedMp4TailRepair {
         start: Long,
         end: Long,
         trackEndTicks: MutableMap<Int, Long>,
-        fragDurations: MutableMap<Int, Pair<Long, Long>>,
+        fragTimings: MutableMap<Int, FragmentTrackTiming>,
     ) {
         var trackId = -1
         var baseDecodeTime = 0L
-        var durationSum = 0L
+        var decodeCursor = 0L
+        var minPts = Long.MAX_VALUE
+        var maxEndPts = 0L
+        var sawSamples = false
         var pos = start
         while (pos + 8L <= end) {
             val box = readBoxHeader(channel, header, pos, end) ?: break
@@ -332,22 +425,32 @@ object FragmentedMp4TailRepair {
                 "trun" -> {
                     if (len in 8..1_048_576) {
                         val data = readBytes(channel, payloadStart, len)
-                        durationSum += sumTrunDurations(data)
+                        val trun = scanTrunTiming(data)
+                        if (trun.hasSamples) {
+                            sawSamples = true
+                            val runMinPts = baseDecodeTime + decodeCursor + trun.minPtsOffset
+                            val runMaxEndPts = baseDecodeTime + decodeCursor + trun.maxEndPtsOffset
+                            if (runMinPts < minPts) minPts = runMinPts
+                            if (runMaxEndPts > maxEndPts) maxEndPts = runMaxEndPts
+                        }
+                        decodeCursor += trun.decodeDurationSum
                     }
                 }
             }
             pos = boxEnd
         }
         if (trackId > 0) {
-            fragDurations[trackId] = baseDecodeTime to durationSum
-            val endTick = baseDecodeTime + durationSum
+            val startPts = if (sawSamples) minPts.coerceAtLeast(0L) else baseDecodeTime
+            val endPts = maxOf(baseDecodeTime + decodeCursor, maxEndPts)
+            fragTimings[trackId] = FragmentTrackTiming(startPts, endPts)
             val prev = trackEndTicks[trackId] ?: 0L
-            if (endTick > prev) trackEndTicks[trackId] = endTick
+            if (endPts > prev) trackEndTicks[trackId] = endPts
         }
     }
 
-    private fun sumTrunDurations(data: ByteArray): Long {
-        if (data.size < 8) return 0L
+    private fun scanTrunTiming(data: ByteArray): TrunTiming {
+        if (data.size < 8) return TrunTiming(0L, 0L, 0L, hasSamples = false)
+        val version = data[0].toInt() and 0xFF
         val flags = ((data[1].toInt() and 0xFF) shl 16) or ((data[2].toInt() and 0xFF) shl 8) or (data[3].toInt() and 0xFF)
         val count = readUInt32(data, 4).toInt()
         var idx = 8
@@ -358,42 +461,101 @@ object FragmentedMp4TailRepair {
         val hasFlags = flags and 0x000400 != 0
         val hasCts = flags and 0x000800 != 0
         val stride = (if (hasDuration) 4 else 0) + (if (hasSize) 4 else 0) + (if (hasFlags) 4 else 0) + (if (hasCts) 4 else 0)
-        if (!hasDuration || stride == 0) return 0L
-        var sum = 0L
+        if (count <= 0 || stride == 0) return TrunTiming(0L, 0L, 0L, hasSamples = false)
+
+        var dtsCursor = 0L
+        var minPts = Long.MAX_VALUE
+        var maxEndPts = Long.MIN_VALUE
+        var samplesRead = 0
         for (i in 0 until count) {
             if (idx + stride > data.size) break
-            sum += readUInt32(data, idx)
+            var cursor = idx
+            val dur = if (hasDuration) {
+                val d = readUInt32(data, cursor)
+                cursor += 4
+                d
+            } else {
+                0L
+            }
+            if (hasSize) cursor += 4
+            if (hasFlags) cursor += 4
+            val cts = if (hasCts) {
+                if (version == 1) readInt32(data, cursor).toLong() else readUInt32(data, cursor)
+            } else {
+                0L
+            }
+            val pts = dtsCursor + cts
+            if (pts < minPts) minPts = pts
+            val endPts = pts + dur
+            if (endPts > maxEndPts) maxEndPts = endPts
+            dtsCursor += dur
+            samplesRead++
             idx += stride
         }
-        return sum
+        return if (samplesRead > 0) {
+            TrunTiming(dtsCursor, minPts, maxEndPts, hasSamples = true)
+        } else {
+            TrunTiming(0L, 0L, 0L, hasSamples = false)
+        }
     }
 
     private data class BoxHeader(val type: String, val size: Long, val headerSize: Long)
 
-    private fun readBoxHeader(channel: SeekableByteChannel, header: ByteBuffer, offset: Long, limit: Long): BoxHeader? {
-        if (offset + 8L > limit) return null
+    private sealed class HeaderRead {
+        data class Valid(val header: BoxHeader) : HeaderRead()
+        data object Truncated : HeaderRead()
+        data class Malformed(val reason: String) : HeaderRead()
+    }
+
+    private fun readBoxHeaderStrict(channel: SeekableByteChannel, header: ByteBuffer, offset: Long, limit: Long): HeaderRead {
+        if (offset + 8L > limit) return HeaderRead.Truncated
         (header as Buffer).clear()
         (header as Buffer).limit(8)
         channel.position(offset)
-        if (readFully(channel, header) < 8) return null
+        if (readFully(channel, header) < 8) return HeaderRead.Truncated
         (header as Buffer).flip()
         val size32 = header.int.toLong() and 0xFFFF_FFFFL
-        val type = String(byteArrayOf(header.get(), header.get(), header.get(), header.get()), Charsets.US_ASCII)
+        val typeBytes = byteArrayOf(header.get(), header.get(), header.get(), header.get())
+        for (b in typeBytes) {
+            val v = b.toInt() and 0xFF
+            if (v !in 0x20..0x7E) {
+                return HeaderRead.Malformed("Non-printable box type byte 0x${v.toString(16)} at $offset")
+            }
+        }
+        val type = String(typeBytes, Charsets.US_ASCII)
         return when (size32) {
-            0L -> BoxHeader(type, limit - offset, 8L)
+            0L -> {
+                if (type in ZERO_SIZE_FORBIDDEN_TYPES) {
+                    HeaderRead.Malformed("Zero-sized '$type' box at $offset")
+                } else {
+                    HeaderRead.Valid(BoxHeader(type, limit - offset, 8L))
+                }
+            }
             1L -> {
-                if (offset + 16L > limit) return null
+                if (offset + 16L > limit) return HeaderRead.Truncated
                 (header as Buffer).clear()
                 (header as Buffer).limit(8)
-                if (readFully(channel, header) < 8) return null
+                if (readFully(channel, header) < 8) return HeaderRead.Truncated
                 (header as Buffer).flip()
                 val size64 = header.long
-                if (size64 < 16L) return null
-                BoxHeader(type, size64, 16L)
+                if (size64 < 16L) {
+                    HeaderRead.Malformed("Invalid 64-bit box size $size64 for '$type' at $offset")
+                } else {
+                    HeaderRead.Valid(BoxHeader(type, size64, 16L))
+                }
             }
-            else -> if (size32 < 8L) null else BoxHeader(type, size32, 8L)
+            else -> {
+                if (size32 < 8L) {
+                    HeaderRead.Malformed("Invalid 32-bit box size $size32 for '$type' at $offset")
+                } else {
+                    HeaderRead.Valid(BoxHeader(type, size32, 8L))
+                }
+            }
         }
     }
+
+    private fun readBoxHeader(channel: SeekableByteChannel, header: ByteBuffer, offset: Long, limit: Long): BoxHeader? =
+        (readBoxHeaderStrict(channel, header, offset, limit) as? HeaderRead.Valid)?.header
 
     private fun readBytes(channel: SeekableByteChannel, offset: Long, count: Int): ByteArray {
         val bytes = ByteArray(count)
@@ -413,16 +575,19 @@ object FragmentedMp4TailRepair {
         return total
     }
 
-    private fun readUInt32(data: ByteArray, offset: Int): Long = ((data[offset].toLong() and 0xFF) shl 24) or
-        ((data[offset + 1].toLong() and 0xFF) shl 16) or
-        ((data[offset + 2].toLong() and 0xFF) shl 8) or
-        (data[offset + 3].toLong() and 0xFF)
+    private fun readInt32(data: ByteArray, offset: Int): Int = ((data[offset].toInt() and 0xFF) shl 24) or
+        ((data[offset + 1].toInt() and 0xFF) shl 16) or
+        ((data[offset + 2].toInt() and 0xFF) shl 8) or
+        (data[offset + 3].toInt() and 0xFF)
+
+    private fun readUInt32(data: ByteArray, offset: Int): Long = readInt32(data, offset).toLong() and 0xFFFF_FFFFL
 
     private fun readUInt64(data: ByteArray, offset: Int): Long = (readUInt32(data, offset) shl 32) or readUInt32(data, offset + 4)
 
     private fun encodeUInt64(value: Long): ByteArray = ByteBuffer.allocate(8).putLong(value).array()
 
     private fun rescaleTicks(ticks: Long, fromScale: Long, toScale: Long): Long {
+        if (fromScale == toScale) return ticks
         val seconds = ticks / fromScale
         val rem = ticks % fromScale
         return seconds * toScale + (rem * toScale + fromScale / 2L) / fromScale

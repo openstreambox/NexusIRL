@@ -20,15 +20,24 @@ import java.nio.channels.WritableByteChannel
  * box inside `mvex`. On a write error (e.g. disk full), truncates any half-written fragment back
  * to the end of the last complete fragment so everything written so far stays playable.
  */
+/** Thrown when a pending video fragment hits the duration or byte cap without a new keyframe. */
+class FragmentBufferLimitException(message: String) : IOException(message)
+
 class FragmentedMp4Writer(
     private val channel: WritableByteChannel,
     private val targetFragmentDurationUs: Long = DEFAULT_FRAGMENT_DURATION_US,
     private val syncOnFlush: Boolean = true,
     private val creationTimeSeconds: Long = Mp4BoxWriter.currentMp4TimeSeconds(),
+    /** Hard cap on how much media can buffer without a keyframe (seconds). */
+    private val maxPendingFragmentDurationUs: Long = DEFAULT_MAX_PENDING_FRAGMENT_DURATION_US,
+    /** Hard cap on how much media can buffer without a keyframe (bytes). */
+    private val maxPendingFragmentBytes: Long = DEFAULT_MAX_PENDING_FRAGMENT_BYTES,
     /** Optional hook notified with the init segment and each complete fragment (foundation for replay). */
     private val onSegmentWritten: ((isInit: Boolean, bytes: ByteArray) -> Unit)? = null,
 ) {
     private data class QueuedSample(val data: ByteArray, val presentationUs: Long, val isKeyFrame: Boolean)
+
+    private data class SidxFragmentRecord(val referencedSize: Long, val startPtsTicks: Long, val endPtsTicks: Long)
 
     private var videoTrack: Mp4VideoTrackConfig? = null
     private var audioTrack: Mp4AudioTrackConfig? = null
@@ -52,22 +61,24 @@ class FragmentedMp4Writer(
     val hasPlayableOutput: Boolean
         get() = flushedFragments > 0
 
-    // Timeline state established when the first fragment is flushed.
+    // Timeline state committed ONLY after a fragment is written and synced.
     private var originUs: Long = Long.MIN_VALUE
     private var videoHasEmitted = false
     private var videoReorderDelayTicks: Long = 0L
     private var videoNextDtsTicks: Long = 0L
     private var videoLastDurationTicks: Long = 0L
+    private var videoMaxEndPtsTicks: Long = 0L
     private var audioHasEmitted = false
     private var audioNextDtsTicks: Long = 0L
     private var audioLastDurationTicks: Long = 0L
+    private var audioMaxEndPtsTicks: Long = 0L
 
     private val pendingVideo = ArrayList<QueuedSample>()
     private val pendingAudio = ArrayList<QueuedSample>()
+    private var pendingBytes: Long = 0L
 
     private val randomAccess = LinkedHashMap<Int, ArrayList<RandomAccessEntry>>()
-    private val sidxEntries = ArrayList<SegmentIndexEntry>()
-    private var sidxEarliestPtsTicks: Long = -1L
+    private val sidxRecords = ArrayList<SidxFragmentRecord>()
 
     /**
      * Cut on a keyframe once a fragment reaches 75% of the target duration (1.5 s for a 2 s target)
@@ -160,14 +171,22 @@ class FragmentedMp4Writer(
             if (presentationUs - fragmentStartUs >= minKeyframeCutUs) {
                 flushFragment(nextVideoKeyFrameUs = presentationUs)
             }
+        } else {
+            enforcePendingBufferLimit(incomingBytes = payload.size.toLong(), incomingUs = presentationUs)
         }
 
         pendingVideo.add(QueuedSample(payload, presentationUs, isKeyFrame))
+        pendingBytes += payload.size.toLong()
     }
 
     @Throws(IOException::class)
     private fun writeAudioSample(data: ByteArray, presentationUs: Long) {
-        pendingAudio.add(QueuedSample(data.copyOf(), presentationUs, isKeyFrame = true))
+        if (pendingVideo.isNotEmpty()) {
+            enforcePendingBufferLimit(incomingBytes = data.size.toLong(), incomingUs = presentationUs)
+        }
+        val copy = data.copyOf()
+        pendingAudio.add(QueuedSample(copy, presentationUs, isKeyFrame = true))
+        pendingBytes += copy.size.toLong()
         // When no video samples are buffered (audio-only recording, or audio-only start before video
         // arrives), cut fragments on audio duration so nothing buffers unboundedly and audio is crash-safe.
         if (pendingVideo.isEmpty() && pendingAudio.size >= 2) {
@@ -175,10 +194,35 @@ class FragmentedMp4Writer(
             if (spanUs >= targetFragmentDurationUs) {
                 val splitUs = presentationUs
                 val nextAudio = pendingAudio.removeAt(pendingAudio.lastIndex)
+                pendingBytes -= nextAudio.data.size.toLong()
                 flushAudioBefore(splitUs, knownNextAudioUs = nextAudio.presentationUs)
                 pendingAudio.add(nextAudio)
+                pendingBytes += nextAudio.data.size.toLong()
             }
         }
+    }
+
+    /**
+     * Prevents unbounded buffering when an encoder stops producing keyframes: flushes the buffered
+     * decodable fragment (which begins at a keyframe) and ends recording cleanly via
+     * [FragmentBufferLimitException].
+     */
+    @Throws(IOException::class)
+    private fun enforcePendingBufferLimit(incomingBytes: Long, incomingUs: Long) {
+        if (pendingVideo.isEmpty()) return
+        val fragmentStartUs = pendingVideo.minOf { it.presentationUs }
+        val spanUs = incomingUs - fragmentStartUs
+        val exceedsTime = maxPendingFragmentDurationUs > 0L && spanUs >= maxPendingFragmentDurationUs
+        val exceedsBytes = maxPendingFragmentBytes > 0L && pendingBytes + incomingBytes > maxPendingFragmentBytes
+        if (!exceedsTime && !exceedsBytes) return
+        flushFragment(nextVideoKeyFrameUs = null)
+        writeFailed = true
+        val reason = if (exceedsTime) {
+            "No keyframe for ${spanUs / 1_000L} ms (limit ${maxPendingFragmentDurationUs / 1_000L} ms)"
+        } else {
+            "Pending fragment reached $pendingBytes bytes without a keyframe (limit $maxPendingFragmentBytes bytes)"
+        }
+        throw FragmentBufferLimitException(reason)
     }
 
     /**
@@ -220,6 +264,9 @@ class FragmentedMp4Writer(
             pendingAudio.subList(0, splitIndex).clear()
             nextAudioUs = pendingAudio.firstOrNull()?.presentationUs ?: knownNextAudioUs
         }
+        for (sample in toFlush) {
+            pendingBytes -= sample.data.size.toLong()
+        }
         if (toFlush.isEmpty()) return
         emitFragment(emptyList(), nextVideoKeyFrameUs = null, audioSamples = toFlush, nextAudioUs = nextAudioUs)
     }
@@ -252,6 +299,12 @@ class FragmentedMp4Writer(
             pendingAudio.clear()
             nextAudioUs = null
         }
+        for (sample in videoToFlush) {
+            pendingBytes -= sample.data.size.toLong()
+        }
+        for (sample in audioToFlush) {
+            pendingBytes -= sample.data.size.toLong()
+        }
 
         if (videoToFlush.isEmpty() && audioToFlush.isEmpty()) return
         emitFragment(videoToFlush, nextVideoKeyFrameUs, audioToFlush, nextAudioUs)
@@ -264,14 +317,20 @@ class FragmentedMp4Writer(
         audioSamples: List<QueuedSample>,
         nextAudioUs: Long?,
     ) {
-        ensureOriginInitialized(videoSamples, audioSamples)
+        val (candidateOriginUs, candidateInitReorderDelay) = computeInitialOrigin(videoSamples, audioSamples)
 
         val trackFragments = ArrayList<TrackFragment>(2)
         val pendingAccessEntries = ArrayList<Pair<Int, RandomAccessEntry>>(2)
 
         val videoCfg = videoTrack
-        if (videoCfg != null && videoSamples.isNotEmpty()) {
-            val built = buildVideoTrackFragment(videoCfg, videoSamples, nextVideoKeyFrameUs)
+        val builtVideo = if (videoCfg != null && videoSamples.isNotEmpty()) {
+            val built = buildVideoTrackFragment(
+                cfg = videoCfg,
+                samples = videoSamples,
+                nextKeyFrameUs = nextVideoKeyFrameUs,
+                fragmentOriginUs = candidateOriginUs,
+                initialReorderDelayTicks = candidateInitReorderDelay,
+            )
             trackFragments.add(built.fragment)
             if (built.firstSyncIndex >= 0) {
                 pendingAccessEntries.add(
@@ -283,32 +342,37 @@ class FragmentedMp4Writer(
                     ),
                 )
             }
+            built
+        } else {
+            null
         }
 
         val audioCfg = audioTrack
-        if (audioCfg != null && audioSamples.isNotEmpty()) {
-            val built = buildAudioTrackFragment(audioCfg, audioSamples, nextAudioUs)
-            trackFragments.add(built)
+        val builtAudio = if (audioCfg != null && audioSamples.isNotEmpty()) {
+            val built = buildAudioTrackFragment(audioCfg, audioSamples, nextAudioUs, candidateOriginUs)
+            trackFragments.add(built.fragment)
             pendingAccessEntries.add(
                 audioCfg.trackId to RandomAccessEntry(
-                    time = built.baseMediaDecodeTime,
+                    time = built.fragment.baseMediaDecodeTime,
                     moofOffset = 0L,
                     trafNumber = trackFragments.size,
                     sampleNumber = 1,
                 ),
             )
+            built
+        } else {
+            null
         }
 
         if (trackFragments.isEmpty()) return
 
-        val initBytesToWrite: ByteArray? = if (!initWritten) {
+        val candidateInitLayout: InitSegment? = if (!initWritten) {
             val slotSize = if (channel is SeekableByteChannel) Mp4BoxWriter.DEFAULT_SIDX_SLOT_SIZE else 0
-            val init = Mp4BoxWriter.buildInitSegment(videoTrack, audioTrack, creationTimeSeconds, sidxSlotSize = slotSize)
-            initLayout = init
-            init.bytes
+            Mp4BoxWriter.buildInitSegment(videoTrack, audioTrack, creationTimeSeconds, sidxSlotSize = slotSize)
         } else {
             null
         }
+        val initBytesToWrite = candidateInitLayout?.bytes
 
         val seq = sequenceNumber + 1L
         val moof = Mp4BoxWriter.buildMoof(seq, trackFragments)
@@ -339,9 +403,32 @@ class FragmentedMp4Writer(
             throw e
         }
 
-        if (initBytesToWrite != null) {
+        // Commit ALL timeline, layout, and index state ONLY after write + sync succeeded.
+        if (originUs == Long.MIN_VALUE) {
+            originUs = candidateOriginUs
+            videoReorderDelayTicks = candidateInitReorderDelay
+        }
+        if (builtVideo != null) {
+            videoReorderDelayTicks = builtVideo.newReorderDelayTicks
+            videoLastDurationTicks = builtVideo.newLastDurationTicks
+            videoNextDtsTicks = builtVideo.newNextDtsTicks
+            if (builtVideo.endPtsTicks > videoMaxEndPtsTicks) {
+                videoMaxEndPtsTicks = builtVideo.endPtsTicks
+            }
+            videoHasEmitted = true
+        }
+        if (builtAudio != null) {
+            audioLastDurationTicks = builtAudio.newLastDurationTicks
+            audioNextDtsTicks = builtAudio.newNextDtsTicks
+            if (builtAudio.endPtsTicks > audioMaxEndPtsTicks) {
+                audioMaxEndPtsTicks = builtAudio.endPtsTicks
+            }
+            audioHasEmitted = true
+        }
+        if (candidateInitLayout != null) {
+            initLayout = candidateInitLayout
             initWritten = true
-            onSegmentWritten?.invoke(true, initBytesToWrite)
+            onSegmentWritten?.invoke(true, candidateInitLayout.bytes)
         }
         sequenceNumber = seq
         lastGoodFileLength = bytesWritten
@@ -350,7 +437,7 @@ class FragmentedMp4Writer(
             randomAccess[trackId]?.add(entry.copy(moofOffset = moofOffset))
         }
         val fragmentTotalBytes = moof.size.toLong() + mdatHeader.size.toLong() + mdatPayloadBytes
-        recordSidxFragment(trackFragments, fragmentTotalBytes)
+        recordSidxFragment(builtVideo, builtAudio, fragmentTotalBytes)
         if (onSegmentWritten != null) {
             val fragmentBytes = ByteArray(moof.size + mdatHeader.size + mdatPayloadBytes.toInt())
             var pos = 0
@@ -368,11 +455,12 @@ class FragmentedMp4Writer(
         }
     }
 
-    private fun ensureOriginInitialized(videoSamples: List<QueuedSample>, audioSamples: List<QueuedSample>) {
-        if (originUs != Long.MIN_VALUE) return
+    private fun computeInitialOrigin(videoSamples: List<QueuedSample>, audioSamples: List<QueuedSample>): Pair<Long, Long> {
+        if (originUs != Long.MIN_VALUE) return originUs to videoReorderDelayTicks
 
         val videoCfg = videoTrack
         var videoMinStartUs = Long.MAX_VALUE
+        var reorderDelayTicks = 0L
         if (videoCfg != null && videoSamples.isNotEmpty()) {
             val firstVideoUs = videoSamples.minOf { it.presentationUs }
             // Compute B-frame reorder delay in ticks so DTS <= PTS on every frame in fragment 1
@@ -386,38 +474,62 @@ class FragmentedMp4Writer(
                 val delay = sortedPtsTicks[i] - rawPtsTicks[i]
                 if (delay > maxDelayTicks) maxDelayTicks = delay
             }
-            videoReorderDelayTicks = maxDelayTicks
+            reorderDelayTicks = maxDelayTicks
             val delayUs = (maxDelayTicks * 1_000_000L + videoCfg.timescale / 2) / videoCfg.timescale
             videoMinStartUs = firstVideoUs - delayUs
         }
 
         val audioMinStartUs = audioSamples.firstOrNull()?.presentationUs ?: Long.MAX_VALUE
-        originUs = minOf(videoMinStartUs, audioMinStartUs)
+        return minOf(videoMinStartUs, audioMinStartUs) to reorderDelayTicks
     }
 
-    private data class BuiltVideoFragment(val fragment: TrackFragment, val firstSyncIndex: Int, val firstSyncPtsTicks: Long)
+    private data class BuiltVideoFragment(
+        val fragment: TrackFragment,
+        val firstSyncIndex: Int,
+        val firstSyncPtsTicks: Long,
+        val startPtsTicks: Long,
+        val endPtsTicks: Long,
+        val newReorderDelayTicks: Long,
+        val newLastDurationTicks: Long,
+        val newNextDtsTicks: Long,
+    )
 
-    private fun buildVideoTrackFragment(cfg: Mp4VideoTrackConfig, samples: List<QueuedSample>, nextKeyFrameUs: Long?): BuiltVideoFragment {
+    private data class BuiltAudioFragment(
+        val fragment: TrackFragment,
+        val startPtsTicks: Long,
+        val endPtsTicks: Long,
+        val newLastDurationTicks: Long,
+        val newNextDtsTicks: Long,
+    )
+
+    private fun buildVideoTrackFragment(
+        cfg: Mp4VideoTrackConfig,
+        samples: List<QueuedSample>,
+        nextKeyFrameUs: Long?,
+        fragmentOriginUs: Long,
+        initialReorderDelayTicks: Long,
+    ): BuiltVideoFragment {
         val timescale = cfg.timescale.toLong()
         val ptsTicks = LongArray(samples.size) { i ->
-            usToTicks(samples[i].presentationUs - originUs, timescale)
+            usToTicks(samples[i].presentationUs - fragmentOriginUs, timescale)
         }
         val sortedPts = ptsTicks.copyOf().also { it.sort() }
 
-        if (!videoHasEmitted && videoReorderDelayTicks == 0L) {
+        var effectiveReorderDelay = initialReorderDelayTicks
+        if (!videoHasEmitted && effectiveReorderDelay == 0L) {
             var maxDelay = 0L
             for (i in ptsTicks.indices) {
                 val delay = sortedPts[i] - ptsTicks[i]
                 if (delay > maxDelay) maxDelay = delay
             }
             // Clamp by sortedPts[0] so baseMediaDecodeTime stays >= 0 even when video starts after audio.
-            videoReorderDelayTicks = minOf(maxDelay, sortedPts[0].coerceAtLeast(0L))
+            effectiveReorderDelay = minOf(maxDelay, sortedPts[0].coerceAtLeast(0L))
         }
 
         // Assign strictly monotonic DTS from sorted PTS shifted by the track's reorder delay.
         val dtsTicks = LongArray(samples.size)
         for (i in samples.indices) {
-            val targetDts = sortedPts[i] - videoReorderDelayTicks
+            val targetDts = sortedPts[i] - effectiveReorderDelay
             dtsTicks[i] = when {
                 i == 0 && !videoHasEmitted -> targetDts.coerceAtLeast(0L)
                 i == 0 -> maxOf(videoNextDtsTicks, targetDts)
@@ -428,38 +540,54 @@ class FragmentedMp4Writer(
         val baseDts = dtsTicks[0]
         val defaultDuration = inferVideoFallbackDuration(dtsTicks, timescale)
         val nextFragmentDts = if (nextKeyFrameUs != null) {
-            usToTicks(nextKeyFrameUs - originUs, timescale) - videoReorderDelayTicks
+            usToTicks(nextKeyFrameUs - fragmentOriginUs, timescale) - effectiveReorderDelay
         } else {
             null
         }
+        // Keep 32-bit trun sample_duration bounded; large jumps (> 60 s, e.g. 15 h) are carried by the next fragment's 64-bit tfdt.
+        val maxInterFragmentDuration = minOf(0x7FFF_FFFFL, timescale * MAX_INTER_FRAGMENT_GAP_SECONDS)
 
         val outSamples = ArrayList<FragmentSample>(samples.size)
         var firstSyncIndex = -1
         var firstSyncPts = baseDts
+        var lastDur = videoLastDurationTicks
+        var minPts = Long.MAX_VALUE
+        var maxEndPts = 0L
         for (i in samples.indices) {
-            val duration = when {
+            val rawDuration = when {
                 i + 1 < samples.size -> (dtsTicks[i + 1] - dtsTicks[i]).coerceAtLeast(1L)
-                nextFragmentDts != null && nextFragmentDts > dtsTicks[i] -> nextFragmentDts - dtsTicks[i]
+                nextFragmentDts != null &&
+                    nextFragmentDts > dtsTicks[i] &&
+                    (nextFragmentDts - dtsTicks[i]) <= maxInterFragmentDuration -> nextFragmentDts - dtsTicks[i]
                 else -> defaultDuration
             }
+            val duration = rawDuration.coerceIn(1L, 0xFFFF_FFFFL)
             val ctsOffset = (ptsTicks[i] - dtsTicks[i]).toInt()
+            val samplePts = dtsTicks[i] + ctsOffset.toLong()
+            if (samplePts < minPts) minPts = samplePts
+            val sampleEndPts = samplePts + duration
+            if (sampleEndPts > maxEndPts) maxEndPts = sampleEndPts
             val sample = samples[i]
             if (firstSyncIndex < 0 && sample.isKeyFrame) {
                 firstSyncIndex = i
                 firstSyncPts = ptsTicks[i]
             }
             outSamples.add(FragmentSample(sample.data, duration, sample.isKeyFrame, ctsOffset))
-            videoLastDurationTicks = duration
+            lastDur = duration
         }
 
         val totalDuration = outSamples.sumOf { it.duration }
-        videoNextDtsTicks = baseDts + totalDuration
-        videoHasEmitted = true
+        val endPts = maxOf(baseDts + totalDuration, maxEndPts)
 
         return BuiltVideoFragment(
             fragment = TrackFragment(cfg.trackId, baseDts, isVideo = true, samples = outSamples),
             firstSyncIndex = firstSyncIndex,
             firstSyncPtsTicks = firstSyncPts,
+            startPtsTicks = minPts.coerceAtLeast(0L),
+            endPtsTicks = endPts,
+            newReorderDelayTicks = effectiveReorderDelay,
+            newLastDurationTicks = lastDur,
+            newNextDtsTicks = baseDts + totalDuration,
         )
     }
 
@@ -467,17 +595,22 @@ class FragmentedMp4Writer(
         if (dtsTicks.size >= 2) {
             val span = dtsTicks[dtsTicks.lastIndex] - dtsTicks[0]
             val avg = span / (dtsTicks.size - 1)
-            if (avg > 0L) return avg
+            if (avg > 0L) return avg.coerceAtMost(0x7FFF_FFFFL)
         }
         if (videoLastDurationTicks > 0L) return videoLastDurationTicks
         return timescale / 30L // 33.3 ms fallback for a single-frame recording
     }
 
-    private fun buildAudioTrackFragment(cfg: Mp4AudioTrackConfig, samples: List<QueuedSample>, nextAudioUs: Long?): TrackFragment {
+    private fun buildAudioTrackFragment(
+        cfg: Mp4AudioTrackConfig,
+        samples: List<QueuedSample>,
+        nextAudioUs: Long?,
+        fragmentOriginUs: Long,
+    ): BuiltAudioFragment {
         val timescale = cfg.sampleRate.toLong()
         val dtsTicks = LongArray(samples.size)
         for (i in samples.indices) {
-            val targetTick = usToTicks(samples[i].presentationUs - originUs, timescale).coerceAtLeast(0L)
+            val targetTick = usToTicks(samples[i].presentationUs - fragmentOriginUs, timescale).coerceAtLeast(0L)
             dtsTicks[i] = when {
                 i == 0 && !audioHasEmitted -> targetTick
                 i == 0 -> maxOf(audioNextDtsTicks, targetTick)
@@ -486,31 +619,40 @@ class FragmentedMp4Writer(
         }
         val baseDts = dtsTicks[0]
         val defaultDuration = inferAudioFallbackDuration(dtsTicks)
-        val nextTick = nextAudioUs?.let { usToTicks(it - originUs, timescale) }
+        val nextTick = nextAudioUs?.let { usToTicks(it - fragmentOriginUs, timescale) }
+        val maxInterFragmentDuration = minOf(0x7FFF_FFFFL, timescale * MAX_INTER_FRAGMENT_GAP_SECONDS)
 
         val outSamples = ArrayList<FragmentSample>(samples.size)
+        var lastDur = audioLastDurationTicks
         for (i in samples.indices) {
-            val duration = when {
+            val rawDuration = when {
                 i + 1 < samples.size -> (dtsTicks[i + 1] - dtsTicks[i]).coerceAtLeast(1L)
-                nextTick != null && nextTick > dtsTicks[i] -> nextTick - dtsTicks[i]
+                nextTick != null &&
+                    nextTick > dtsTicks[i] &&
+                    (nextTick - dtsTicks[i]) <= maxInterFragmentDuration -> nextTick - dtsTicks[i]
                 else -> defaultDuration
             }
+            val duration = rawDuration.coerceIn(1L, 0xFFFF_FFFFL)
             outSamples.add(FragmentSample(samples[i].data, duration, isSync = true))
-            audioLastDurationTicks = duration
+            lastDur = duration
         }
 
         val totalDuration = outSamples.sumOf { it.duration }
-        audioNextDtsTicks = baseDts + totalDuration
-        audioHasEmitted = true
-
-        return TrackFragment(cfg.trackId, baseDts, isVideo = false, samples = outSamples)
+        val endTicks = baseDts + totalDuration
+        return BuiltAudioFragment(
+            fragment = TrackFragment(cfg.trackId, baseDts, isVideo = false, samples = outSamples),
+            startPtsTicks = baseDts,
+            endPtsTicks = endTicks,
+            newLastDurationTicks = lastDur,
+            newNextDtsTicks = endTicks,
+        )
     }
 
     private fun inferAudioFallbackDuration(dtsTicks: LongArray): Long {
         if (dtsTicks.size >= 2) {
             val span = dtsTicks[dtsTicks.lastIndex] - dtsTicks[0]
             val avg = span / (dtsTicks.size - 1)
-            if (avg > 0L) return avg
+            if (avg > 0L) return avg.coerceAtMost(0x7FFF_FFFFL)
         }
         if (audioLastDurationTicks > 0L) return audioLastDurationTicks
         return DEFAULT_AAC_FRAME_SAMPLES
@@ -537,8 +679,8 @@ class FragmentedMp4Writer(
         // Android MediaExtractor and MediaStore read mdhd/mvhd duration; ffprobe reads mehd/fragments.
         val seekable = channel as? SeekableByteChannel ?: return
         val layout = initLayout ?: return
-        val videoDurationTicks = if (videoHasEmitted) videoNextDtsTicks else 0L
-        val audioDurationTicks = if (audioHasEmitted) audioNextDtsTicks else 0L
+        val videoDurationTicks = if (videoHasEmitted) videoMaxEndPtsTicks else 0L
+        val audioDurationTicks = if (audioHasEmitted) audioMaxEndPtsTicks else 0L
         val videoDurationUs = videoTrack?.let { cfg ->
             if (videoHasEmitted) ticksToUs(videoDurationTicks, cfg.timescale.toLong()) else 0L
         } ?: 0L
@@ -581,51 +723,64 @@ class FragmentedMp4Writer(
         }
     }
 
-    private fun recordSidxFragment(trackFragments: List<TrackFragment>, fragmentTotalBytes: Long) {
+    private fun recordSidxFragment(builtVideo: BuiltVideoFragment?, builtAudio: BuiltAudioFragment?, fragmentTotalBytes: Long) {
         val refVideo = videoTrack
         val refAudio = audioTrack
-        val refTimescale = refVideo?.timescale ?: refAudio?.sampleRate ?: return
-        val refTrackId = refVideo?.trackId ?: refAudio?.trackId ?: return
-        val refFragment = trackFragments.firstOrNull { it.trackId == refTrackId }
-        val durationTicks = if (refFragment != null) {
-            if (sidxEarliestPtsTicks < 0L) {
-                val firstCts = refFragment.samples.firstOrNull()?.compositionTimeOffset ?: 0
-                sidxEarliestPtsTicks = (refFragment.baseMediaDecodeTime + firstCts).coerceAtLeast(0L)
+        val refTimescale = refVideo?.timescale?.toLong() ?: refAudio?.sampleRate?.toLong() ?: return
+        val (startPts, endPts) = when {
+            refVideo != null && builtVideo != null -> builtVideo.startPtsTicks to builtVideo.endPtsTicks
+            refVideo != null && builtAudio != null -> {
+                val otherScale = refAudio?.sampleRate?.toLong() ?: return
+                val startUs = ticksToUs(builtAudio.startPtsTicks, otherScale)
+                val endUs = ticksToUs(builtAudio.endPtsTicks, otherScale)
+                usToTicks(startUs, refTimescale) to usToTicks(endUs, refTimescale)
             }
-            refFragment.samples.sumOf { it.duration }
-        } else {
-            // Audio-only leading fragment in a video+audio recording: convert audio duration to video timescale.
-            val other = trackFragments.firstOrNull() ?: return
-            val otherScale = refAudio?.sampleRate?.toLong() ?: return
-            val otherDur = other.samples.sumOf { it.duration }
-            val otherUs = ticksToUs(otherDur, otherScale)
-            if (sidxEarliestPtsTicks < 0L) {
-                sidxEarliestPtsTicks = usToTicks(ticksToUs(other.baseMediaDecodeTime, otherScale), refTimescale.toLong())
-            }
-            usToTicks(otherUs, refTimescale.toLong())
+            builtAudio != null -> builtAudio.startPtsTicks to builtAudio.endPtsTicks
+            else -> return
         }
-        sidxEntries.add(SegmentIndexEntry(fragmentTotalBytes, durationTicks.coerceAtLeast(1L)))
+        sidxRecords.add(SidxFragmentRecord(fragmentTotalBytes, startPts, maxOf(endPts, startPts + 1L)))
     }
 
     private fun writeSidxBestEffort(seekable: SeekableByteChannel, layout: InitSegment) {
-        if (layout.sidxSlotOffset < 0 || layout.sidxSlotSize <= 0 || sidxEntries.isEmpty()) return
+        if (layout.sidxSlotOffset < 0 || layout.sidxSlotSize <= 0 || sidxRecords.isEmpty()) return
         val refTrackId = videoTrack?.trackId ?: audioTrack?.trackId ?: return
         val refTimescale = videoTrack?.timescale ?: audioTrack?.sampleRate ?: return
-        val patch = Mp4BoxWriter.buildSidxPatchForSlot(
+        val earliestPts = sidxRecords[0].startPtsTicks
+        val entries = ArrayList<SegmentIndexEntry>(sidxRecords.size)
+        for (i in sidxRecords.indices) {
+            val cur = sidxRecords[i]
+            val span = if (i + 1 < sidxRecords.size) {
+                maxOf(cur.endPtsTicks - cur.startPtsTicks, sidxRecords[i + 1].startPtsTicks - cur.startPtsTicks)
+            } else {
+                cur.endPtsTicks - cur.startPtsTicks
+            }
+            entries.add(SegmentIndexEntry(cur.referencedSize, span.coerceAtLeast(1L)))
+        }
+        val staged = Mp4BoxWriter.buildStagedSidxWriteForSlot(
+            slotOffset = layout.sidxSlotOffset.toLong(),
             referenceTrackId = refTrackId,
             timescale = refTimescale,
-            earliestPresentationTime = sidxEarliestPtsTicks.coerceAtLeast(0L),
-            entries = sidxEntries,
+            earliestPresentationTime = earliestPts,
+            entries = entries,
             slotSize = layout.sidxSlotSize,
         ) ?: return
-        writeAt(seekable, layout.sidxSlotOffset.toLong(), patch)
+        // Phase 1: write sidx body + trailing free header into the existing free payload and sync.
+        writeAt(seekable, staged.bodyOffset, staged.bodyBytes)
+        if (syncOnFlush) {
+            forceChannel()
+        }
+        // Phase 2: switch the 8-byte aligned box header from [slotSize]["free"] to [sidxSize]["sidx"].
+        writeAt(seekable, staged.headerOffset, staged.headerBytes)
     }
 
     private fun writeAt(seekable: SeekableByteChannel, offset: Long, bytes: ByteArray) {
         seekable.position(offset)
         val buf = ByteBuffer.wrap(bytes)
         while (buf.hasRemaining()) {
-            seekable.write(buf)
+            val n = seekable.write(buf)
+            if (n <= 0) {
+                throw IOException("Zero-byte write to MP4 output channel at offset $offset")
+            }
         }
     }
 
@@ -662,6 +817,9 @@ class FragmentedMp4Writer(
 
     companion object {
         const val DEFAULT_FRAGMENT_DURATION_US = 2_000_000L
+        const val DEFAULT_MAX_PENDING_FRAGMENT_DURATION_US = 8_000_000L
+        const val DEFAULT_MAX_PENDING_FRAGMENT_BYTES = 32L * 1024L * 1024L
+        private const val MAX_INTER_FRAGMENT_GAP_SECONDS = 60L
         private const val DEFAULT_AAC_FRAME_SAMPLES = 1024L
 
         /** Strips Annex-B start codes from parameter-set buffers (`csd-0`, `csd-1`). */

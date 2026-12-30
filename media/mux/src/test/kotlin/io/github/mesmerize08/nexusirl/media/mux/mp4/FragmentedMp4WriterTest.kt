@@ -577,7 +577,7 @@ class FragmentedMp4WriterTest {
         assertEquals(4_860_000_000L, ticks90k)
         assertEquals(fifteenHoursUs, FragmentedMp4Writer.ticksToUs(ticks90k, 90_000L))
 
-        // 3. Write a fragment with a 15-hour jump after fragment 1 and confirm ffprobe parses 64-bit tfdt cleanly.
+        // 3. Write a fragment with a 15-hour jump after fragment 1 and assert every 64-bit & 32-bit box value.
         val streams = Ffmpeg.generateElementaryStreams(dir, seconds = 4)
         val outFile = File(dir, "long_64bit.mp4")
         val uptimeBaseUs = 120L * 86_400L * 1_000_000L // 120 days device uptime (would overflow naive us * 90_000)
@@ -607,6 +607,31 @@ class FragmentedMp4WriterTest {
         val pts = pOut.lines().map { it.trim() }.filter { it.isNotEmpty() }.map { it.toDouble() }
         assertEquals(90, pts.size)
         assertTrue(pts[60] >= 54_000.0 - 0.1, "Expected 64-bit tfdt >= 54000s at frame 60, got ${pts[60]}")
+
+        // Assert parsed binary box values: trun durations (no 32-bit wrap), 64-bit tfdt, 64-bit tfra, downscaled sidx, 64-bit mvhd/mdhd.
+        val parsed = inspectMp4Boxes(outFile.readBytes())
+        assertEquals(2, parsed.tfdtTimes.size)
+        assertEquals(0L, parsed.tfdtTimes[0])
+        assertEquals(4_860_000_000L, parsed.tfdtTimes[1])
+        // Every trun sample duration must be ~3000 ticks (33.3 ms), never wrapped modulo 2^32.
+        assertEquals(90, parsed.trunDurations.size)
+        assertTrue(parsed.trunDurations.all { it in 2500L..3500L }, "Unexpected trun durations: ${parsed.trunDurations.maxOrNull()}")
+        // tfra v1 carries exact 64-bit random access times.
+        assertEquals(listOf(0L, 4_860_000_000L), parsed.tfraTimes)
+        // sidx downscales its timescale so entry 0 spans 54,000 s without 32-bit overflow.
+        val sidx = checkNotNull(parsed.sidx) { "Missing sidx box" }
+        assertEquals(2, sidx.entries.size)
+        val entry0Seconds = sidx.entries[0].second.toDouble() / sidx.timescale.toDouble()
+        val entry1Seconds = sidx.entries[1].second.toDouble() / sidx.timescale.toDouble()
+        assertTrue(abs(entry0Seconds - 54_000.0) < 0.05, "Expected sidx entry 0 = 54000s, got $entry0Seconds (scale=${sidx.timescale})")
+        assertTrue(abs(entry1Seconds - 1.0) < 0.05, "Expected sidx entry 1 = 1s, got $entry1Seconds")
+        assertTrue(parsed.mvhdDurationUs in 54_000_900_000L..54_001_100_000L, "Unexpected mvhd duration: ${parsed.mvhdDurationUs}")
+
+        // 4. Verify coalesceSidxEntries never wraps uint32 durations when merging many long entries.
+        val longEntries = List(10) { SegmentIndexEntry(referencedSize = 1000L, subsegmentDuration = 2_000_000_000L) }
+        val coalesced = Mp4BoxWriter.coalesceSidxEntries(longEntries, maxEntries = 2)
+        assertTrue(coalesced.all { it.subsegmentDuration <= 0xFFFF_FFFFL })
+        assertEquals(20_000_000_000L, coalesced.sumOf { it.subsegmentDuration })
     }
 
     @Test
@@ -664,6 +689,26 @@ class FragmentedMp4WriterTest {
         val info = probe(fullFile)
         assertTrue(info.streams["video"]!!.second >= 115, "Expected ~4s (~120 frames), got ${info.streams["video"]}")
         assertTrue(info.formatDurationSec >= 3.8, "Expected ~4s duration, got ${info.formatDurationSec}")
+        // Declared duration (mvhd/mehd/sidx) must match actual decodable duration within 1 video frame (~34 ms).
+        val (vEndExit, vEndOut) = Ffmpeg.run(
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0", fullFile.path,
+        )
+        assertEquals(0, vEndExit, vEndOut)
+        val lastLine = vEndOut.lines().map { it.trim() }.last { it.isNotEmpty() }.split(",")
+        val decodableEndSec = lastLine[0].toDouble() + lastLine[1].toDouble()
+        val parsedDiskFull = inspectMp4Boxes(fullFile.readBytes())
+        val declaredMvhdSec = parsedDiskFull.mvhdDurationUs / 1_000_000.0
+        assertTrue(
+            abs(declaredMvhdSec - decodableEndSec) <= 0.04,
+            "Declared mvhd duration ($declaredMvhdSec s) diverged from decodable ($decodableEndSec s)",
+        )
+        val sidxDiskFull = checkNotNull(parsedDiskFull.sidx) { "Missing sidx on disk-full file" }
+        val sidxTotalSec = (sidxDiskFull.earliestPts + sidxDiskFull.entries.sumOf { it.second }).toDouble() / sidxDiskFull.timescale
+        assertTrue(
+            abs(sidxTotalSec - decodableEndSec) <= 0.04,
+            "Declared sidx duration ($sidxTotalSec s) diverged from decodable ($decodableEndSec s)",
+        )
 
         // Also test disk full BEFORE fragment 1 finishes: nothing playable, stop() must throw.
         val emptyFailFile = File(dir, "disk_full_early.mp4")
@@ -726,18 +771,560 @@ class FragmentedMp4WriterTest {
 
         FileChannel.open(crashFile.toPath(), StandardOpenOption.READ, StandardOpenOption.WRITE).use { ch ->
             val patches = FragmentedMp4TailRepair.computeDurationPatches(ch)
-            // Expect tkhd+mdhd for both tracks (4) + mvhd (1) + mehd (1) + sidx (1) = 7 patches.
-            assertEquals(7, patches.size)
+            // Expect tkhd+mdhd for both tracks (4) + mvhd (1) + mehd (1) + staged sidx (2) = 8 patches.
+            assertEquals(8, patches.size)
+            assertTrue(patches[patches.size - 2].syncAfter)
+            assertTrue(patches[patches.size - 1].syncAfter)
             for (patch in patches) {
                 ch.position(patch.offset)
                 val buf = ByteBuffer.wrap(patch.bytes)
                 while (buf.hasRemaining()) ch.write(buf)
             }
+            // Retry must recognize the already-written sidx and NOT emit a second sidx patch.
+            val retryPatches = FragmentedMp4TailRepair.computeDurationPatches(ch)
+            assertEquals(6, retryPatches.size, "Retry should skip sidx when already present")
         }
 
         decodeStrictly(crashFile)
         val info = probe(crashFile)
         assertTrue(info.formatDurationSec >= 3.8, "Expected recovered duration >= 3.8s, got ${info.formatDurationSec}")
+        assertEquals(1, inspectMp4Boxes(crashFile.readBytes()).sidxCount)
+    }
+
+    @Test
+    fun stagedSidxWriteSurvivesInterruptionAtEveryByteAndShortWrites(@TempDir dir: File) {
+        assumeTrue(Ffmpeg.available)
+        val streams = Ffmpeg.generateElementaryStreams(dir, seconds = 6)
+        val baseFile = File(dir, "base_no_sidx.mp4")
+
+        openChannel(baseFile).use { ch ->
+            val writer = FragmentedMp4Writer(ch, syncOnFlush = false)
+            val vTrack = writer.addVideoTrack(Mp4VideoCodec.AVC, 640, 360, listOf(streams.sps), listOf(streams.pps))
+            val aTrack = writer.addAudioTrack(48_000, 2, aacConfig)
+            writer.start()
+            streams.forEachInterleaved(
+                video = { au, sec -> writer.writeSample(vTrack, au.data, Math.round(sec * 1_000_000.0), au.isIdr) },
+                audio = { frame, sec -> writer.writeSample(aTrack, frame, Math.round(sec * 1_000_000.0), true) },
+            )
+            // Leave without stop() so the reserved free slot has not been patched yet.
+            assertTrue(writer.flushedFragments >= 2)
+        }
+        val baseBytes = baseFile.readBytes()
+        val expectedInfo = probe(baseFile)
+        val expectedVideo = expectedInfo.streams["video"]!!.second
+        val expectedAudio = expectedInfo.streams["audio"]!!.second
+
+        val patches = FileChannel.open(baseFile.toPath(), StandardOpenOption.READ).use { ch ->
+            FragmentedMp4TailRepair.computeDurationPatches(ch)
+        }
+        val stage1 = patches[patches.size - 2] // sidx body + trailing free header at slotOffset + 8
+        val stage2 = patches[patches.size - 1] // 8-byte [sidxSize]["sidx"] header at slotOffset
+        assertEquals(0L, stage2.offset % 8L, "sidx header offset must be 8-byte aligned")
+        assertEquals(8, stage2.bytes.size)
+
+        // 1. Interrupt Stage 1 at EVERY SINGLE BYTE (0..stage1.bytes.size); file must stay 100% playable as-is.
+        for (cut in 0..stage1.bytes.size) {
+            val copy = baseBytes.copyOf()
+            if (cut > 0) {
+                stage1.bytes.copyInto(copy, destinationOffset = stage1.offset.toInt(), startIndex = 0, endIndex = cut)
+            }
+            val probeFile = File(dir, "stage1_cut_$cut.mp4").apply { writeBytes(copy) }
+            val info = probe(probeFile)
+            assertEquals(expectedVideo, info.streams["video"]?.second, "Video count lost at Stage 1 cut=$cut")
+            assertEquals(expectedAudio, info.streams["audio"]?.second, "Audio count lost at Stage 1 cut=$cut")
+            probeFile.delete()
+        }
+
+        // 2. After Stage 1 is synced, interrupt Stage 2 at byte 0 and bytes 4..8 (size updated, type partial/complete).
+        val afterStage1 = baseBytes.copyOf()
+        stage1.bytes.copyInto(afterStage1, destinationOffset = stage1.offset.toInt())
+        for (cut in listOf(0, 4, 5, 6, 7, 8)) {
+            val copy = afterStage1.copyOf()
+            if (cut > 0) {
+                stage2.bytes.copyInto(copy, destinationOffset = stage2.offset.toInt(), startIndex = 0, endIndex = cut)
+            }
+            val probeFile = File(dir, "stage2_cut_$cut.mp4").apply { writeBytes(copy) }
+            decodeStrictly(probeFile)
+            val info = probe(probeFile)
+            assertEquals(expectedVideo, info.streams["video"]?.second, "Video count lost at Stage 2 cut=$cut")
+            assertEquals(expectedAudio, info.streams["audio"]?.second, "Audio count lost at Stage 2 cut=$cut")
+            probeFile.delete()
+        }
+
+        // 3. Short-write channel (max 1 byte per write) still produces a complete valid file with sidx.
+        val shortWriteFile = File(dir, "short_write.mp4")
+        OneByteAtATimeChannel(openChannel(shortWriteFile)).use { ch ->
+            val writer = FragmentedMp4Writer(ch, syncOnFlush = false)
+            val vTrack = writer.addVideoTrack(Mp4VideoCodec.AVC, 640, 360, listOf(streams.sps), listOf(streams.pps))
+            writer.start()
+            for (i in 0 until 90) {
+                val au = streams.accessUnits[i]
+                writer.writeSample(vTrack, au.data, Math.round(i / 30.0 * 1_000_000.0), au.isIdr)
+            }
+            writer.stop()
+        }
+        decodeStrictly(shortWriteFile)
+        assertEquals(1, inspectMp4Boxes(shortWriteFile.readBytes()).sidxCount)
+    }
+
+    @Test
+    fun tailRepairLeavesMalformedInteriorHeaderUntouchedAndReportsIt(@TempDir dir: File) {
+        assumeTrue(Ffmpeg.available)
+        val streams = Ffmpeg.generateElementaryStreams(dir, seconds = 6)
+        val file = File(dir, "malformed_interior.mp4")
+        val moofOffsets = ArrayList<Long>()
+        var cursor = 0L
+        openChannel(file).use { ch ->
+            val writer = FragmentedMp4Writer(ch, syncOnFlush = false) { isInit, bytes ->
+                if (!isInit) moofOffsets.add(cursor)
+                cursor += bytes.size
+            }
+            val vt = writer.addVideoTrack(Mp4VideoCodec.AVC, 640, 360, listOf(streams.sps), listOf(streams.pps))
+            writer.start()
+            for (i in streams.accessUnits.indices) {
+                val au = streams.accessUnits[i]
+                writer.writeSample(vt, au.data, Math.round(i / 30.0 * 1_000_000.0), au.isIdr)
+            }
+            writer.stop()
+        }
+        assertTrue(moofOffsets.size >= 3)
+        val originalBytes = file.readBytes()
+        val corruptOffset = moofOffsets[1].toInt()
+        // Corrupt fragment 2's header size to invalid 3 (< 8) while fragment 3 follows intact.
+        val corruptBytes = originalBytes.copyOf()
+        corruptBytes[corruptOffset] = 0
+        corruptBytes[corruptOffset + 1] = 0
+        corruptBytes[corruptOffset + 2] = 0
+        corruptBytes[corruptOffset + 3] = 3
+        file.writeBytes(corruptBytes)
+
+        FileChannel.open(file.toPath(), StandardOpenOption.READ, StandardOpenOption.WRITE).use { ch ->
+            val inspection = FragmentedMp4TailRepair.inspect(ch)
+            assertTrue(inspection is FragmentedMp4TailRepair.InspectResult.Malformed, "Expected Malformed, got $inspection")
+            assertEquals(corruptOffset.toLong(), inspection.offset)
+            assertFalse(FragmentedMp4TailRepair.trimTrailingIncompleteFragment(ch))
+        }
+        // File length and contents must be untouched (fragment 3 NOT discarded).
+        assertEquals(corruptBytes.size.toLong(), file.length())
+        assertTrue(corruptBytes.contentEquals(file.readBytes()))
+    }
+
+    @Test
+    fun recoveredSidxAndDurationsIncludeBFrameCompositionOffsets(@TempDir dir: File) {
+        assumeTrue(Ffmpeg.available)
+        val src = generateReorderedVideo(dir, hevc = false, seconds = 6)
+        val crashFile = File(dir, "bframe_crash.mp4")
+
+        openChannel(crashFile).use { ch ->
+            val writer = FragmentedMp4Writer(ch, syncOnFlush = false)
+            val vt = writer.addVideoTrack(Mp4VideoCodec.AVC, 640, 360, src.sps, src.pps)
+            val at = writer.addAudioTrack(48_000, 2, aacConfig)
+            writer.start()
+            var vi = 0
+            var ai = 0
+            while (vi < src.packets.size || ai < src.audioFrames.size) {
+                val vUs = if (vi < src.packets.size) src.packets[vi].ptsUs else Long.MAX_VALUE
+                val aUs = if (ai < src.audioFrames.size) Math.round(ai * 1024.0 / 48_000.0 * 1_000_000.0) else Long.MAX_VALUE
+                if (ai < src.audioFrames.size && aUs <= vUs) {
+                    writer.writeSample(at, src.audioFrames[ai++], aUs, true)
+                } else {
+                    val pkt = src.packets[vi++]
+                    writer.writeSample(vt, pkt.data, pkt.ptsUs, pkt.isKey)
+                }
+            }
+            // Crash without stop().
+            assertTrue(writer.flushedFragments >= 2)
+        }
+
+        // First video PTS in the raw crashed file is > 0 because of B-frame reorder delay.
+        val (pExit, pOut) = Ffmpeg.run(
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "packet=pts_time", "-of", "csv=p=0", crashFile.path,
+        )
+        assertEquals(0, pExit, pOut)
+        val firstVideoPtsSec = pOut.lines().map { it.trim() }.filter { it.isNotEmpty() }.minOf { it.toDouble() }
+        assertTrue(firstVideoPtsSec > 0.02, "Expected B-frame reorder offset > 20 ms, got $firstVideoPtsSec")
+
+        FileChannel.open(crashFile.toPath(), StandardOpenOption.READ, StandardOpenOption.WRITE).use { ch ->
+            for (patch in FragmentedMp4TailRepair.computeDurationPatches(ch)) {
+                ch.position(patch.offset)
+                val buf = ByteBuffer.wrap(patch.bytes)
+                while (buf.hasRemaining()) ch.write(buf)
+            }
+        }
+        val parsed = inspectMp4Boxes(crashFile.readBytes())
+        val sidx = checkNotNull(parsed.sidx) { "Missing recovered sidx" }
+        val sidxEptSec = sidx.earliestPts.toDouble() / sidx.timescale.toDouble()
+        assertTrue(
+            abs(sidxEptSec - firstVideoPtsSec) < 0.005,
+            "Recovered sidx earliest_presentation_time ($sidxEptSec s) should match first video PTS ($firstVideoPtsSec s)",
+        )
+    }
+
+    @Test
+    fun noKeyframeHitsDurationAndByteCapsAndEndsDecodable(@TempDir dir: File) {
+        assumeTrue(Ffmpeg.available)
+        val streams = Ffmpeg.generateElementaryStreams(dir, seconds = 10)
+        // Build a synthetic sequence with ONLY frame 0 as keyframe (no subsequent keyframes).
+        // 1. Duration cap (8 s)
+        val timeCapFile = File(dir, "no_keyframe_time_cap.mp4")
+        openChannel(timeCapFile).use { ch ->
+            val writer = FragmentedMp4Writer(ch, syncOnFlush = false)
+            val vt = writer.addVideoTrack(Mp4VideoCodec.AVC, 640, 360, listOf(streams.sps), listOf(streams.pps))
+            writer.start()
+            assertFailsWith<FragmentBufferLimitException> {
+                for (i in streams.accessUnits.indices) {
+                    val au = streams.accessUnits[i]
+                    // Mark only frame 0 as keyframe so writer cannot cut at 2 s.
+                    writer.writeSample(vt, au.data, Math.round(i / 30.0 * 1_000_000.0), isKeyFrame = (i == 0))
+                }
+            }
+            assertTrue(writer.hasPlayableOutput)
+            assertEquals(1, writer.flushedFragments)
+            writer.stop()
+        }
+        decodeStrictly(timeCapFile)
+        val timeInfo = probe(timeCapFile)
+        assertTrue(timeInfo.formatDurationSec in 7.5..8.5, "Expected ~8 s flushed before cap, got ${timeInfo.formatDurationSec}")
+
+        // 2. Byte cap (use 64 KiB cap in test to prove byte-limit enforcement without allocating 32 MiB)
+        val byteCapFile = File(dir, "no_keyframe_byte_cap.mp4")
+        openChannel(byteCapFile).use { ch ->
+            val writer = FragmentedMp4Writer(ch, syncOnFlush = false, maxPendingFragmentBytes = 64L * 1024L)
+            val vt = writer.addVideoTrack(Mp4VideoCodec.AVC, 640, 360, listOf(streams.sps), listOf(streams.pps))
+            writer.start()
+            assertFailsWith<FragmentBufferLimitException> {
+                for (i in streams.accessUnits.indices) {
+                    val au = streams.accessUnits[i]
+                    writer.writeSample(vt, au.data, Math.round(i / 30.0 * 1_000_000.0), isKeyFrame = (i == 0))
+                }
+            }
+            assertTrue(writer.hasPlayableOutput)
+            writer.stop()
+        }
+        decodeStrictly(byteCapFile)
+        assertTrue(probe(byteCapFile).streams["video"]!!.second >= 5)
+    }
+
+    @Test
+    fun avLipSyncMarkersAlignAtStartAndEndForNormalAndRecovered(@TempDir dir: File) {
+        assumeTrue(Ffmpeg.available)
+        // Generate 6 s video (black frames with bright white flash at t=0.5s and t=5.0s, with B-frames)
+        // and 6 s audio (silence with 1 kHz beep at exact same t=0.5s and t=5.0s).
+        val srcMp4 = File(dir, "av_marker_src.mp4")
+        val (genExit, genOut) = Ffmpeg.run(
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i",
+            "color=c=black:s=320x180:r=30:d=6,geq=lum='if(between(T,0.50,0.57)+between(T,5.00,5.07),240,16)':cb=128:cr=128",
+            "-f", "lavfi", "-i",
+            "aevalsrc='if(between(t,0.50,0.57)+between(t,5.00,5.07),0.8*sin(2*PI*1000*t),0)':s=48000:c=stereo:d=6",
+            "-c:v", "libx264", "-profile:v", "main", "-pix_fmt", "yuv420p", "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
+            "-bf", "2", "-x264-params", "aud=1:no-info=1", "-c:a", "aac", "-b:a", "128k", srcMp4.path,
+        )
+        assertEquals(0, genExit, "ffmpeg marker generation failed: $genOut")
+
+        val h264File = File(dir, "marker.h264")
+        val adtsFile = File(dir, "marker.aac")
+        val (hExit, hOut) = Ffmpeg.run(
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", srcMp4.path, "-c:v", "copy", "-bsf:v", "h264_mp4toannexb", "-f", "h264", h264File.path,
+        )
+        assertEquals(0, hExit, hOut)
+        val (aExit, aOut) = Ffmpeg.run(
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", srcMp4.path, "-c:a", "copy", "-f", "adts", adtsFile.path,
+        )
+        assertEquals(0, aExit, aOut)
+        val (vPtsExit, vPtsOut) = Ffmpeg.run(
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "packet=pts_time,dts_time,flags", "-of", "csv=p=0", srcMp4.path,
+        )
+        assertEquals(0, vPtsExit, vPtsOut)
+        val videoPackets = vPtsOut.lines().map { it.trim() }.filter { it.isNotEmpty() }.map { line ->
+            val p = line.split(",")
+            Triple(p[0].toDouble(), p[1].toDouble(), p[2].startsWith("K"))
+        }
+        val (aPtsExit, aPtsOut) = Ffmpeg.run(
+            "ffprobe", "-v", "error", "-select_streams", "a:0",
+            "-show_entries", "packet=pts_time", "-of", "csv=p=0", srcMp4.path,
+        )
+        assertEquals(0, aPtsExit, aPtsOut)
+        val audioPtsList = aPtsOut.lines().map { it.trim().trimEnd(',') }.filter { it.isNotEmpty() }.map { it.toDouble() }
+        val raw = io.github.mesmerize08.nexusirl.media.mux.testing.ElementaryStreams.from(
+            h264File.readBytes(),
+            adtsFile.readBytes(),
+        )
+        val pictureUnits = raw.accessUnits.filter { au ->
+            io.github.mesmerize08.nexusirl.media.mux.nal.getNalUnits(au.data).any { nal ->
+                (au.data[nal.dataOffset()].toInt() and 0x1F) in 1..5
+            }
+        }
+        val sps = raw.sps
+        val pps = raw.pps
+        val audioPackets = raw.audioFrames.zip(audioPtsList).filter { it.second >= 0.0 }
+        val nVideo = minOf(pictureUnits.size, videoPackets.size)
+
+        fun writeRecording(target: File, callStop: Boolean) {
+            openChannel(target).use { ch ->
+                val writer = FragmentedMp4Writer(ch, syncOnFlush = false)
+                val vt = writer.addVideoTrack(Mp4VideoCodec.AVC, 320, 180, listOf(sps), listOf(pps))
+                val at = writer.addAudioTrack(48_000, 2, aacConfig)
+                writer.start()
+                var vi = 0
+                var ai = 0
+                while (vi < nVideo || ai < audioPackets.size) {
+                    val vDts = if (vi < nVideo) videoPackets[vi].second else Double.MAX_VALUE
+                    val aPts = if (ai < audioPackets.size) audioPackets[ai].second else Double.MAX_VALUE
+                    if (ai < audioPackets.size && aPts <= vDts) {
+                        writer.writeSample(at, audioPackets[ai].first, Math.round(aPts * 1_000_000.0), true)
+                        ai++
+                    } else {
+                        val (vPts, _, isKey) = videoPackets[vi]
+                        writer.writeSample(vt, pictureUnits[vi].data, Math.round(vPts * 1_000_000.0), isKey)
+                        vi++
+                    }
+                }
+                if (callStop) writer.stop()
+            }
+        }
+
+        // Measure flash-start times and beep-start times on the file's raw MP4 presentation clock (-copyts).
+        fun measureMarkerOffsets(mp4: File): List<Pair<Double, Double>> {
+            val (vfExit, vfOut) = Ffmpeg.run(
+                "ffmpeg", "-hide_banner", "-copyts", "-i", mp4.path,
+                "-vf", "signalstats,metadata=print:file=-", "-f", "null", "-",
+            )
+            assertEquals(0, vfExit, vfOut)
+            val flashStarts = ArrayList<Double>()
+            var curPts = 0.0
+            var inFlash = false
+            for (line in vfOut.lines()) {
+                if (line.contains("pts_time:")) {
+                    curPts = line.substringAfter("pts_time:").trim().toDoubleOrNull() ?: curPts
+                } else if (line.startsWith("lavfi.signalstats.YAVG=")) {
+                    val y = line.substringAfter("=").trim().toDouble()
+                    if (y > 150.0 && !inFlash) {
+                        flashStarts.add(curPts)
+                        inFlash = true
+                    } else if (y < 60.0) {
+                        inFlash = false
+                    }
+                }
+            }
+            val pcmFile = File(dir, "${mp4.nameWithoutExtension}.pcm")
+            val (afExit, afOut) = Ffmpeg.run(
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-i", mp4.path, "-vn", "-ac", "1", "-ar", "48000", "-f", "s16le", pcmFile.path,
+            )
+            assertEquals(0, afExit, afOut)
+            val (aStartExit, aStartOut) = Ffmpeg.run(
+                "ffprobe", "-v", "error", "-select_streams", "a:0",
+                "-show_entries", "stream=start_time", "-of", "default=noprint_wrappers=1:nokey=1", mp4.path,
+            )
+            assertEquals(0, aStartExit, aStartOut)
+            val audioStartSec = aStartOut.trim().toDoubleOrNull() ?: 0.0
+            val pcm = pcmFile.readBytes()
+            val windowSamples = 240 // 5 ms
+            val beepStarts = ArrayList<Double>()
+            var inBeep = false
+            var s = 0
+            while ((s + windowSamples) * 2 <= pcm.size) {
+                var sumSq = 0.0
+                for (k in 0 until windowSamples) {
+                    val idx = (s + k) * 2
+                    val sample = ((pcm[idx + 1].toInt() shl 8) or (pcm[idx].toInt() and 0xFF)).toShort().toDouble()
+                    sumSq += sample * sample
+                }
+                val rms = kotlin.math.sqrt(sumSq / windowSamples)
+                val tSec = audioStartSec + s / 48_000.0
+                if (rms > 5000.0 && !inBeep) {
+                    beepStarts.add(tSec)
+                    inBeep = true
+                } else if (rms < 1000.0) {
+                    inBeep = false
+                }
+                s += windowSamples
+            }
+            assertEquals(flashStarts.size, beepStarts.size, "Marker count mismatch: flashes=$flashStarts beeps=$beepStarts")
+            return flashStarts.zip(beepStarts)
+        }
+
+        // 1. Normal stop: both markers (start ~0.5 s and end ~5.0 s) must align within 45 ms.
+        val normalFile = File(dir, "av_marker_normal.mp4")
+        writeRecording(normalFile, callStop = true)
+        decodeStrictly(normalFile)
+        val normalPairs = measureMarkerOffsets(normalFile)
+        assertEquals(2, normalPairs.size)
+        for ((vSec, aSec) in normalPairs) {
+            assertTrue(abs(aSec - vSec) < 0.045, "Normal A/V marker offset too large: video=$vSec audio=$aSec")
+        }
+
+        // 2. Crash-recovered (write 6 s + extra 2 s without stop so fragments covering 0..6 s are flushed, then repair).
+        val recoveredFile = File(dir, "av_marker_recovered.mp4")
+        openChannel(recoveredFile).use { ch ->
+            val writer = FragmentedMp4Writer(ch, syncOnFlush = false)
+            val vt = writer.addVideoTrack(Mp4VideoCodec.AVC, 320, 180, listOf(sps), listOf(pps))
+            val at = writer.addAudioTrack(48_000, 2, aacConfig)
+            writer.start()
+            var vi = 0
+            var ai = 0
+            while (vi < nVideo || ai < audioPackets.size) {
+                val vDts = if (vi < nVideo) videoPackets[vi].second else Double.MAX_VALUE
+                val aPts = if (ai < audioPackets.size) audioPackets[ai].second else Double.MAX_VALUE
+                if (ai < audioPackets.size && aPts <= vDts) {
+                    writer.writeSample(at, audioPackets[ai].first, Math.round(aPts * 1_000_000.0), true)
+                    ai++
+                } else {
+                    val (vPts, _, isKey) = videoPackets[vi]
+                    writer.writeSample(vt, pictureUnits[vi].data, Math.round(vPts * 1_000_000.0), isKey)
+                    vi++
+                }
+            }
+            // Push a keyframe at t=6.0s so the fragment covering 4..6s (with the 5.0s marker) flushes, then crash!
+            writer.writeSample(vt, pictureUnits[0].data, 6_000_000L, true)
+            writer.writeSample(vt, pictureUnits[1].data, 6_033_333L, false)
+        }
+        // Append partial truncated moof simulating mid-write crash, then run tail repair + duration/sidx patches.
+        val truncatedMoof = byteArrayOf(
+            0, 0, 1, 0, 'm'.code.toByte(), 'o'.code.toByte(), 'o'.code.toByte(), 'f'.code.toByte(),
+            0, 0, 0, 16, 'm'.code.toByte(), 'f'.code.toByte(), 'h'.code.toByte(), 'd'.code.toByte(),
+        )
+        recoveredFile.appendBytes(truncatedMoof)
+        FileChannel.open(recoveredFile.toPath(), StandardOpenOption.READ, StandardOpenOption.WRITE).use { ch ->
+            assertTrue(FragmentedMp4TailRepair.trimTrailingIncompleteFragment(ch))
+            for (patch in FragmentedMp4TailRepair.computeDurationPatches(ch)) {
+                ch.position(patch.offset)
+                val buf = ByteBuffer.wrap(patch.bytes)
+                while (buf.hasRemaining()) ch.write(buf)
+            }
+        }
+        decodeStrictly(recoveredFile)
+        val recoveredPairs = measureMarkerOffsets(recoveredFile)
+        assertEquals(2, recoveredPairs.size)
+        for ((vSec, aSec) in recoveredPairs) {
+            assertTrue(abs(aSec - vSec) < 0.045, "Recovered A/V marker offset too large: video=$vSec audio=$aSec")
+        }
+    }
+
+    private data class ParsedSidx(val timescale: Long, val earliestPts: Long, val entries: List<Pair<Long, Long>>)
+
+    private data class ParsedMp4Boxes(
+        val mvhdDurationUs: Long,
+        val tfdtTimes: List<Long>,
+        val trunDurations: List<Long>,
+        val tfraTimes: List<Long>,
+        val sidx: ParsedSidx?,
+        val sidxCount: Int,
+    )
+
+    private fun inspectMp4Boxes(bytes: ByteArray): ParsedMp4Boxes {
+        var mvhdDur = 0L
+        val tfdtTimes = ArrayList<Long>()
+        val trunDurations = ArrayList<Long>()
+        val tfraTimes = ArrayList<Long>()
+        var parsedSidx: ParsedSidx? = null
+        var sidxCount = 0
+
+        fun readU32(off: Int): Long = ((bytes[off].toLong() and 0xFF) shl 24) or
+            ((bytes[off + 1].toLong() and 0xFF) shl 16) or
+            ((bytes[off + 2].toLong() and 0xFF) shl 8) or
+            (bytes[off + 3].toLong() and 0xFF)
+
+        fun readU64(off: Int): Long = (readU32(off) shl 32) or readU32(off + 4)
+
+        fun walk(start: Int, end: Int) {
+            var pos = start
+            while (pos + 8 <= end) {
+                val size32 = readU32(pos)
+                val type = String(bytes, pos + 4, 4, Charsets.US_ASCII)
+                val headerSize = if (size32 == 1L) 16 else 8
+                val boxSize = if (size32 == 1L) readU64(pos + 8).toInt() else size32.toInt()
+                if (boxSize < headerSize || pos + boxSize > end) break
+                val payload = pos + headerSize
+                val boxEnd = pos + boxSize
+                when (type) {
+                    "moov", "moof", "traf", "mfra" -> walk(payload, boxEnd)
+                    "mvhd" -> if (bytes[payload].toInt() == 1) mvhdDur = readU64(payload + 24)
+                    "tfdt" -> tfdtTimes.add(if (bytes[payload].toInt() == 1) readU64(payload + 4) else readU32(payload + 4))
+                    "trun" -> {
+                        val flags = ((bytes[payload + 1].toInt() and 0xFF) shl 16) or
+                            ((bytes[payload + 2].toInt() and 0xFF) shl 8) or
+                            (bytes[payload + 3].toInt() and 0xFF)
+                        val count = readU32(payload + 4).toInt()
+                        var idx = payload + 8
+                        if (flags and 0x000001 != 0) idx += 4
+                        if (flags and 0x000004 != 0) idx += 4
+                        val hasDur = flags and 0x000100 != 0
+                        val stride = (if (hasDur) 4 else 0) +
+                            (if (flags and 0x000200 != 0) 4 else 0) +
+                            (if (flags and 0x000400 != 0) 4 else 0) +
+                            (if (flags and 0x000800 != 0) 4 else 0)
+                        if (hasDur) {
+                            repeat(count) {
+                                trunDurations.add(readU32(idx))
+                                idx += stride
+                            }
+                        }
+                    }
+                    "tfra" -> {
+                        val version = bytes[payload].toInt() and 0xFF
+                        val entryCount = readU32(payload + 12).toInt()
+                        var idx = payload + 16
+                        repeat(entryCount) {
+                            val t = if (version == 1) readU64(idx) else readU32(idx)
+                            tfraTimes.add(t)
+                            idx += if (version == 1) 19 else 11
+                        }
+                    }
+                    "sidx" -> {
+                        sidxCount++
+                        val version = bytes[payload].toInt() and 0xFF
+                        val timescale = readU32(payload + 8)
+                        val ept = if (version == 1) readU64(payload + 12) else readU32(payload + 12)
+                        var idx = if (version == 1) payload + 28 else payload + 20
+                        val refCount = ((bytes[idx + 2].toInt() and 0xFF) shl 8) or (bytes[idx + 3].toInt() and 0xFF)
+                        idx += 4
+                        val entries = ArrayList<Pair<Long, Long>>(refCount)
+                        repeat(refCount) {
+                            val refSize = readU32(idx) and 0x7FFF_FFFFL
+                            val subDur = readU32(idx + 4)
+                            entries.add(refSize to subDur)
+                            idx += 12
+                        }
+                        parsedSidx = ParsedSidx(timescale, ept, entries)
+                    }
+                }
+                pos = boxEnd
+            }
+        }
+        walk(0, bytes.size)
+        return ParsedMp4Boxes(mvhdDur, tfdtTimes, trunDurations, tfraTimes, parsedSidx, sidxCount)
+    }
+
+    /** Wraps a [FileChannel] to deliver at most 1 byte per write call (verifies short-write loops). */
+    private class OneByteAtATimeChannel(private val delegate: FileChannel) : SeekableByteChannel {
+        override fun write(src: ByteBuffer): Int {
+            if (!src.hasRemaining()) return 0
+            val savedLimit = src.limit()
+            src.limit(src.position() + 1)
+            val written = delegate.write(src)
+            src.limit(savedLimit)
+            return written
+        }
+
+        override fun read(dst: ByteBuffer): Int = delegate.read(dst)
+        override fun position(): Long = delegate.position()
+        override fun position(newPosition: Long): SeekableByteChannel {
+            delegate.position(newPosition)
+            return this
+        }
+        override fun size(): Long = delegate.size()
+        override fun truncate(size: Long): SeekableByteChannel {
+            delegate.truncate(size)
+            return this
+        }
+        override fun isOpen(): Boolean = delegate.isOpen
+        override fun close() = delegate.close()
     }
 
     /** Wraps a [FileChannel] and throws ENOSPC once writes would grow the file past [maxBytes]. */

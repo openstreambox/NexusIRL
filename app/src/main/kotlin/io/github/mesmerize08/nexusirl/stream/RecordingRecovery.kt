@@ -11,6 +11,7 @@ import android.system.Os
 import android.util.Log
 import io.github.mesmerize08.nexusirl.media.mux.mp4.FragmentedMp4TailRepair
 import java.io.FileInputStream
+import java.io.IOException
 
 /** One pending MediaStore video entry considered for crash recovery. */
 internal data class PendingRecordingEntry(val id: Long, val ownerPackage: String?, val relativePath: String?, val displayName: String?)
@@ -20,8 +21,9 @@ internal interface PendingRecordingStore {
     fun queryPending(): List<PendingRecordingEntry>
 
     /**
-     * Trims any trailing incomplete fragment in place (when writable) and returns the actual byte
-     * size on disk, or null if the file could not be inspected.
+     * Trims any trailing incomplete fragment in place (when writable) and returns the confirmed
+     * byte size on disk (0 only after a real EOF read confirms zero readable bytes), or null if
+     * the file could not be inspected.
      */
     fun trimAndInspectSize(id: Long): Long?
 
@@ -37,7 +39,7 @@ internal interface PendingRecordingStore {
  * crash, power loss, or hard kill.
  *
  * Only entries owned by this app are touched; an active recording is skipped; a file with any
- * content (or whose size cannot be read) is never deleted.
+ * content (or whose size cannot be confirmed empty via a real EOF read) is never deleted.
  */
 object RecordingRecovery {
     private const val TAG = "RecordingRecovery"
@@ -74,6 +76,64 @@ object RecordingRecovery {
             }
         }
         return recovered
+    }
+
+    /**
+     * Confirms a file is genuinely empty before returning 0L: when `fstat` reports 0 (e.g. stale
+     * Android 11+ FUSE attribute cache), performs a real 1-byte read at offset 0.
+     */
+    internal fun inspectSizeWithConfirmedEof(fstatSize: () -> Long, preadOneByte: () -> Int): Long {
+        val size = fstatSize()
+        if (size > 0L) return size
+        return if (preadOneByte() > 0) fstatSize().coerceAtLeast(1L) else 0L
+    }
+
+    /** Writes all [bytes] at [offset], looping over short writes and throwing on zero/negative writes. */
+    @Throws(IOException::class)
+    internal fun pwriteAll(offset: Long, bytes: ByteArray, writeChunk: (ByteArray, Int, Int, Long) -> Int) {
+        var written = 0
+        while (written < bytes.size) {
+            val n = writeChunk(bytes, written, bytes.size - written, offset + written)
+            if (n <= 0) {
+                throw IOException("Zero-byte pwrite at offset ${offset + written}")
+            }
+            written += n
+        }
+    }
+
+    /**
+     * Publishes a finished recording, leaving playable or timed-out footage pending for retry on
+     * next app start if publication fails (e.g. ENOSPC) and deleting only confirmed unplayable
+     * placeholders.
+     */
+    internal fun finalizeRecordingEntry(
+        playable: Boolean,
+        hasPlayableOutput: Boolean,
+        stopTimedOut: Boolean,
+        failed: Boolean,
+        publish: () -> Boolean,
+        deletePlaceholder: () -> Unit,
+    ): RecordingResult {
+        val keepPendingOnFailure = playable || hasPlayableOutput || stopTimedOut
+        val published = playable &&
+            try {
+                publish()
+            } catch (e: Exception) {
+                false
+            }
+        if (!published && !keepPendingOnFailure) {
+            try {
+                deletePlaceholder()
+            } catch (e: Exception) {
+                // Best-effort cleanup of empty placeholder.
+            }
+        }
+        return when {
+            published && failed -> RecordingResult.CUT_SHORT
+            published -> RecordingResult.SAVED
+            failed || keepPendingOnFailure -> RecordingResult.FAILED
+            else -> RecordingResult.NOTHING_RECORDED
+        }
     }
 
     private fun isOwnRecording(entry: PendingRecordingEntry, ownPackageName: String): Boolean {
@@ -147,44 +207,42 @@ private class MediaStorePendingRecordingStore(context: Context) : PendingRecordi
         if (rw != null) {
             return rw.use { pfd ->
                 val fd = pfd.fileDescriptor
-                var actualSize = Os.fstat(fd).st_size
-                if (actualSize == 0L) {
-                    // Double-check with a real read before treating a file as empty (guards against stale FUSE attrs).
-                    val probe = ByteArray(1)
-                    if (Os.pread(fd, probe, 0, 1, 0L) > 0) {
-                        actualSize = Os.fstat(fd).st_size.coerceAtLeast(1L)
-                    }
-                }
+                var actualSize = RecordingRecovery.inspectSizeWithConfirmedEof(
+                    fstatSize = { Os.fstat(fd).st_size },
+                    preadOneByte = { Os.pread(fd, ByteArray(1), 0, 1, 0L) },
+                )
                 if (actualSize > 0L) {
                     val readChannel = FileInputStream(fd).channel
-                    val validLength = try {
-                        FragmentedMp4TailRepair.findLastCompleteLength(readChannel)
+                    val inspection = try {
+                        FragmentedMp4TailRepair.inspect(readChannel)
                     } catch (e: Exception) {
                         null
                     }
-                    if (validLength != null) {
-                        var modified = false
-                        if (validLength < actualSize) {
-                            try {
-                                Os.ftruncate(fd, validLength)
-                                actualSize = validLength
-                                modified = true
-                            } catch (e: Exception) {
-                                Log.w("RecordingRecovery", "Failed to trim trailing fragment on $uri", e)
+                    when (inspection) {
+                        is FragmentedMp4TailRepair.InspectResult.Malformed -> {
+                            Log.w(
+                                "RecordingRecovery",
+                                "Leaving malformed MP4 unchanged ($uri at offset ${inspection.offset}: ${inspection.reason})",
+                            )
+                        }
+                        is FragmentedMp4TailRepair.InspectResult.TruncatedTail -> {
+                            var modified = false
+                            if (inspection.validLength < actualSize) {
+                                try {
+                                    Os.ftruncate(fd, inspection.validLength)
+                                    Os.fsync(fd)
+                                    actualSize = inspection.validLength
+                                    modified = true
+                                } catch (e: Exception) {
+                                    Log.w("RecordingRecovery", "Failed to trim trailing fragment on $uri", e)
+                                }
                             }
+                            applyDurationPatches(fd, readChannel, actualSize, uri, modified)
                         }
-                        try {
-                            val patches = FragmentedMp4TailRepair.computeDurationPatches(readChannel, actualSize)
-                            for (patch in patches) {
-                                Os.pwrite(fd, patch.bytes, 0, patch.bytes.size, patch.offset)
-                                modified = true
-                            }
-                        } catch (e: Exception) {
-                            Log.w("RecordingRecovery", "Failed to patch recovered duration on $uri", e)
+                        is FragmentedMp4TailRepair.InspectResult.Complete -> {
+                            applyDurationPatches(fd, readChannel, inspection.validLength, uri, alreadyModified = false)
                         }
-                        if (modified) {
-                            runCatching { Os.fsync(fd) }
-                        }
+                        FragmentedMp4TailRepair.InspectResult.NoCompleteFragment, null -> Unit
                     }
                 }
                 actualSize
@@ -192,10 +250,41 @@ private class MediaStorePendingRecordingStore(context: Context) : PendingRecordi
         }
         return try {
             resolver.openFileDescriptor(uri, "r")?.use { pfd ->
-                Os.fstat(pfd.fileDescriptor).st_size
+                val fd = pfd.fileDescriptor
+                RecordingRecovery.inspectSizeWithConfirmedEof(
+                    fstatSize = { Os.fstat(fd).st_size },
+                    preadOneByte = { Os.pread(fd, ByteArray(1), 0, 1, 0L) },
+                )
             }
         } catch (e: Exception) {
             null
+        }
+    }
+
+    private fun applyDurationPatches(
+        fd: java.io.FileDescriptor,
+        readChannel: java.nio.channels.SeekableByteChannel,
+        validLength: Long,
+        uri: android.net.Uri,
+        alreadyModified: Boolean,
+    ) {
+        var modified = alreadyModified
+        try {
+            val patches = FragmentedMp4TailRepair.computeDurationPatches(readChannel, validLength)
+            for (patch in patches) {
+                RecordingRecovery.pwriteAll(patch.offset, patch.bytes) { buf, off, len, pos ->
+                    Os.pwrite(fd, buf, off, len, pos)
+                }
+                modified = true
+                if (patch.syncAfter) {
+                    Os.fsync(fd)
+                }
+            }
+        } catch (e: Exception) {
+            Log.w("RecordingRecovery", "Failed to patch recovered duration on $uri", e)
+        }
+        if (modified) {
+            runCatching { Os.fsync(fd) }
         }
     }
 
