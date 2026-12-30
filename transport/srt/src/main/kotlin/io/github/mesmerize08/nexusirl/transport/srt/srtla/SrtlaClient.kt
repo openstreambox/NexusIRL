@@ -94,7 +94,7 @@ class SrtlaClient(
                 applyInterfaces()
             }
             connectTimer = executor.schedule((timeoutSeconds * 1e9).toLong()) {
-                onDisconnected("connect timer expired")
+                onDisconnected(connectTimeoutMessage())
             }
             state = State.WAIT_FOR_REMOTE_SOCKET_CONNECTED
             listener.onMoblinkDestinationAddress(host, port)
@@ -271,6 +271,14 @@ class SrtlaClient(
         state = State.RUNNING
         connectTimer?.cancel()
         listener.onReady()
+    }
+
+    /** With the reason of every path that could not be opened, if any. */
+    private fun connectTimeoutMessage(): String {
+        val reasons = remoteConnections.mapNotNull { connection ->
+            connection.lastFailure?.let { if (passThrough) it else "${connection.typeString}: $it" }
+        }
+        return "connect timer expired" + if (reasons.isEmpty()) "" else reasons.joinToString(prefix = " (", postfix = ")")
     }
 
     private fun onDisconnected(message: String) {

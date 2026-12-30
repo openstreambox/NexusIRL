@@ -36,6 +36,12 @@ private const val WINDOW_INCREMENT = 30
 private const val NANOS_PER_MILLI = 1_000_000L
 private const val NANOS_PER_SECOND = 1_000_000_000L
 
+/**
+ * Wait before a failed link is opened again. Upstream opens it at once: `NWConnection` waits for a
+ * route by itself, while a socket without a route fails immediately, again and again.
+ */
+private const val REOPEN_DELAY_NANOS = 500 * NANOS_PER_MILLI
+
 /** A null TS packet (PID 0x1FFF) used for optional datagram padding. */
 private val NULL_PACKET: ByteArray = ByteArray(MpegTsPacket.SIZE).also {
     it[0] = 0x47
@@ -88,6 +94,7 @@ class RemoteConnection(
     private var link: UdpLink? = null
     private var connectTimer: Cancellable? = null
     private var keepaliveTimer: Cancellable? = null
+    private var reopenTimer: Cancellable? = null
     private var latestReceivedTime = clock.nanoTime()
     private val packetsInFlight = HashSet<Long>()
     private var windowSize = 0
@@ -99,6 +106,10 @@ class RemoteConnection(
         private set
     private val dataPacketsToSend = ArrayList<ByteArray>()
     private var totalDataSentByteCount = 0L
+
+    /** Why the link could not be opened or failed; null while it is open. */
+    var lastFailure: String? = null
+        private set
     var destinationHost: String? = null
         private set
     var destinationPort: Int? = null
@@ -131,7 +142,7 @@ class RemoteConnection(
         link = linkFactory.open(host, port, bondingInterface, executor) { event ->
             when (event) {
                 UdpLinkEvent.Ready -> handleReady()
-                is UdpLinkEvent.Failed -> reconnect("Connection failed: ${event.reason}")
+                is UdpLinkEvent.Failed -> handleFailed(event.reason)
                 is UdpLinkEvent.Packet -> handlePacketFromServer(event.data)
             }
         }
@@ -232,10 +243,23 @@ class RemoteConnection(
         keepaliveTimer = null
         connectTimer?.cancel()
         connectTimer = null
+        reopenTimer?.cancel()
+        reopenTimer = null
+    }
+
+    private fun handleFailed(reason: String) {
+        lastFailure = reason
+        if (relayId != null) {
+            listener?.onMoblinkReconnect(this)
+            return
+        }
+        stop("Connection failed: $reason")
+        reopenTimer = executor.schedule(REOPEN_DELAY_NANOS) { startInternal() }
     }
 
     private fun handleReady() {
         cancelAllTimers()
+        lastFailure = null
         connectTimer = executor.schedule(5 * NANOS_PER_SECOND) { reconnect("Connection timeout") }
         latestReceivedTime = clock.nanoTime()
         packetsInFlight.clear()

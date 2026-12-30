@@ -668,10 +668,7 @@ class StreamSession(
     }
 
     private fun update(newStatus: StreamStatus) {
-        val old = status
-        if (newStatus.state != old.state || newStatus.detail != old.detail || newStatus.thermal != old.thermal) {
-            log.line("State ${newStatus.state} thermal=${newStatus.thermal} ${newStatus.detail}".trimEnd())
-        }
+        stateLogLine(status, newStatus)?.let { log.line(it) }
         status = newStatus
         onStatus(newStatus)
     }

@@ -72,14 +72,19 @@ fun interface UdpLinkFactory {
 }
 
 /** [UdpLinkFactory] on `java.net.DatagramSocket`, used on both the JVM and Android. */
-class DatagramUdpLinkFactory(private val dnsLookupStrategy: DnsLookupStrategy = DnsLookupStrategy.SYSTEM) : UdpLinkFactory {
+class DatagramUdpLinkFactory internal constructor(
+    private val dnsLookupStrategy: DnsLookupStrategy,
+    private val newSocket: () -> DatagramSocket,
+) : UdpLinkFactory {
+    constructor(dnsLookupStrategy: DnsLookupStrategy = DnsLookupStrategy.SYSTEM) : this(dnsLookupStrategy, { DatagramSocket() })
+
     override fun open(
         host: String,
         port: Int,
         bondingInterface: BondingInterface?,
         executor: SerialExecutor,
         listener: UdpLinkListener,
-    ): UdpLink = DatagramUdpLink(host, port, bondingInterface, dnsLookupStrategy, executor, listener)
+    ): UdpLink = DatagramUdpLink(host, port, bondingInterface, dnsLookupStrategy, newSocket, executor, listener)
 }
 
 private class DatagramUdpLink(
@@ -87,6 +92,7 @@ private class DatagramUdpLink(
     port: Int,
     bondingInterface: BondingInterface?,
     dnsLookupStrategy: DnsLookupStrategy,
+    private val newSocket: () -> DatagramSocket,
     private val executor: SerialExecutor,
     private val listener: UdpLinkListener,
 ) : UdpLink {
@@ -103,15 +109,18 @@ private class DatagramUdpLink(
     }
 
     private fun run(host: String, port: Int, bondingInterface: BondingInterface?, strategy: DnsLookupStrategy) {
+        var opened: DatagramSocket? = null
         val socket = try {
             val addresses = bondingInterface?.resolve(host) ?: InetAddress.getAllByName(host)
             val address = selectAddress(addresses, strategy) ?: throw IOException("No address for $host")
-            DatagramSocket().also {
+            newSocket().also {
+                opened = it
                 bondingInterface?.bind(it)
                 it.connect(InetSocketAddress(address, port))
             }
         } catch (e: Exception) {
-            post(UdpLinkEvent.Failed(e.message ?: e.javaClass.simpleName))
+            opened?.close()
+            post(UdpLinkEvent.Failed(failureReason(e)))
             return
         }
         synchronized(this) {
@@ -132,9 +141,8 @@ private class DatagramUdpLink(
                 // this, and SRT's own timers handle the outcome, so keep the link up.
                 continue
             } catch (e: SocketException) {
-                if (!closed) {
-                    post(UdpLinkEvent.Failed(e.message ?: "Receive failed"))
-                }
+                socket.close()
+                post(UdpLinkEvent.Failed(failureReason(e)))
                 return
             } catch (e: IOException) {
                 // ICMP port unreachable etc. on connected sockets: keep receiving, like NWConnection.
@@ -142,6 +150,12 @@ private class DatagramUdpLink(
             }
             post(UdpLinkEvent.Packet(datagram.data.copyOf(datagram.length)))
         }
+    }
+
+    /** The innermost cause says what went wrong, e.g. "Network is unreachable". */
+    private fun failureReason(e: Throwable): String {
+        val cause = generateSequence(e) { it.cause }.take(MAXIMUM_CAUSES).last()
+        return cause.message ?: cause.javaClass.simpleName
     }
 
     private fun selectAddress(addresses: Array<InetAddress>, strategy: DnsLookupStrategy): InetAddress? = when (strategy) {
@@ -172,5 +186,9 @@ private class DatagramUdpLink(
             closed = true
             socket?.close()
         }
+    }
+
+    private companion object {
+        const val MAXIMUM_CAUSES = 8
     }
 }
