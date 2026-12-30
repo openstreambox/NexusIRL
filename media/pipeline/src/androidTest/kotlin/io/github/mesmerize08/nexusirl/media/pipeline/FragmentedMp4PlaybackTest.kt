@@ -45,9 +45,16 @@ class FragmentedMp4PlaybackTest {
     private val cacheDir: File
         get() = InstrumentationRegistry.getInstrumentation().targetContext.cacheDir
 
-    private fun recordToFile(file: File, codec: IngestVideoCodec, seconds: Int, callStop: Boolean): Int {
+    private fun recordToFile(file: File, codec: IngestVideoCodec, seconds: Int, callStop: Boolean, keyFrameSeconds: Int = 1): Int {
         val frames = seconds * 30
-        val video = TestEncoder.encode(codec, width = 640, height = 360, frames = frames, startMicros = 1_000_000L)
+        val video = TestEncoder.encode(
+            codec,
+            width = 640,
+            height = 360,
+            frames = frames,
+            startMicros = 1_000_000L,
+            keyFrameSeconds = keyFrameSeconds,
+        )
         val audio = AacTestEncoder.encode(sampleRate = 48_000, channels = 2, seconds = seconds.toDouble(), startNanos = 1_000_000_000L)
         val videoConfig = when (codec) {
             IngestVideoCodec.H264 -> MpegTsVideoConfig.Avc.fromAvcC(video.config)
@@ -135,7 +142,7 @@ class FragmentedMp4PlaybackTest {
                 }
                 assertEquals(recordedVideoFrames, extractedVideo)
 
-                // Seek forward and backward across fragment boundaries (2s fragments).
+                // Seek forward and backward across fragment boundaries.
                 for (targetUs in listOf(4_000_000L, 2_000_000L, 3_500_000L, 0L)) {
                     extractor.seekTo(targetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
                     val landedUs = extractor.sampleTime
@@ -223,11 +230,113 @@ class FragmentedMp4PlaybackTest {
                     count++
                     extractor.advance()
                 }
-                // Over 6 s with ~2 s fragments, at least 4 s (~120 frames) must already be on disk.
+                // Over 6 s with ~1 s fragments, at least 4 s (~120 frames) must already be on disk.
                 assertTrue("Expected >=110 recovered video frames without stop, got $count", count >= 110)
                 assertTrue("Expected >=3.5s recovered duration without stop, got $lastUs us", lastUs >= 3_500_000L)
             } finally {
                 extractor.release()
+            }
+        } finally {
+            file.delete()
+        }
+    }
+
+    /**
+     * Times of the pictures [MediaExtractor] gives from its current position to the end, each with
+     * whether it is a keyframe. That is read from the picture itself: the extractor's sync flag is
+     * set on the first picture of every fragment, whatever the file says.
+     */
+    private fun MediaExtractor.remainingPictures(): List<Pair<Long, Boolean>> {
+        val buffer = ByteBuffer.allocate(256 * 1024)
+        val pictures = ArrayList<Pair<Long, Boolean>>()
+        while (readSampleData(buffer, 0) >= 0) {
+            val isIdr = (3 until buffer.limit()).any {
+                buffer[it - 3] == 0.toByte() &&
+                    buffer[it - 2] == 0.toByte() &&
+                    buffer[it - 1] == 1.toByte() &&
+                    buffer[it].toInt() and 0x1F == 5
+            }
+            pictures += sampleTime to isIdr
+            advance()
+        }
+        return pictures
+    }
+
+    /** Reads the whole video track; with [seek], also from keyframes all over the file. */
+    private fun assertAllPicturesFound(file: File, label: String, expected: Int?, seek: Boolean) {
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(file.path)
+            assertEquals("$label: tracks", 2, extractor.trackCount)
+            val video = (0 until 2).single {
+                extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME) == MediaFormat.MIMETYPE_VIDEO_AVC
+            }
+            extractor.selectTrack(video)
+            val all = extractor.remainingPictures()
+            if (expected != null) assertEquals("$label: pictures", expected, all.size)
+            if (!seek) return
+            val keyFrames = all.filter { it.second }.map { it.first }
+            assertTrue(
+                "$label: keyframes must be further apart than fragments: $keyFrames",
+                keyFrames.size > 1 && keyFrames.zipWithNext().all { (a, b) -> b - a > 2_000_000L },
+            )
+            val lengthUs = all.last().first - all.first().first
+            assertTrue("$label: length $lengthUs", lengthUs > 7_000_000L)
+            for (targetUs in listOf(lengthUs, 1_500_000L, 6_100_000L, 4_900_000L, 3_100_000L, 0L, 7_000_000L)) {
+                val targetInFile = all.first().first + targetUs
+                extractor.seekTo(targetInFile, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                val keyFrame = keyFrames.last { it <= targetInFile }
+                val wanted = all.filter { it.first >= keyFrame }
+                assertEquals("$label: pictures after seeking to $targetUs", wanted, extractor.remainingPictures())
+            }
+        } finally {
+            extractor.release()
+        }
+    }
+
+    private fun repair(file: File) {
+        FileChannel.open(file.toPath(), StandardOpenOption.READ, StandardOpenOption.WRITE).use { channel ->
+            for (patch in FragmentedMp4TailRepair.computeDurationPatches(channel)) {
+                channel.position(patch.offset)
+                val bytes = ByteBuffer.wrap(patch.bytes)
+                while (bytes.hasRemaining()) channel.write(bytes)
+            }
+        }
+    }
+
+    @Test
+    fun fragmentsBetweenDistantKeyFramesSeekInMediaExtractorAfterStopAndRepair() {
+        assumeTrue(TestEncoder.has(IngestVideoCodec.H264) && AacTestEncoder.has())
+        val file = File(cacheDir, "fmp4_long_gop.mp4")
+        try {
+            val recorded = recordToFile(file, IngestVideoCodec.H264, seconds = 9, callStop = true, keyFrameSeconds = 3)
+            assertAllPicturesFound(file, "stopped", recorded, seek = true)
+
+            recordToFile(file, IngestVideoCodec.H264, seconds = 9, callStop = false, keyFrameSeconds = 3)
+            assertAllPicturesFound(file, "killed", expected = null, seek = false)
+            repair(file)
+            assertAllPicturesFound(file, "repaired", expected = null, seek = true)
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun indexSwitchCutAtAnyByteHidesNothingFromMediaExtractor() {
+        assumeTrue(TestEncoder.has(IngestVideoCodec.H264) && AacTestEncoder.has())
+        val file = File(cacheDir, "fmp4_index_switch.mp4")
+        try {
+            val recorded = recordToFile(file, IngestVideoCodec.H264, seconds = 9, callStop = true, keyFrameSeconds = 3)
+            val stopped = file.readBytes()
+            val typeAt = String(stopped, Charsets.ISO_8859_1).indexOf("sidx")
+            assertTrue("Expected an index", typeAt > 0)
+            for (written in 0..4) {
+                val cut = stopped.copyOf()
+                ("sidx".take(written) + "free".drop(written)).toByteArray().copyInto(cut, typeAt)
+                file.writeBytes(cut)
+                assertAllPicturesFound(file, "$written bytes switched", recorded, seek = written == 4)
+                repair(file)
+                assertAllPicturesFound(file, "$written bytes switched, repaired", recorded, seek = true)
             }
         } finally {
             file.delete()

@@ -19,11 +19,13 @@ import kotlin.concurrent.withLock
  * already flushed playable while streaming, preview, and shared audio continue untouched.
  *
  * Supports video+audio, video-only ([setNoAudio] or Opus audio), and audio-only ([setNoVideo]).
- * While waiting for the first video keyframe (e.g. during B-frame encoder startup latency), recent
- * AAC frames are held in a small pre-roll buffer and drained from `firstVideoUs` onward so audio
- * begins immediately with video.
+ * While waiting for the first video keyframe (e.g. during B-frame encoder startup latency), AAC
+ * frames are held in memory and written from the first picture onward, so sound begins with it.
+ * When no picture has come after [VIDEO_WAIT_US], the recording goes on with sound only, held
+ * seconds included, and `onVideoMissing` tells the user; later video is ignored, because the
+ * tracks of the file are fixed by then.
  */
-class Mp4Recorder internal constructor(
+class Mp4Recorder(
     private val muxer: Mp4Muxer,
     private val width: Int,
     private val height: Int,
@@ -33,6 +35,8 @@ class Mp4Recorder internal constructor(
     private val onWriteFailure: (() -> Unit)? = null,
     /** Called (off any lock) when >2 s elapses without a keyframe (e.g. low-fps capture). */
     private val onRequestKeyFrame: (() -> Unit)? = null,
+    /** Called once (off any lock) when the recording goes on with sound only, as no video arrived. */
+    private val onVideoMissing: (() -> Unit)? = null,
     /** Called by the writer thread after [Mp4Muxer.release] to close the caller-owned descriptor safely. */
     private val onClose: (() -> Unit)? = null,
     private val maxQueueBytes: Long = DEFAULT_MAX_QUEUE_BYTES,
@@ -46,6 +50,7 @@ class Mp4Recorder internal constructor(
         reorderedVideo: Boolean = false,
         onWriteFailure: (() -> Unit)? = null,
         onRequestKeyFrame: (() -> Unit)? = null,
+        onVideoMissing: (() -> Unit)? = null,
         onClose: (() -> Unit)? = null,
     ) : this(
         muxer = FragmentedMp4Muxer(fileDescriptor),
@@ -54,6 +59,7 @@ class Mp4Recorder internal constructor(
         reorderedVideo = reorderedVideo,
         onWriteFailure = onWriteFailure,
         onRequestKeyFrame = onRequestKeyFrame,
+        onVideoMissing = onVideoMissing,
         onClose = onClose,
     )
 
@@ -97,6 +103,7 @@ class Mp4Recorder internal constructor(
     private var writerThread: Thread? = null
     private var writerDone = false
     private var writerFinishedCleanly = false
+    private var closedAction: (() -> Unit)? = null
 
     private val queue = ArrayDeque<WriteCommand>()
     private var queuedBytes = 0L
@@ -105,6 +112,7 @@ class Mp4Recorder internal constructor(
 
     private val preRollAudio = ArrayDeque<PreRollAudio>()
     private var preRollAudioBytes = 0L
+    private var firstHeldAudioUs = Long.MIN_VALUE
 
     private var gotKeyFrame = false
     private var firstVideoUs = Long.MAX_VALUE
@@ -114,12 +122,15 @@ class Mp4Recorder internal constructor(
     private var lastAudioUs = Long.MIN_VALUE
     private var lastSourceLogUs = Long.MIN_VALUE
 
-    /** A write, queue overflow, or finalising failed: the file ends early, or cannot be played. */
+    /**
+     * A write, queue overflow, or finalising failed: the file ends early, or cannot be played. A
+     * [stop] that timed out is not a failure yet: everything may still reach the file.
+     */
     @Volatile
     var failed = false
         private set
 
-    /** True if [stop] hit its bounded wait while storage was still stuck; writer closes later on its own. */
+    /** True if [stop] hit its bounded wait while storage was still stuck; [whenClosed] tells when the file is done. */
     @Volatile
     var stopTimedOut = false
         private set
@@ -222,6 +233,8 @@ class Mp4Recorder internal constructor(
         val video = videoState
         if (audio is AudioTrackState.Pending || video is VideoTrackState.Pending) return
         if (audio is AudioTrackState.Absent && video is VideoTrackState.Absent) return
+        // The tracks are fixed once the file starts, so a video track waits for its first keyframe.
+        if (video is VideoTrackState.Ready && !gotKeyFrame) return
 
         hasVideoTrack = video is VideoTrackState.Ready
         hasAudioTrack = audio is AudioTrackState.Ready
@@ -249,6 +262,7 @@ class Mp4Recorder internal constructor(
     override fun writeAudio(frame: ByteArray, presentationTimeStamp: MediaTime) {
         val us = presentationTimeStamp.toMicroseconds()
         var notify = false
+        var videoMissing = false
         queueLock.withLock {
             if (!accepting || stopped) return
             if (audioState !is AudioTrackState.Ready) return
@@ -261,25 +275,31 @@ class Mp4Recorder internal constructor(
                 if (preRollAudio.isNotEmpty() && us <= preRollAudio.last().presentationUs) {
                     return
                 }
+                if (firstHeldAudioUs == Long.MIN_VALUE) {
+                    firstHeldAudioUs = us
+                }
                 val copy = frame.copyOf()
                 preRollAudio.addLast(PreRollAudio(copy, us))
                 preRollAudioBytes += copy.size.toLong()
-                while (preRollAudio.size > 1 &&
-                    (
-                        preRollAudioBytes > PRE_ROLL_AUDIO_MAX_BYTES ||
-                            us - preRollAudio.first().presentationUs > PRE_ROLL_AUDIO_MAX_DURATION_US
-                        )
-                ) {
+                while (preRollAudio.size > 1 && preRollAudioBytes > PRE_ROLL_AUDIO_MAX_BYTES) {
                     preRollAudioBytes -= preRollAudio.removeFirst().data.size.toLong()
                 }
-                return
+                if (us - firstHeldAudioUs < VIDEO_WAIT_US) return
+                videoState = VideoTrackState.Absent
+                videoMissing = true
+                maybeStartLocked()
+                notify = drainPreRollAudioLocked(minUs = Long.MIN_VALUE)
+            } else {
+                if (!started || !hasAudioTrack) return
+                if (hasVideoTrack && us < firstVideoUs) return
+                if (us <= lastAudioUs) return
+                lastAudioUs = us
+                notify = enqueueSampleLocked(WriteCommand.AudioSample(frame.copyOf(), us), us, isVideo = false)
             }
-
-            if (!started || !hasAudioTrack) return
-            if (hasVideoTrack && us < firstVideoUs) return
-            if (us <= lastAudioUs) return
-            lastAudioUs = us
-            notify = enqueueSampleLocked(WriteCommand.AudioSample(frame.copyOf(), us), us, isVideo = false)
+        }
+        if (videoMissing) {
+            runCatching { Log.w(TAG, "No video after ${VIDEO_WAIT_US / 1_000_000} s; recording sound only") }
+            onVideoMissing?.invoke()
         }
         if (notify) {
             onWriteFailure?.invoke()
@@ -292,7 +312,7 @@ class Mp4Recorder internal constructor(
         var requestKey = false
         var logLine: String? = null
         queueLock.withLock {
-            if (!accepting || stopped || !started || !hasVideoTrack) return
+            if (!accepting || stopped || videoState !is VideoTrackState.Ready || audioState is AudioTrackState.Pending) return
             if ((!reorderedVideo && us <= lastVideoUs) || (gotKeyFrame && us < firstVideoUs)) {
                 return
             }
@@ -302,6 +322,7 @@ class Mp4Recorder internal constructor(
                 gotKeyFrame = true
                 firstVideoUs = us
                 firstKeyFrameNow = true
+                maybeStartLocked()
             }
             if (isSync) {
                 lastKeyFrameUs = us
@@ -318,7 +339,8 @@ class Mp4Recorder internal constructor(
             if (firstKeyFrameNow || lastSourceLogUs == Long.MIN_VALUE || us - lastSourceLogUs >= SOURCE_PTS_LOG_INTERVAL_US) {
                 lastSourceLogUs = us
                 val audioRel = if (lastAudioSourceUs != Long.MIN_VALUE) lastAudioSourceUs - firstVideoUs else Long.MIN_VALUE
-                logLine = "sourcePts videoRelUs=${us - firstVideoUs} audioRelUs=$audioRel videoUs=$us firstVideoUs=$firstVideoUs"
+                logLine = "sourcePts videoRelUs=${us - firstVideoUs} audioRelUs=$audioRel videoUs=$us firstVideoUs=$firstVideoUs " +
+                    "nowUs=${System.nanoTime() / 1_000}"
             }
 
             notify = enqueueSampleLocked(WriteCommand.VideoSample(accessUnit.copyOf(), us, isSync), us, isVideo = true)
@@ -339,12 +361,14 @@ class Mp4Recorder internal constructor(
 
     private fun drainPreRollAudioLocked(minUs: Long): Boolean {
         var overflowNotify = false
+        // Held on purpose, so the held seconds do not count as time that storage is behind.
+        val queuedAtUs = preRollAudio.lastOrNull()?.presentationUs ?: return false
         while (preRollAudio.isNotEmpty()) {
             val item = preRollAudio.removeFirst()
             preRollAudioBytes -= item.data.size.toLong()
             if (item.presentationUs < minUs || item.presentationUs <= lastAudioUs) continue
             lastAudioUs = item.presentationUs
-            if (enqueueSampleLocked(WriteCommand.AudioSample(item.data, item.presentationUs), item.presentationUs, isVideo = false)) {
+            if (enqueueSampleLocked(WriteCommand.AudioSample(item.data, item.presentationUs), queuedAtUs, isVideo = false)) {
                 overflowNotify = true
                 break
             }
@@ -354,14 +378,15 @@ class Mp4Recorder internal constructor(
         return overflowNotify
     }
 
-    private fun enqueueSampleLocked(cmd: WriteCommand, presentationUs: Long, isVideo: Boolean): Boolean {
+    /** [queuedAtUs] is the time on the sample clock at which the sample came in: its own, unless it was held. */
+    private fun enqueueSampleLocked(cmd: WriteCommand, queuedAtUs: Long, isVideo: Boolean): Boolean {
         val sampleBytes = when (cmd) {
             is WriteCommand.VideoSample -> cmd.data.size.toLong()
             is WriteCommand.AudioSample -> cmd.data.size.toLong()
             else -> 0L
         }
         val tsDeque = if (isVideo) videoTsQueue else audioTsQueue
-        val projectedSpanUs = if (tsDeque.isNotEmpty()) (presentationUs - tsDeque.first()).coerceAtLeast(0L) else 0L
+        val projectedSpanUs = if (tsDeque.isNotEmpty()) (queuedAtUs - tsDeque.first()).coerceAtLeast(0L) else 0L
         val exceedsBytes = maxQueueBytes > 0L && queuedBytes + sampleBytes > maxQueueBytes
         val exceedsDuration = maxQueueDurationUs > 0L && projectedSpanUs > maxQueueDurationUs
         if (exceedsBytes || exceedsDuration) {
@@ -374,7 +399,7 @@ class Mp4Recorder internal constructor(
         }
         queue.addLast(cmd)
         queuedBytes += sampleBytes
-        tsDeque.addLast(presentationUs)
+        tsDeque.addLast(queuedAtUs)
         queueChanged.signalAll()
         return false
     }
@@ -494,21 +519,25 @@ class Mp4Recorder internal constructor(
                 }
                 runCatching { muxer.release() }
                 runCatching { onClose?.invoke() }
-                queueLock.withLock {
+                val action = queueLock.withLock {
                     // Only report clean finish if stop() succeeded AND at least one sample was written.
                     writerFinishedCleanly = finished && (!writeErrored || videoFrames > 0 || audioFrames > 0)
                     writerDone = true
                     queueChanged.signalAll()
+                    closedAction.also { closedAction = null }
                 }
+                action?.invoke()
             }
         }
     }
 
     /**
      * Finalises the file and waits up to [stopTimeoutMs] for the writer thread to finish and close
-     * the descriptor. If storage is still stuck past the timeout, returns cleanly without touching
-     * codec buffers or closing the descriptor underneath the writer; the writer cleans up on its
-     * own if storage unblocks later.
+     * the descriptor. Returns whether the file is closed and can be played.
+     *
+     * If storage is still stuck past the timeout, returns false with [stopTimedOut] set, without
+     * closing the descriptor underneath the writer. The writer still owns the file then: leave it
+     * alone until [whenClosed].
      */
     fun stop(): Boolean {
         var needsDirectRelease = false
@@ -529,7 +558,6 @@ class Mp4Recorder internal constructor(
                 while (!writerDone) {
                     if (remainingNanos <= 0L) {
                         stopTimedOut = true
-                        failed = true
                         break
                     }
                     try {
@@ -537,7 +565,6 @@ class Mp4Recorder internal constructor(
                     } catch (e: InterruptedException) {
                         Thread.currentThread().interrupt()
                         stopTimedOut = true
-                        failed = true
                         break
                     }
                 }
@@ -548,11 +575,29 @@ class Mp4Recorder internal constructor(
             runCatching { onClose?.invoke() }
             return false
         }
-        if (stopTimedOut) {
-            return hasPlayableOutput
+        return !stopTimedOut && closedPlayable
+    }
+
+    /** After the file is closed ([stop] in time, else [whenClosed]): whether it can be played. */
+    val closedPlayable: Boolean
+        get() = queueLock.withLock {
+            writerDone && (writerFinishedCleanly || hasPlayableOutput) && (videoFrames > 0 || audioFrames > 0)
         }
-        val anyFrames = videoFrames > 0 || audioFrames > 0
-        return (writerFinishedCleanly || hasPlayableOutput) && anyFrames
+
+    /**
+     * Runs [action] once the writer has closed the file: at once if it already has, else later on
+     * the writer thread. For a [stop] that timed out.
+     */
+    fun whenClosed(action: () -> Unit) {
+        val closed = queueLock.withLock {
+            if (!writerDone) {
+                closedAction = action
+            }
+            writerDone
+        }
+        if (closed) {
+            action()
+        }
     }
 
     private fun MediaTime.toMicroseconds(): Long = if (timescale == 1_000_000) {
@@ -567,7 +612,7 @@ class Mp4Recorder internal constructor(
         const val TAG = "Mp4Recorder"
         val START_CODE = byteArrayOf(0, 0, 0, 1)
 
-        /** Slightly over 2 s so natural 2 s GOPs at full fps are untouched; keeps fragments ~2 s at low fps. */
+        /** Slightly over 2 s so natural 2 s GOPs at full fps are untouched; keeps seek points ~2 s apart at low fps. */
         const val KEY_FRAME_REQUEST_INTERVAL_US = 2_050_000L
         const val KEY_FRAME_REQUEST_COOLDOWN_US = 500_000L
 
@@ -576,9 +621,12 @@ class Mp4Recorder internal constructor(
         const val DEFAULT_MAX_QUEUE_DURATION_US = 8_000_000L
         const val DEFAULT_STOP_TIMEOUT_MS = 5_000L
 
-        /** Bounded pre-roll audio buffer covering B-frame encoder startup latency before IDR #0. */
-        const val PRE_ROLL_AUDIO_MAX_DURATION_US = 4_000_000L
-        const val PRE_ROLL_AUDIO_MAX_BYTES = 256L * 1024L
+        /**
+         * How long sound waits for the first picture. Encoders with B-frames need a few seconds for
+         * it; the byte limit holds these seconds at the highest audio bitrate there is (320 kbit/s).
+         */
+        const val VIDEO_WAIT_US = 8_000_000L
+        const val PRE_ROLL_AUDIO_MAX_BYTES = 512L * 1024L
 
         /** Source-clock telemetry cadence (10 Hz) in debug logcat for correlating hard kills. */
         const val SOURCE_PTS_LOG_INTERVAL_US = 100_000L

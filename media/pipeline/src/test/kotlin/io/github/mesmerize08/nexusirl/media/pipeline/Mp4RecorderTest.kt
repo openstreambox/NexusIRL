@@ -4,12 +4,15 @@ import io.github.mesmerize08.nexusirl.core.clock.MediaTime
 import io.github.mesmerize08.nexusirl.media.mux.ts.MpegTsAudioConfig
 import io.github.mesmerize08.nexusirl.media.mux.ts.MpegTsVideoConfig
 import java.io.IOException
+import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -295,6 +298,7 @@ class Mp4RecorderTest {
         val enteredWrite = CountDownLatch(1)
         val closed = CountDownLatch(1)
         val released = AtomicBoolean(false)
+        val written = AtomicReference<ByteArray>()
 
         val hungMuxer = object : Mp4Muxer {
             override val hasPlayableOutput: Boolean = false
@@ -304,6 +308,7 @@ class Mp4RecorderTest {
             override fun writeSample(track: Int, data: ByteArray, presentationUs: Long, isKeyFrame: Boolean) {
                 enteredWrite.countDown()
                 unblockForever.await()
+                written.set(data)
             }
             override fun stop() = Unit
             override fun release() {
@@ -332,7 +337,7 @@ class Mp4RecorderTest {
         val stopElapsedMs = (System.nanoTime() - stopStart) / 1_000_000L
         assertFalse(playable)
         assertTrue(recorder.stopTimedOut, "stop() must record timeout")
-        assertTrue(recorder.failed)
+        assertFalse(recorder.failed, "Everything may still reach the file")
         assertTrue(stopElapsedMs in 100L..1500L, "stop() took $stopElapsedMs ms (expected ~150 ms bounded wait)")
         // Descriptor must NOT be closed underneath the still-blocked writer thread.
         assertEquals(1L, closed.count)
@@ -342,10 +347,181 @@ class Mp4RecorderTest {
         unblockForever.countDown()
         assertTrue(closed.await(2, TimeUnit.SECONDS), "Writer must close descriptor after unblocking")
         assertTrue(released.get())
+        assertContentEquals(byteArrayOf(1, 2, 3, 4), written.get(), "The queue must hold a copy of the packet")
+    }
+
+    /** Blocks every write from [blockFrom] (counting from 1) on until [unblock]; keeps the bytes it gets. */
+    private class HangingMuxer(private val blockFrom: Int = 1) : Mp4Muxer {
+        val hung = CountDownLatch(1)
+        val unblock = CountDownLatch(1)
+        val written = Collections.synchronizedList(ArrayList<ByteArray>())
+
+        @Volatile
+        override var hasPlayableOutput = false
+
+        override fun addAudioTrack(sampleRate: Int, channels: Int, audioSpecificConfig: ByteArray) = 1
+        override fun addVideoTrack(mime: String, width: Int, height: Int, codecSpecificData: List<ByteArray>) = 0
+        override fun start() = Unit
+        override fun writeSample(track: Int, data: ByteArray, presentationUs: Long, isKeyFrame: Boolean) {
+            if (written.size + 1 >= blockFrom) {
+                hung.countDown()
+                unblock.await()
+            }
+            written.add(data)
+            hasPlayableOutput = true
+        }
+        override fun stop() = Unit
+        override fun release() = Unit
+    }
+
+    private fun recorderOn(muxer: Mp4Muxer, onWriteFailure: () -> Unit = {}, maxQueueDurationUs: Long = 8_000_000L) = Mp4Recorder(
+        muxer,
+        1280,
+        720,
+        onWriteFailure = onWriteFailure,
+        maxQueueDurationUs = maxQueueDurationUs,
+        stopTimeoutMs = 150L,
+    ).apply {
+        setAudioConfig(MpegTsAudioConfig.aacLc(48000, 2), 48000)
+        setVideoConfig(MpegTsVideoConfig.Avc(sps, pps))
     }
 
     @Test
-    fun queueOverflowOnBytesAndDurationStopsOnlyRecordingAndNotifiesOnce() {
+    fun packetsWaitingInTheQueueAreCopies() {
+        val muxer = HangingMuxer()
+        val recorder = recorderOn(muxer)
+        // Encoders and the microphone reuse their buffer for the next packet.
+        val buffer = ByteArray(4)
+        for (i in 0 until 6) {
+            buffer.fill((i + 1).toByte())
+            if (i % 2 == 0) {
+                recorder.writeVideo(buffer, MediaTime(i * 20_000L, 1_000_000), null, i == 0)
+            } else {
+                recorder.writeAudio(buffer, MediaTime(i * 20_000L, 1_000_000))
+            }
+        }
+        buffer.fill(99)
+        assertTrue(muxer.hung.await(2, TimeUnit.SECONDS))
+        muxer.unblock.countDown()
+        assertTrue(recorder.stop())
+        assertEquals((1..6).toList(), muxer.written.map { it.distinct().single().toInt() })
+    }
+
+    @Test
+    fun soundHeldForTheFirstPictureIsACopy() {
+        val muxer = HangingMuxer(blockFrom = Int.MAX_VALUE)
+        val recorder = recorderOn(muxer)
+        val buffer = ByteArray(4)
+        for (i in 1..3) {
+            buffer.fill(i.toByte())
+            recorder.writeAudio(buffer, MediaTime(i * 20_000L, 1_000_000))
+        }
+        buffer.fill(99)
+        // The first picture comes out of its encoder late, with an earlier time than the sound.
+        recorder.writeVideo(buffer, MediaTime(10_000, 1_000_000), null, true)
+        assertTrue(recorder.stop())
+        assertEquals(setOf(1, 2, 3, 99), muxer.written.map { it.distinct().single().toInt() }.toSet())
+    }
+
+    @Test
+    fun storageHangingAfterFootageIsWrittenIsNotFinishedUntilTheWriterClosesTheFile() {
+        val muxer = HangingMuxer(blockFrom = 4)
+        val recorder = recorderOn(muxer)
+        recorder.video(0 until 10)
+        assertTrue(muxer.hung.await(2, TimeUnit.SECONDS))
+        assertTrue(recorder.hasPlayableOutput)
+
+        assertFalse(recorder.stop(), "The writer still owns the file")
+        assertTrue(recorder.stopTimedOut)
+        assertFalse(recorder.closedPlayable)
+        val closed = CountDownLatch(1)
+        recorder.whenClosed { closed.countDown() }
+        assertFalse(closed.await(200, TimeUnit.MILLISECONDS))
+
+        muxer.unblock.countDown()
+        assertTrue(closed.await(2, TimeUnit.SECONDS))
+        assertTrue(recorder.closedPlayable)
+        assertFalse(recorder.failed)
+        assertEquals(10, muxer.written.size)
+        // Asking after the file is closed answers at once.
+        var late = false
+        recorder.whenClosed { late = true }
+        assertTrue(late)
+    }
+
+    @Test
+    fun queueOverflowOnDurationAloneStopsOnlyRecordingAndNotifiesOnce() {
+        val notifications = AtomicInteger(0)
+        val muxer = HangingMuxer(blockFrom = 2)
+        val recorder = recorderOn(muxer, onWriteFailure = { notifications.incrementAndGet() }, maxQueueDurationUs = 1_000_000L)
+        recorder.video(0..1)
+        assertTrue(muxer.hung.await(2, TimeUnit.SECONDS))
+        // A few bytes a second never reach the limit in bytes.
+        recorder.video(2..32)
+        assertEquals(0, notifications.get())
+        recorder.video(33..40)
+        assertEquals(1, notifications.get())
+        assertTrue(recorder.failed)
+        muxer.unblock.countDown()
+        assertTrue(recorder.stop(), "What was written before stays playable")
+    }
+
+    private fun Mp4Recorder.sound(frames: IntRange, bytes: Int = 853) {
+        for (frame in frames) {
+            writeAudio(ByteArray(bytes), MediaTime(frame * 1024L, 48000))
+        }
+    }
+
+    /** Video that never becomes a picture: no configuration at all, or no keyframe after it. */
+    private fun soundOnlyAfterEightSeconds(configured: Boolean) {
+        val muxer = FakeMuxer()
+        val missing = AtomicInteger(0)
+        val failures = AtomicInteger(0)
+        val recorder = Mp4Recorder(
+            muxer,
+            1280,
+            720,
+            onVideoMissing = { missing.incrementAndGet() },
+            onWriteFailure = { failures.incrementAndGet() },
+        )
+        recorder.setAudioConfig(MpegTsAudioConfig.aacLc(48000, 2), 48000)
+        if (configured) {
+            recorder.setVideoConfig(MpegTsVideoConfig.Avc(sps, pps))
+            recorder.writeVideo(ByteArray(10), MediaTime(0L, 30), null, false)
+        }
+        // 853 bytes a frame are 320 kbit/s, the highest bitrate the settings allow.
+        recorder.sound(0 until 375)
+        assertEquals(0, missing.get(), "Not before 8 s")
+        recorder.sound(375 until 470)
+        assertEquals(1, missing.get())
+
+        // Late video: the file has no track for it.
+        recorder.setVideoConfig(MpegTsVideoConfig.Avc(sps, pps))
+        recorder.writeVideo(ByteArray(10), MediaTime(301L, 30), null, true)
+        recorder.sound(470 until 500)
+
+        assertTrue(recorder.stop())
+        assertEquals(0, failures.get(), "The held seconds are no sign of slow storage")
+        assertEquals(500, recorder.audioFrames)
+        assertEquals(0, recorder.videoFrames)
+        assertFalse(muxer.videoTrackAdded)
+        assertEquals((0 until 500).map { MediaTime(it * 1024L, 48000).seconds }, muxer.writtenSamples.map { it.second / 1e6 }, 1e-6)
+        assertEquals(1, missing.get())
+    }
+
+    private fun assertEquals(expected: List<Double>, actual: List<Double>, tolerance: Double) {
+        assertEquals(expected.size, actual.size)
+        expected.zip(actual).forEach { (e, a) -> assertEquals(e, a, tolerance) }
+    }
+
+    @Test
+    fun recordingGoesOnWithSoundOnlyWithoutAVideoConfiguration() = soundOnlyAfterEightSeconds(configured = false)
+
+    @Test
+    fun recordingGoesOnWithSoundOnlyWithoutAKeyFrame() = soundOnlyAfterEightSeconds(configured = true)
+
+    @Test
+    fun queueOverflowOnBytesStopsOnlyRecordingAndNotifiesOnce() {
         val unblock = CountDownLatch(1)
         val entered = CountDownLatch(1)
         val notifications = AtomicInteger(0)

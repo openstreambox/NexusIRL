@@ -1,6 +1,7 @@
 package io.github.mesmerize08.nexusirl.media.pipeline
 
 import android.media.MediaFormat
+import io.github.mesmerize08.nexusirl.media.mux.mp4.FragmentWritten
 import io.github.mesmerize08.nexusirl.media.mux.mp4.FragmentedMp4Writer
 import io.github.mesmerize08.nexusirl.media.mux.mp4.Mp4VideoCodec
 import io.github.mesmerize08.nexusirl.media.mux.nal.AvcNalUnitType
@@ -27,6 +28,7 @@ class FragmentedMp4Muxer private constructor(private val writer: FragmentedMp4Wr
             channel = FileOutputStream(fileDescriptor).channel,
             targetFragmentDurationUs = targetFragmentDurationUs,
             syncOnFlush = syncOnFlush,
+            onFragmentWritten = ::logFragment,
         ),
         closeChannel = null,
     )
@@ -41,6 +43,7 @@ class FragmentedMp4Muxer private constructor(private val writer: FragmentedMp4Wr
             channel = channel,
             targetFragmentDurationUs = targetFragmentDurationUs,
             syncOnFlush = syncOnFlush,
+            onFragmentWritten = ::logFragment,
         ),
         closeChannel = if (closeOnRelease) ({ channel.close() }) else null,
     )
@@ -101,16 +104,11 @@ class FragmentedMp4Muxer private constructor(private val writer: FragmentedMp4Wr
     override fun start() = writer.start()
 
     override fun writeSample(track: Int, data: ByteArray, presentationUs: Long, isKeyFrame: Boolean) {
-        val before = writer.flushedFragments
         try {
             writer.writeSample(track, data, presentationUs, isKeyFrame)
         } catch (e: Exception) {
-            runCatching { android.util.Log.w(TAG, "writeSample failed (flushed=$before)", e) }
+            runCatching { android.util.Log.w(TAG, "writeSample failed (flushed=${writer.flushedFragments})", e) }
             throw e
-        }
-        val after = writer.flushedFragments
-        if (after != before) {
-            runCatching { android.util.Log.d(TAG, "Flushed fragment #$after (ptsUs=$presentationUs)") }
         }
     }
 
@@ -122,5 +120,16 @@ class FragmentedMp4Muxer private constructor(private val writer: FragmentedMp4Wr
 
     private companion object {
         const val TAG = "FragmentedMp4Muxer"
+
+        /** What is safe on storage and since when, on the clock of the camera frames: the loss at a hard kill. */
+        fun logFragment(fragment: FragmentWritten) {
+            runCatching {
+                android.util.Log.d(
+                    TAG,
+                    "Fragment #${fragment.number} on storage: lastPtsUs=${fragment.lastPresentationUs} bytes=${fragment.bytes} " +
+                        "writeUs=${fragment.writeNanos / 1_000} nowUs=${System.nanoTime() / 1_000}",
+                )
+            }
+        }
     }
 }

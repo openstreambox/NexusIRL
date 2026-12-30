@@ -33,8 +33,8 @@ object TestEncoder {
     fun has(codec: IngestVideoCodec): Boolean = EncoderCapabilities.best(codec.mimeType) != null
 
     /**
-     * [frames] frames at 30 fps, a key frame every second. Each unit's PTS is the encoder's (whole
-     * microseconds) plus 7 ns, so a test sees whether the decoder keeps nanoseconds. With [luma],
+     * [frames] frames at 30 fps, a key frame every [keyFrameSeconds]. Each unit's PTS is the encoder's
+     * (whole microseconds) plus 7 ns, so a test sees whether the decoder keeps nanoseconds. With [luma],
      * each pixel's luma is `luma(x, y)` (top-left origin) and the chroma neutral grey instead of the
      * moving pattern.
      */
@@ -44,6 +44,7 @@ object TestEncoder {
         height: Int,
         frames: Int = 60,
         startMicros: Long = 1_000_000,
+        keyFrameSeconds: Int = 1,
         luma: ((x: Int, y: Int) -> Int)? = null,
     ): EncodedStream {
         val info = EncoderCapabilities.best(codec.mimeType) ?: error("no ${codec.mimeType} encoder")
@@ -52,7 +53,7 @@ object TestEncoder {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
             setInteger(MediaFormat.KEY_BIT_RATE, 2_000_000)
             setInteger(MediaFormat.KEY_FRAME_RATE, 30)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, keyFrameSeconds)
         }
         encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         encoder.start()
