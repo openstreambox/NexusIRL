@@ -103,19 +103,25 @@ class RemoteControlAutoSceneSwitcherTest {
     }
 
     @Test
-    fun delegateHandleDispatchesSetAutoSceneSwitcher() {
+    fun delegateHandleDispatchesSetAutoSceneSwitcherAndRejectsUnknownIds() {
         val received = mutableListOf<UUID?>()
+        val unknownId = UUID.fromString("99999999-9999-4999-8999-999999999999")
         val delegate = object : RemoteControlStreamerDelegate {
             override fun getStatus() =
                 RemoteControlResponse.GetStatus(RemoteControlStatusGeneral(), RemoteControlStatusTopLeft(), RemoteControlStatusTopRight())
 
             override fun getSettings() = RemoteControlSettings(emptyList(), emptyList())
 
-            override fun setAutoSceneSwitcher(id: UUID?) {
+            override fun setAutoSceneSwitcher(id: UUID?): Boolean {
+                if (id != null && id != this@RemoteControlAutoSceneSwitcherTest.id) {
+                    return false
+                }
                 received += id
+                return true
             }
         }
         assertEquals(RemoteControlResult.OK to null, delegate.handle(RemoteControlRequest.SetAutoSceneSwitcher(id)))
+        assertEquals(RemoteControlResult.ERROR to null, delegate.handle(RemoteControlRequest.SetAutoSceneSwitcher(unknownId)))
         assertEquals(RemoteControlResult.OK to null, delegate.handle(RemoteControlRequest.SetAutoSceneSwitcher(null)))
         assertEquals(listOf<UUID?>(id, null), received)
     }
@@ -130,7 +136,7 @@ class RemoteControlAutoSceneSwitcherTest {
             error("No free ports")
         }
         val token = "a".repeat(32)
-        val selected = LinkedBlockingQueue<UUID?>()
+        val selected = LinkedBlockingQueue<RemoteControlStateAutoSceneSwitcher>()
         val switcherList = listOf(RemoteControlSettingsAutoSceneSwitcher(id, "Loop"))
         lateinit var web: RemoteControlWeb
         val delegate = object : RemoteControlStreamerDelegate {
@@ -143,9 +149,10 @@ class RemoteControlAutoSceneSwitcherTest {
 
             override fun getSettings() = RemoteControlSettings(emptyList(), emptyList(), autoSceneSwitchers = switcherList)
 
-            override fun setAutoSceneSwitcher(id: UUID?) {
-                selected += id
+            override fun setAutoSceneSwitcher(id: UUID?): Boolean {
+                selected += RemoteControlStateAutoSceneSwitcher(id)
                 web.stateChanged(RemoteControlAssistantStreamerState(autoSceneSwitcher = RemoteControlStateAutoSceneSwitcher(id)))
+                return true
             }
         }
         web = RemoteControlWeb(
@@ -183,13 +190,16 @@ class RemoteControlAutoSceneSwitcherTest {
 
             // Exact payload sent by WebRemoteControlFrontend.
             assertTrue(ws.send("""{"request":{"id":2,"data":{"setAutoSceneSwitcher":{"id":"0B3B5C3E-6D5A-4D47-9D7B-6B7C1D8F2A11"}}}}"""))
-            assertEquals(id, selected.poll(5, TimeUnit.SECONDS))
+            assertEquals(RemoteControlStateAutoSceneSwitcher(id), selected.poll(5, TimeUnit.SECONDS))
             val nextTwo = listOf(messages.poll(5, TimeUnit.SECONDS)!!, messages.poll(5, TimeUnit.SECONDS)!!)
             assertTrue(nextTwo.any { """"autoSceneSwitcher":{"id":"0B3B5C3E-6D5A-4D47-9D7B-6B7C1D8F2A11"}""" in it }, nextTwo.toString())
             assertTrue(nextTwo.any { """"id":2,"result":{"ok":{}}""" in it }, nextTwo.toString())
 
             assertTrue(ws.send("""{"request":{"id":3,"data":{"setAutoSceneSwitcher":{"id":null}}}}"""))
-            assertNull(selected.poll(5, TimeUnit.SECONDS))
+            assertEquals(RemoteControlStateAutoSceneSwitcher(null), selected.poll(5, TimeUnit.SECONDS))
+            val off = listOf(messages.poll(5, TimeUnit.SECONDS)!!, messages.poll(5, TimeUnit.SECONDS)!!)
+            assertTrue(off.any { """"autoSceneSwitcher":{}""" in it }, off.toString())
+            assertTrue(off.any { """"id":3,"result":{"ok":{}}""" in it }, off.toString())
         } finally {
             ws.close(1000, null)
             web.stop()

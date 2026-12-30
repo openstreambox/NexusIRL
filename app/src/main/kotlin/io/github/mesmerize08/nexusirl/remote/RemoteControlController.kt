@@ -669,7 +669,11 @@ object RemoteControlController {
 
         override fun setScene(id: UUID) = main { StreamController.selectScene(it, id) }
 
-        override fun setAutoSceneSwitcher(id: UUID?) = main { AutoSceneSwitcherController.setSwitcher(it, id) }
+        override fun setAutoSceneSwitcher(id: UUID?): Boolean {
+            var accepted = false
+            main { accepted = AutoSceneSwitcherController.setSwitcher(it, id) }
+            return accepted
+        }
 
         override fun setMic(id: String) = main { Microphones.select(id) }
 

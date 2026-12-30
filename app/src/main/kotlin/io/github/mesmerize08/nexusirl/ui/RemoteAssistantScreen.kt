@@ -120,10 +120,11 @@ fun RemoteAssistantScreen(store: SettingsStore, onBack: () -> Unit) {
                 }
             }
         }
-        current.settings?.autoSceneSwitchers?.takeIf { it.isNotEmpty() }?.let { switchers ->
+        val switchers = current.settings?.autoSceneSwitchers.orEmpty()
+        val currentSwitcherId = state.autoSceneSwitcher?.id
+        if (switchers.isNotEmpty() || currentSwitcherId != null) {
             Text(stringResource(R.string.auto_scene_switcher), style = MaterialTheme.typography.titleMedium)
             Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                val currentSwitcherId = state.autoSceneSwitcher?.id
                 FilterChip(
                     selected = currentSwitcherId == null,
                     onClick = { send(RemoteControlRequest.SetAutoSceneSwitcher(null)) },

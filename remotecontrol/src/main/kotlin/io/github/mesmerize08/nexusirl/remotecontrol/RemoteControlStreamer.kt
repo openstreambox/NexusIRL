@@ -28,7 +28,8 @@ interface RemoteControlStreamerDelegate {
 
     fun setScene(id: UUID) {}
 
-    fun setAutoSceneSwitcher(id: UUID?) {}
+    /** Returns false to reject an unknown switcher id with `error`. */
+    fun setAutoSceneSwitcher(id: UUID?): Boolean = true
 
     fun setMic(id: String) {}
 
@@ -258,7 +259,7 @@ fun RemoteControlStreamerDelegate.handle(request: RemoteControlRequest): Pair<Re
         RemoteControlRequest.GetSettings -> data = RemoteControlResponse.GetSettings(getSettings())
         is RemoteControlRequest.SetStream -> setStream(request.id)
         is RemoteControlRequest.SetScene -> setScene(request.id)
-        is RemoteControlRequest.SetAutoSceneSwitcher -> setAutoSceneSwitcher(request.id)
+        is RemoteControlRequest.SetAutoSceneSwitcher -> if (!setAutoSceneSwitcher(request.id)) result = RemoteControlResult.ERROR
         is RemoteControlRequest.SetMic -> setMic(request.id)
         is RemoteControlRequest.SetBitratePreset -> setBitratePreset(request.id)
         is RemoteControlRequest.SetRecord -> setRecord(request.on)

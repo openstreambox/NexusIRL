@@ -46,16 +46,49 @@ import java.util.concurrent.TimeUnit
  *
  * Exercises:
  * 1. Three scenes (Back, RTMP, Back + widget) at short times; RTMP is skipped while nothing is sent.
- * 2. With an RTMP publisher running, all three scenes cycle in order and RTMP bars appear on air.
- * 3. Stopping the RTMP camera while its scene is on air leaves it immediately (measured time).
- * 4. Stopping the RTMP camera while another scene is on air changes nothing.
- * 5. Background while capturing keeps switching scenes on schedule.
- * 6. Turning the switcher off stops further switches.
+ * 2. Audio-only RTMP publisher stays connected (`isStreamConnected == true`), has no usable video
+ *    (`isStreamVideoAvailable == false`), and its scene is never selected.
+ * 3. With a video+audio RTMP publisher, all three scenes cycle in order and RTMP RGB bars appear.
+ * 4. Stopping the RTMP camera after fresh RGB bars appear in that same turn leaves immediately;
+ *    asserts disconnect observed and measures both time-to-scene-change and time-to-fallback-picture.
+ * 5. Stopping the RTMP camera while another scene is on air changes nothing.
+ * 6. Background while capturing keeps switching scenes on schedule.
+ * 7. Turning the switcher off stops further switches.
  */
 @RunWith(AndroidJUnit4::class)
 class AutoSceneSwitcherProofProbe {
     private val args = InstrumentationRegistry.getArguments()
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
+
+    private data class FrameSample(
+        val red: Triple<Int, Int, Int>,
+        val green: Triple<Int, Int, Int>,
+        val blue: Triple<Int, Int, Int>,
+        val luminance: Double,
+    ) {
+        val isRgbBars: Boolean
+            get() {
+                val redOk = red.first > 150 && red.second < 90 && red.third < 90
+                val greenOk = green.second > 150 && green.first < 90 && green.third < 90
+                val blueOk = blue.third > 150 && blue.first < 90 && blue.second < 90
+                return redOk && greenOk && blueOk
+            }
+
+        fun describe(): String = String.format(
+            Locale.US,
+            "R=(%d,%d,%d) G=(%d,%d,%d) B=(%d,%d,%d) lum=%.3f",
+            red.first,
+            red.second,
+            red.third,
+            green.first,
+            green.second,
+            green.third,
+            blue.first,
+            blue.second,
+            blue.third,
+            luminance,
+        )
+    }
 
     private fun grantPermissions() {
         val pkg = instrumentation.targetContext.packageName
@@ -83,15 +116,15 @@ class AutoSceneSwitcherProofProbe {
         return condition()
     }
 
-    private fun captureRgbBars(): Boolean {
+    private fun sampleCurrentFrame(): FrameSample? {
         val latch = CountDownLatch(1)
         var bitmap: Bitmap? = null
         StreamController.currentFrame(320) {
             bitmap = it
             latch.countDown()
         }
-        if (!latch.await(3, TimeUnit.SECONDS)) return false
-        val bmp = bitmap ?: return false
+        if (!latch.await(3, TimeUnit.SECONDS)) return null
+        val bmp = bitmap ?: return null
         try {
             fun rgbAt(x: Int, y: Int): Triple<Int, Int, Int> {
                 val px = bmp.getPixel(x.coerceIn(0, bmp.width - 1), y.coerceIn(0, bmp.height - 1))
@@ -101,10 +134,16 @@ class AutoSceneSwitcherProofProbe {
             val red = rgbAt(bmp.width / 6, barY)
             val green = rgbAt(bmp.width / 2, barY)
             val blue = rgbAt(bmp.width * 5 / 6, barY)
-            val redOk = red.first > 150 && red.second < 90 && red.third < 90
-            val greenOk = green.second > 150 && green.first < 90 && green.third < 90
-            val blueOk = blue.third > 150 && blue.first < 90 && blue.second < 90
-            return redOk && greenOk && blueOk
+            var sum = 0.0
+            var count = 0
+            for (y in 0 until bmp.height step 4) {
+                for (x in 0 until bmp.width step 4) {
+                    val pixel = bmp.getPixel(x, y)
+                    sum += (0.299 * Color.red(pixel) + 0.587 * Color.green(pixel) + 0.114 * Color.blue(pixel)) / 255.0
+                    count++
+                }
+            }
+            return FrameSample(red, green, blue, if (count == 0) 0.0 else sum / count)
         } finally {
             bmp.recycle()
         }
@@ -203,9 +242,27 @@ class AutoSceneSwitcherProofProbe {
             assertFalse("RTMP scene must be skipped while offline", scene2Id in skippedOrder)
             emit("AUTO_PROOF_SKIP_OK order=${skippedSlice.joinToString("->") { names[it] ?: "?" }}")
 
-            // 2. Start RTMP publisher: all three scenes go round in order (Back -> RTMP -> BackWidget -> Back).
+            // 2. Audio-only RTMP publisher connects: connected=true, videoAvailable=false, scene never shown.
+            emit("AUTO_PROOF_START_AUDIO_ONLY port=$port")
+            assertTrue("Audio-only publisher did not connect", waitUntil(20_000) { IngestController.isStreamConnected(streamId) })
+            assertFalse("Audio-only stream must not report video available", IngestController.isStreamVideoAvailable(streamId))
+            val audioOnlyOrder = recordTransitionsUntil(12_000) { seq ->
+                val start = seq.indexOf(scene1Id)
+                start >= 0 && seq.size >= start + 3
+            }
+            val audioStart = audioOnlyOrder.indexOf(scene1Id)
+            val audioSlice = audioOnlyOrder.subList(audioStart, audioStart + 3)
+            assertEquals(listOf(scene1Id, scene3Id, scene1Id), audioSlice)
+            assertFalse("Audio-only RTMP scene must never be selected", scene2Id in audioOnlyOrder)
+            assertTrue("Audio-only publisher unexpectedly dropped", IngestController.isStreamConnected(streamId))
+            assertFalse("Audio-only stream reported video available", IngestController.isStreamVideoAvailable(streamId))
+            emit("AUTO_PROOF_AUDIO_ONLY_SKIP_OK order=${audioSlice.joinToString("->") { names[it] ?: "?" }}")
+            emit("AUTO_PROOF_STOP_AUDIO_ONLY")
+            assertTrue("Audio-only publisher did not stop", waitUntil(10_000) { !IngestController.isStreamConnected(streamId) })
+
+            // 3. Start video+audio RTMP publisher: all three scenes go round in order (Back -> RTMP -> BackWidget -> Back).
             emit("AUTO_PROOF_START_RTMP port=$port")
-            assertTrue("RTMP publisher did not connect", waitUntil(25_000) { IngestController.isStreamConnected(streamId) })
+            assertTrue("RTMP video did not become available", waitUntil(25_000) { IngestController.isStreamVideoAvailable(streamId) })
 
             var sawRtmpBars = false
             val fullOrder = mutableListOf<UUID>()
@@ -219,7 +276,7 @@ class AutoSceneSwitcherProofProbe {
                     lastScene = cur
                 }
                 if (cur == scene2Id && !sawRtmpBars && IngestController.isStreamReady(streamId)) {
-                    sawRtmpBars = captureRgbBars()
+                    sawRtmpBars = sampleCurrentFrame()?.isRgbBars == true
                 }
                 val idx = fullOrder.indexOf(scene1Id)
                 if (idx >= 0 && fullOrder.size >= idx + 4 && fullOrder.subList(idx, idx + 4) == expectedCycle) {
@@ -235,7 +292,8 @@ class AutoSceneSwitcherProofProbe {
             assertTrue("RTMP scene did not show RGB bars while on air", sawRtmpBars)
             emit("AUTO_PROOF_CYCLE_OK order=${cycleSlice.joinToString("->") { names[it] ?: "?" }} rtmpBars=$sawRtmpBars")
 
-            // 3. Stop RTMP camera while its scene IS on air -> leaves it at once; measure latency.
+            // 4. Stop RTMP camera after fresh RGB bars appear in that same turn -> leaves at once;
+            //    verify disconnect seen and measure both scene-change and fallback-picture latencies.
             scenario.onActivity { activity ->
                 StreamController.settings(activity).update { db ->
                     val updated = db.autoSceneSwitchers.switchers.map { sw ->
@@ -252,43 +310,88 @@ class AutoSceneSwitcherProofProbe {
                     db.copy(autoSceneSwitchers = db.autoSceneSwitchers.copy(switchers = updated))
                 }
             }
+            if (StreamController.selectedSceneId.value == scene2Id) {
+                val leftFirst = waitUntil(12_000) { StreamController.selectedSceneId.value != scene2Id }
+                assertTrue("Did not leave RTMP before fresh turn", leftFirst)
+            }
+            val turnSource = checkNotNull(IngestController.activeSource(streamId)) { "RTMP source missing before turn 2" }
+            val renderedBeforeTurn = turnSource.renderedFrameCount
             val reachedRtmp = waitUntil(15_000) { StreamController.selectedSceneId.value == scene2Id }
             assertTrue("Did not reach RTMP scene for disconnect test", reachedRtmp)
-            assertTrue("RTMP scene did not become ready", waitUntil(5_000) { IngestController.isStreamReady(streamId) })
+            var freshBarsSample: FrameSample? = null
+            val freshBarsReady = waitUntil(8_000, stepMs = 40L) {
+                if (StreamController.selectedSceneId.value != scene2Id) return@waitUntil false
+                if (turnSource.renderedFrameCount <= renderedBeforeTurn) return@waitUntil false
+                val sample = sampleCurrentFrame()
+                if (sample?.isRgbBars == true) {
+                    freshBarsSample = sample
+                    true
+                } else {
+                    false
+                }
+            }
+            assertTrue("Fresh RGB bars did not appear in turn 2 before stopping sender", freshBarsReady)
+            val freshFramesInTurn = turnSource.renderedFrameCount - renderedBeforeTurn
+            emit("AUTO_PROOF_FRESH_BARS_OK freshFrames=$freshFramesInTurn ${freshBarsSample!!.describe()}")
+
             val stopSignalAt = SystemClock.elapsedRealtime()
             emit("AUTO_PROOF_STOP_RTMP_ON_AIR")
             var disconnectObservedAt = -1L
-            var leftSceneAt = -1L
+            var sceneChangedAt = -1L
             val leaveDeadline = SystemClock.elapsedRealtime() + 10_000L
             while (SystemClock.elapsedRealtime() < leaveDeadline) {
                 val now = SystemClock.elapsedRealtime()
                 if (disconnectObservedAt < 0 && !IngestController.isStreamConnected(streamId)) {
                     disconnectObservedAt = now
                 }
-                if (StreamController.selectedSceneId.value != scene2Id) {
-                    leftSceneAt = now
+                if (sceneChangedAt < 0 && StreamController.selectedSceneId.value != scene2Id) {
+                    sceneChangedAt = now
+                }
+                if (disconnectObservedAt >= 0 && sceneChangedAt >= 0) {
                     break
                 }
                 Thread.sleep(10)
             }
-            assertTrue("Did not leave RTMP scene after publisher stopped", leftSceneAt >= 0)
-            val signalToLeaveMs = leftSceneAt - stopSignalAt
-            val disconnectToLeaveMs = if (disconnectObservedAt >= 0) (leftSceneAt - disconnectObservedAt).coerceAtLeast(0L) else -1L
-            assertTrue("Left RTMP scene too slowly (${signalToLeaveMs}ms)", signalToLeaveMs < 5_000L)
+            assertTrue("RTMP disconnect was not observed", disconnectObservedAt >= 0)
+            assertTrue("Did not leave RTMP scene after publisher stopped", sceneChangedAt >= 0)
             val afterLeaveScene = StreamController.selectedSceneId.value
             assertNotNull(afterLeaveScene)
             assertEquals("Expected next scene in order after RTMP dropped", scene3Id, afterLeaveScene)
+
+            var fallbackSample: FrameSample? = null
+            var fallbackPictureAt = -1L
+            val fallbackDeadline = SystemClock.elapsedRealtime() + 8_000L
+            while (SystemClock.elapsedRealtime() < fallbackDeadline) {
+                val sample = sampleCurrentFrame()
+                if (sample != null && !sample.isRgbBars && sample.luminance > 0.1) {
+                    fallbackSample = sample
+                    fallbackPictureAt = SystemClock.elapsedRealtime()
+                    break
+                }
+                Thread.sleep(20)
+            }
+            assertTrue("Next scene fallback picture did not appear", fallbackPictureAt >= 0)
+            val signalToSceneChangeMs = sceneChangedAt - stopSignalAt
+            val disconnectToSceneChangeMs = (sceneChangedAt - disconnectObservedAt).coerceAtLeast(0L)
+            val signalToFallbackPictureMs = fallbackPictureAt - stopSignalAt
+            val disconnectToFallbackPictureMs = (fallbackPictureAt - disconnectObservedAt).coerceAtLeast(0L)
+            assertTrue("Left RTMP scene too slowly (${signalToSceneChangeMs}ms)", signalToSceneChangeMs < 5_000L)
+            assertTrue("Fallback picture arrived too slowly (${signalToFallbackPictureMs}ms)", signalToFallbackPictureMs < 5_000L)
             emit(
                 String.format(
                     Locale.US,
-                    "AUTO_PROOF_LEAVE_ON_AIR_OK signalToLeaveMs=%d disconnectToLeaveMs=%d nextScene=%s",
-                    signalToLeaveMs,
-                    disconnectToLeaveMs,
+                    "AUTO_PROOF_LEAVE_ON_AIR_OK signalToSceneMs=%d disconnectToSceneMs=%d " +
+                        "signalToPictureMs=%d disconnectToPictureMs=%d nextScene=%s fallback=%s",
+                    signalToSceneChangeMs,
+                    disconnectToSceneChangeMs,
+                    signalToFallbackPictureMs,
+                    disconnectToFallbackPictureMs,
                     names[afterLeaveScene] ?: "?",
+                    fallbackSample!!.describe(),
                 ),
             )
 
-            // 4. Restart RTMP, then stop it while Back (scene1, 8s hold) is on air -> changes nothing!
+            // 5. Restart RTMP, then stop it while Back (scene1, 8s hold) is on air -> changes nothing!
             scenario.onActivity { activity ->
                 StreamController.settings(activity).update { db ->
                     val updated = db.autoSceneSwitchers.switchers.map { sw ->
@@ -310,7 +413,12 @@ class AutoSceneSwitcherProofProbe {
                 }
             }
             emit("AUTO_PROOF_RESTART_RTMP port=$port")
-            assertTrue("RTMP publisher 2 did not connect", waitUntil(25_000) { IngestController.isStreamConnected(streamId) })
+            assertTrue(
+                "RTMP publisher 2 video did not become available",
+                waitUntil(25_000) {
+                    IngestController.isStreamVideoAvailable(streamId)
+                },
+            )
             if (StreamController.selectedSceneId.value == scene1Id) {
                 val leftScene1 = waitUntil(12_000) { StreamController.selectedSceneId.value != scene1Id }
                 assertTrue("Did not leave scene1 before fresh entry", leftScene1)
@@ -326,7 +434,7 @@ class AutoSceneSwitcherProofProbe {
             }
             emit("AUTO_PROOF_OFF_AIR_STABLE_OK scene=${names[StreamController.selectedSceneId.value]}")
 
-            // 5. Background while capturing keeps switching scenes automatically.
+            // 6. Background while capturing keeps switching scenes automatically.
             scenario.onActivity { activity ->
                 StreamController.settings(activity).update { db ->
                     val updated = db.autoSceneSwitchers.switchers.map { sw ->
@@ -364,7 +472,7 @@ class AutoSceneSwitcherProofProbe {
             }
             assertTrue("Recording did not finish", recStopped.await(15, TimeUnit.SECONDS))
 
-            // 6. Turn switcher off -> no switch happens afterwards.
+            // 7. Turn switcher off -> no switch happens afterwards.
             scenario.onActivity { activity ->
                 AutoSceneSwitcherController.setSwitcher(activity, null)
             }
