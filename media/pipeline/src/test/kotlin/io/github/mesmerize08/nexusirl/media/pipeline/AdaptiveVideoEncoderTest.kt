@@ -4,6 +4,7 @@ import io.github.mesmerize08.nexusirl.core.clock.FakeHostClock
 import io.github.mesmerize08.nexusirl.core.clock.MediaTime
 import io.github.mesmerize08.nexusirl.media.mux.ts.MpegTsAudioConfig
 import io.github.mesmerize08.nexusirl.media.mux.ts.MpegTsVideoConfig
+import java.io.IOException
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -326,6 +327,13 @@ class AdaptiveVideoEncoderTest {
         encoder.stop()
         assertEquals(0, host.liveCodecs.get())
         assertEquals(0, host.attached.size)
+    }
+
+    @Test
+    fun aCodecShortagePassesAndOtherFailuresStay() {
+        assertEquals("encoder", nullIfShort { "encoder" })
+        assertEquals(null, nullIfShort<String> { throw IOException("no component") })
+        assertFailsWith<IllegalArgumentException> { nullIfShort<String> { throw IllegalArgumentException("size") } }
     }
 
     /** As when a camera that is slow to open leaves every encoder without frames for the whole hand-over. */

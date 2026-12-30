@@ -1,7 +1,9 @@
 package io.github.mesmerize08.nexusirl.media.pipeline
 
+import android.media.MediaCodec
 import android.media.MediaFormat
 import io.github.mesmerize08.nexusirl.core.clock.HostClock
+import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -61,7 +63,7 @@ class AdaptiveVideoEncoder private constructor(
 
         fun startInitial(settings: VideoEncoderSettings, sink: MediaSink): ManagedEncoder?
 
-        /** Throws when the encoder cannot be made, null when that takes too long. */
+        /** Throws when the encoder cannot be made, null when that takes too long or codecs are short just now. */
         fun createReplacement(settings: VideoEncoderSettings, sink: MediaSink): ManagedEncoder?
 
         /** False if [encoder] is not attached in time; it still has to be given to [stop]. */
@@ -597,10 +599,24 @@ class AdaptiveVideoEncoder private constructor(
             pipeline.startEncoder(settings, sink)?.let(::RealManagedEncoder)
 
         override fun createReplacement(settings: VideoEncoderSettings, sink: MediaSink): ManagedEncoder? =
-            pipeline.createEncoder(settings, sink)?.let(::RealManagedEncoder)
+            nullIfShort { pipeline.createEncoder(settings, sink) }?.let(::RealManagedEncoder)
 
         override fun attach(encoder: ManagedEncoder): Boolean = pipeline.attachEncoder((encoder as RealManagedEncoder).delegate)
 
         override fun stop(encoder: ManagedEncoder): Boolean = pipeline.stopEncoder((encoder as RealManagedEncoder).delegate)
     }
+}
+
+/**
+ * What [make] returns, or null when the device has no codec to spare right now: a camera's decoder
+ * and a recording can take the last one, and give it back.
+ */
+internal fun <T> nullIfShort(make: () -> T?): T? = try {
+    make()
+} catch (_: IOException) {
+    null
+} catch (e: MediaCodec.CodecException) {
+    val short = e.errorCode == MediaCodec.CodecException.ERROR_INSUFFICIENT_RESOURCE ||
+        e.errorCode == MediaCodec.CodecException.ERROR_RECLAIMED
+    if (short) null else throw e
 }
