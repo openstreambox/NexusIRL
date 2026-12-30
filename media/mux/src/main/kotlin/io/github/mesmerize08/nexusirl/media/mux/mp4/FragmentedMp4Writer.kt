@@ -85,9 +85,6 @@ class FragmentedMp4Writer(
     private val pendingAudio = ArrayList<QueuedSample>()
     private var pendingBytes: Long = 0L
 
-    /** True while the last picture in [pendingVideo] is to start the next fragment, see [cutHeldFragment]. */
-    private var cutHeld = false
-
     private val randomAccess = LinkedHashMap<Int, ArrayList<RandomAccessEntry>>()
     private val indexedFragments = ArrayList<IndexedFragment>()
 
@@ -168,122 +165,71 @@ class FragmentedMp4Writer(
     @Throws(IOException::class)
     private fun writeVideoSample(data: ByteArray, presentationUs: Long, isKeyFrame: Boolean) {
         val track = videoTrack ?: return
-        val payload = Mp4BoxWriter.annexBToMp4Sample(data, track.codec)
-        var holdCut = false
-
-        if (cutHeld && (!isKeyFrame || pendingVideo.last().isKeyFrame)) {
-            // A picture shown after B-frames is followed directly by one of them, a keyframe too.
-            val heldUs = pendingVideo.last().presentationUs
-            cutHeldFragment(nextVideoStartUs = if (presentationUs > heldUs) heldUs else null)
+        // Sound from before the first keyframe gets its own fragment, so that the first one with pictures
+        // starts cleanly on the keyframe.
+        val firstAudioUs = pendingAudio.firstOrNull()?.presentationUs
+        if (pendingVideo.isEmpty() && isKeyFrame && firstAudioUs != null && presentationUs - firstAudioUs >= 100_000L) {
+            writeFragment(pictures = 0, soundBeforeUs = presentationUs)
         }
-        if (pendingVideo.isEmpty()) {
-            // If audio-only samples already accumulated before the first video keyframe, flush the
-            // audio strictly before this keyframe so this video fragment starts cleanly on the keyframe.
-            if (isKeyFrame && pendingAudio.isNotEmpty()) {
-                val firstAudioUs = pendingAudio[0].presentationUs
-                if (presentationUs - firstAudioUs >= 100_000L) {
-                    flushAudioBefore(presentationUs)
-                }
-            }
-        } else if (isKeyFrame) {
-            val fragmentStartUs = pendingVideo.minOf { it.presentationUs }
-            if (!pendingVideo[0].isKeyFrame || presentationUs - fragmentStartUs >= minKeyframeCutUs) {
-                // With HEVC the pictures after a keyframe may be shown before it. An H.264 one is the earliest.
-                val mayNotBeEarliest = track.codec == Mp4VideoCodec.HEVC
-                if (mayNotBeEarliest && !exceedsPendingBytes(payload.size.toLong())) {
-                    holdCut = true
-                } else {
-                    flushFragment(cutUs = presentationUs, nextVideoStartUs = if (mayNotBeEarliest) null else presentationUs)
-                }
-            }
-        } else if (isDueWithoutKeyFrame(presentationUs)) {
-            // With reordered frames the smallest timestamp of the next fragment is not known yet. Without
-            // any so far this could be the first one: the picture after it tells.
-            if (hasReorderedFrames() || exceedsPendingBytes(payload.size.toLong())) {
-                flushFragment(cutUs = presentationUs, nextVideoStartUs = null)
-            } else {
-                holdCut = true
-            }
-        } else {
-            enforcePendingBufferLimit(payload.size.toLong(), presentationUs - pendingVideo.minOf { it.presentationUs })
+
+        pendingVideo.add(QueuedSample(Mp4BoxWriter.annexBToMp4Sample(data, track.codec), presentationUs, isKeyFrame))
+        pendingBytes += pendingVideo.last().data.size.toLong()
+
+        val cut = safeCut()
+        if (cut > 0 && latestPicture() == pendingVideo.lastIndex && isDue(pendingVideo[cut])) {
+            writeFragment(pictures = cut)
         }
         if (isKeyFrame) {
             if (lastKeyFrameUs != Long.MIN_VALUE) keyFrameIntervalUs = presentationUs - lastKeyFrameUs
             lastKeyFrameUs = presentationUs
         }
-
-        pendingVideo.add(QueuedSample(payload, presentationUs, isKeyFrame))
-        pendingBytes += payload.size.toLong()
-        cutHeld = holdCut
+        enforcePendingBufferLimit()
     }
 
-    /**
-     * Writes everything before the last picture, which was due to start a new fragment but waited for
-     * the one after it. [nextVideoStartUs] is null if the last picture may not be the earliest of the
-     * new fragment. Whatever else writes the buffer meanwhile (stop, a keyframe after an ordinary
-     * picture, sound without pictures) simply takes the waiting picture along.
-     */
-    @Throws(IOException::class)
-    private fun cutHeldFragment(nextVideoStartUs: Long?) {
-        val next = pendingVideo.removeAt(pendingVideo.lastIndex)
-        pendingBytes -= next.data.size.toLong()
-        flushFragment(cutUs = next.presentationUs, nextVideoStartUs = nextVideoStartUs)
-        pendingVideo.add(next)
-        pendingBytes += next.data.size.toLong()
-    }
+    /** The picture shown last of the first [count] buffered ones, or -1. */
+    private fun latestPicture(count: Int = pendingVideo.size): Int = (0 until count).maxByOrNull { pendingVideo[it].presentationUs } ?: -1
 
     /**
-     * True if the fragment is long enough to be written although [presentationUs] is no keyframe.
+     * The picture that a fragment can end before while the recording goes on. Not a cut if it is the first or -1.
      *
-     * The frame must be later than everything buffered: only then is every frame still to come later
-     * as well, and the two fragments do not interleave. When a keyframe is due within a quarter
+     * An encoder sends a picture first and then the ones shown before it, B-frames or the leading pictures of an
+     * HEVC keyframe. Only when a still later picture arrives have all of those come. So the latest
+     * picture never is a cut, but the latest one before it is: which pictures follow the cut, and
+     * therefore how long the last one before it lasts, is known by then.
+     */
+    private fun safeCut(): Int = latestPicture(count = latestPicture().coerceAtLeast(0))
+
+    /**
+     * True if the fragment is to end before [next].
+     *
+     * Without a keyframe that is after the target duration. When a keyframe is due within a quarter
      * of the target anyway, it is worth waiting for, which saves a sync on slow storage.
      */
-    private fun isDueWithoutKeyFrame(presentationUs: Long): Boolean {
-        var startUs = Long.MAX_VALUE
-        var lastUs = Long.MIN_VALUE
-        for (sample in pendingVideo) {
-            startUs = minOf(startUs, sample.presentationUs)
-            lastUs = maxOf(lastUs, sample.presentationUs)
-        }
-        val spanUs = presentationUs - startUs
-        if (spanUs < targetFragmentDurationUs || presentationUs <= lastUs) return false
+    private fun isDue(next: QueuedSample): Boolean {
+        val spanUs = spanUntil(next)
+        if (next.isKeyFrame) return !pendingVideo[0].isKeyFrame || spanUs >= minKeyframeCutUs
+        if (spanUs < targetFragmentDurationUs) return false
         val graceUs = targetFragmentDurationUs / 4L
-        val untilKeyFrameUs = lastKeyFrameUs + keyFrameIntervalUs - presentationUs
+        val untilKeyFrameUs = lastKeyFrameUs + keyFrameIntervalUs - next.presentationUs
         val keyFrameIsNear = keyFrameIntervalUs > 0L && untilKeyFrameUs in 0L..graceUs
         return !keyFrameIsNear || spanUs >= targetFragmentDurationUs + graceUs
     }
 
-    private fun hasReorderedFrames(): Boolean =
-        videoReorderDelayTicks > 0L || pendingVideo.zipWithNext().any { (a, b) -> b.presentationUs < a.presentationUs }
+    /** How long the pictures from the earliest buffered one to [next] take. */
+    private fun spanUntil(next: QueuedSample): Long = next.presentationUs - pendingVideo.minOf { it.presentationUs }
 
     @Throws(IOException::class)
     private fun writeAudioSample(data: ByteArray, presentationUs: Long) {
-        if (pendingVideo.isNotEmpty()) {
-            val firstAudioUs = pendingAudio.firstOrNull()?.presentationUs ?: presentationUs
-            if (presentationUs - firstAudioUs >= 2L * targetFragmentDurationUs) {
-                // Video cuts the fragments, but none has arrived for a while. Do not leave the sound at risk.
-                flushFragment(cutUs = null, nextVideoStartUs = null)
-            } else {
-                enforcePendingBufferLimit(data.size.toLong(), presentationUs - firstAudioUs)
-            }
+        pendingAudio.add(QueuedSample(data.copyOf(), presentationUs, isKeyFrame = true))
+        pendingBytes += data.size.toLong()
+        // Pictures cut the fragments. While none arrive, sound must neither pile up nor stay at risk.
+        val lastPictureUs = pendingVideo.maxOfOrNull { it.presentationUs }
+        val videoIsMissing = lastPictureUs == null || presentationUs - lastPictureUs >= targetFragmentDurationUs
+        val maxSpanUs = if (videoIsMissing) targetFragmentDurationUs else 2L * targetFragmentDurationUs
+        if (presentationUs - pendingAudio[0].presentationUs >= maxSpanUs) {
+            writeFragment(pictures = safeCut().coerceAtLeast(0), soundBeforeUs = presentationUs)
         }
-        val copy = data.copyOf()
-        pendingAudio.add(QueuedSample(copy, presentationUs, isKeyFrame = true))
-        pendingBytes += copy.size.toLong()
-        // When no video samples are buffered (audio-only recording, or audio-only start before video
-        // arrives), cut fragments on audio duration so nothing buffers unboundedly and audio is crash-safe.
-        if (pendingVideo.isEmpty() && pendingAudio.size >= 2) {
-            val spanUs = presentationUs - pendingAudio[0].presentationUs
-            if (spanUs >= targetFragmentDurationUs) {
-                val splitUs = presentationUs
-                val nextAudio = pendingAudio.removeAt(pendingAudio.lastIndex)
-                pendingBytes -= nextAudio.data.size.toLong()
-                flushAudioBefore(splitUs, knownNextAudioUs = nextAudio.presentationUs)
-                pendingAudio.add(nextAudio)
-                pendingBytes += nextAudio.data.size.toLong()
-            }
-        }
+        enforcePendingBufferLimit()
     }
 
     /**
@@ -291,25 +237,30 @@ class FragmentedMp4Writer(
      * cleanly via [FragmentBufferLimitException].
      */
     @Throws(IOException::class)
-    private fun enforcePendingBufferLimit(incomingBytes: Long, spanUs: Long) {
-        if (cutHeld && exceedsPendingBytes(incomingBytes)) {
+    private fun enforcePendingBufferLimit() {
+        val cut = safeCut()
+        if (exceedsPendingBytes() && cut > 0 && isDue(pendingVideo[latestPicture()])) {
             // Most of it only waits for the next picture.
-            cutHeldFragment(nextVideoStartUs = null)
+            writeFragment(pictures = cut)
         }
+        // The time up to the latest picture does not count: after a stall that one alone may be far ahead.
+        val next = safeCut()
+        val pictureSpanUs = if (next > 0) spanUntil(pendingVideo[next]) else 0L
+        val soundSpanUs = if (pendingAudio.isEmpty()) 0L else pendingAudio.last().presentationUs - pendingAudio[0].presentationUs
+        val spanUs = maxOf(pictureSpanUs, soundSpanUs)
         val exceedsTime = maxPendingFragmentDurationUs > 0L && spanUs >= maxPendingFragmentDurationUs
-        if (!exceedsTime && !exceedsPendingBytes(incomingBytes)) return
-        flushFragment(cutUs = null, nextVideoStartUs = null)
-        writeFailed = true
+        if (!exceedsTime && !exceedsPendingBytes()) return
         val reason = if (exceedsTime) {
             "Pending fragment reached ${spanUs / 1_000L} ms (limit ${maxPendingFragmentDurationUs / 1_000L} ms)"
         } else {
             "Pending fragment reached $pendingBytes bytes (limit $maxPendingFragmentBytes bytes)"
         }
+        writeFragment(pictures = pendingVideo.size)
+        writeFailed = true
         throw FragmentBufferLimitException(reason)
     }
 
-    private fun exceedsPendingBytes(incomingBytes: Long): Boolean =
-        maxPendingFragmentBytes > 0L && pendingBytes + incomingBytes > maxPendingFragmentBytes
+    private fun exceedsPendingBytes(): Boolean = maxPendingFragmentBytes > 0L && pendingBytes > maxPendingFragmentBytes
 
     /**
      * Flushes buffered samples, appends the 64-bit `mfra` seek index, and patches `mehd` duration.
@@ -326,86 +277,45 @@ class FragmentedMp4Writer(
             throw IOException("Recording failed before any fragment was written")
         }
         if (pendingVideo.isNotEmpty() || pendingAudio.isNotEmpty()) {
-            flushFragment(cutUs = null, nextVideoStartUs = null)
+            // No more pictures come, so the latest one can be a cut too.
+            val latest = latestPicture()
+            if (latest > 0 && isDue(pendingVideo[latest])) writeFragment(pictures = latest)
+            writeFragment(pictures = pendingVideo.size)
         }
         if (flushedFragments > 0) {
             appendMfraAndPatchDuration()
         }
     }
 
-    /** Flushes any buffered audio with timestamp < [cutoffUs] as an audio-only fragment. */
-    @Throws(IOException::class)
-    private fun flushAudioBefore(cutoffUs: Long, knownNextAudioUs: Long? = null) {
-        val splitIndex = pendingAudio.indexOfFirst { it.presentationUs >= cutoffUs }
-        val toFlush: List<QueuedSample>
-        val nextAudioUs: Long?
-        if (splitIndex == -1) {
-            toFlush = ArrayList(pendingAudio)
-            pendingAudio.clear()
-            nextAudioUs = knownNextAudioUs
-        } else if (splitIndex == 0) {
-            return
-        } else {
-            toFlush = ArrayList(pendingAudio.subList(0, splitIndex))
-            pendingAudio.subList(0, splitIndex).clear()
-            nextAudioUs = pendingAudio.firstOrNull()?.presentationUs ?: knownNextAudioUs
-        }
-        for (sample in toFlush) {
-            pendingBytes -= sample.data.size.toLong()
-        }
-        if (toFlush.isEmpty()) return
-        emitFragment(emptyList(), nextVideoStartUs = null, audioSamples = toFlush, nextAudioUs = nextAudioUs)
-    }
-
     /**
-     * Flushes the current buffered fragment. Audio samples at or after [cutUs] stay queued for the
-     * next fragment so audio and video cut cleanly together at the same point in time.
-     * [nextVideoStartUs] is the next fragment's earliest frame, where already known.
+     * Writes the first [pictures] buffered pictures and the sound before [soundBeforeUs] as one
+     * fragment. By default sound and pictures are cut at the same point in time.
      */
     @Throws(IOException::class)
-    private fun flushFragment(cutUs: Long?, nextVideoStartUs: Long?) {
-        val videoToFlush = ArrayList(pendingVideo)
-        pendingVideo.clear()
-        cutHeld = false
-
-        val audioToFlush: List<QueuedSample>
-        val nextAudioUs: Long?
-        if (cutUs != null && pendingAudio.isNotEmpty()) {
-            val splitIndex = pendingAudio.indexOfFirst { it.presentationUs >= cutUs }
-            if (splitIndex == -1) {
-                audioToFlush = ArrayList(pendingAudio)
-                pendingAudio.clear()
-                nextAudioUs = null
-            } else {
-                audioToFlush = ArrayList(pendingAudio.subList(0, splitIndex))
-                pendingAudio.subList(0, splitIndex).clear()
-                nextAudioUs = pendingAudio.firstOrNull()?.presentationUs
-            }
-        } else {
-            audioToFlush = ArrayList(pendingAudio)
-            pendingAudio.clear()
-            nextAudioUs = null
-        }
-        for (sample in videoToFlush) {
-            pendingBytes -= sample.data.size.toLong()
-        }
-        for (sample in audioToFlush) {
-            pendingBytes -= sample.data.size.toLong()
-        }
-
-        if (videoToFlush.isEmpty() && audioToFlush.isEmpty()) return
-        emitFragment(videoToFlush, nextVideoStartUs, audioToFlush, nextAudioUs, laterVideoFollows = cutUs != null)
+    private fun writeFragment(
+        pictures: Int,
+        soundBeforeUs: Long = pendingVideo.drop(pictures).minOfOrNull { it.presentationUs } ?: Long.MAX_VALUE,
+    ) {
+        val sounds = pendingAudio.indexOfFirst { it.presentationUs >= soundBeforeUs }.let { if (it < 0) pendingAudio.size else it }
+        val video = ArrayList(pendingVideo.subList(0, pictures))
+        val audio = ArrayList(pendingAudio.subList(0, sounds))
+        pendingVideo.subList(0, pictures).clear()
+        pendingAudio.subList(0, sounds).clear()
+        pendingBytes -= video.sumOf { it.data.size.toLong() } + audio.sumOf { it.data.size.toLong() }
+        if (video.isEmpty() && audio.isEmpty()) return
+        emitFragment(video, pendingVideo, audio, pendingAudio.firstOrNull()?.presentationUs)
     }
 
+    /** [nextVideoSamples] are the buffered pictures after this fragment, none only at the end of the recording. */
     @Throws(IOException::class)
     private fun emitFragment(
         videoSamples: List<QueuedSample>,
-        nextVideoStartUs: Long?,
+        nextVideoSamples: List<QueuedSample>,
         audioSamples: List<QueuedSample>,
         nextAudioUs: Long?,
-        laterVideoFollows: Boolean = false,
     ) {
-        val (candidateOriginUs, candidateInitReorderDelay) = computeInitialOrigin(videoSamples, audioSamples)
+        // A picture still waiting may be earlier than the first sound, or decoded before the first picture shown.
+        val (candidateOriginUs, candidateInitReorderDelay) = computeInitialOrigin(videoSamples + nextVideoSamples, audioSamples)
 
         val trackFragments = ArrayList<TrackFragment>(2)
         val pendingAccessEntries = ArrayList<Pair<Int, RandomAccessEntry>>(2)
@@ -415,8 +325,7 @@ class FragmentedMp4Writer(
             val built = buildVideoTrackFragment(
                 cfg = videoCfg,
                 samples = videoSamples,
-                nextStartUs = nextVideoStartUs,
-                laterVideoFollows = laterVideoFollows,
+                nextSamples = nextVideoSamples,
                 fragmentOriginUs = candidateOriginUs,
                 initialReorderDelayTicks = candidateInitReorderDelay,
             )
@@ -605,15 +514,13 @@ class FragmentedMp4Writer(
     private fun buildVideoTrackFragment(
         cfg: Mp4VideoTrackConfig,
         samples: List<QueuedSample>,
-        nextStartUs: Long?,
-        laterVideoFollows: Boolean,
+        nextSamples: List<QueuedSample>,
         fragmentOriginUs: Long,
         initialReorderDelayTicks: Long,
     ): BuiltVideoFragment {
         val timescale = cfg.timescale.toLong()
-        val ptsTicks = LongArray(samples.size) { i ->
-            usToTicks(samples[i].presentationUs - fragmentOriginUs, timescale)
-        }
+        // Decode times are worked out together with the pictures after the cut, so that both fragments fit.
+        val ptsTicks = (samples + nextSamples).map { usToTicks(it.presentationUs - fragmentOriginUs, timescale) }.toLongArray()
         val sortedPts = ptsTicks.copyOf().also { it.sort() }
 
         var effectiveReorderDelay = initialReorderDelayTicks
@@ -636,8 +543,8 @@ class FragmentedMp4Writer(
         }
 
         // Assign strictly monotonic DTS from sorted PTS shifted by the track's reorder delay.
-        val dtsTicks = LongArray(samples.size)
-        for (i in samples.indices) {
+        val dtsTicks = LongArray(ptsTicks.size)
+        for (i in ptsTicks.indices) {
             val targetDts = minOf(sortedPts[i] - effectiveReorderDelay, latestDts[i])
             dtsTicks[i] = when {
                 i == 0 && !videoHasEmitted -> targetDts.coerceAtLeast(0L)
@@ -647,13 +554,7 @@ class FragmentedMp4Writer(
         }
 
         val baseDts = dtsTicks[0]
-        val defaultDuration = inferVideoFallbackDuration(dtsTicks, timescale)
-        val nextFragmentDts = if (nextStartUs != null) {
-            usToTicks(nextStartUs - fragmentOriginUs, timescale) - effectiveReorderDelay
-        } else {
-            null
-        }
-        val nextStartUnknown = laterVideoFollows && nextFragmentDts == null
+        val defaultDuration = inferVideoFallbackDuration(dtsTicks.copyOf(samples.size), timescale)
         // Keep 32-bit trun sample_duration bounded; large jumps (> 60 s, e.g. 15 h) are carried by the next fragment's 64-bit tfdt.
         val maxInterFragmentDuration = minOf(0x7FFF_FFFFL, timescale * MAX_INTER_FRAGMENT_GAP_SECONDS)
 
@@ -665,12 +566,8 @@ class FragmentedMp4Writer(
         var maxEndPts = 0L
         for (i in samples.indices) {
             val rawDuration = when {
-                i + 1 < samples.size -> (dtsTicks[i + 1] - dtsTicks[i]).coerceAtLeast(1L)
-                nextFragmentDts != null &&
-                    nextFragmentDts > dtsTicks[i] &&
-                    (nextFragmentDts - dtsTicks[i]) <= maxInterFragmentDuration -> nextFragmentDts - dtsTicks[i]
-                // The next fragment must be able to start right after the last PTS of this one.
-                nextStartUnknown -> minOf(defaultDuration, sortedPts.last() + 1L - dtsTicks[i])
+                i < samples.lastIndex -> dtsTicks[i + 1] - dtsTicks[i]
+                i < dtsTicks.lastIndex && dtsTicks[i + 1] - dtsTicks[i] <= maxInterFragmentDuration -> dtsTicks[i + 1] - dtsTicks[i]
                 else -> defaultDuration
             }
             val duration = rawDuration.coerceIn(1L, 0xFFFF_FFFFL)
@@ -685,7 +582,7 @@ class FragmentedMp4Writer(
                 firstSyncPts = ptsTicks[i]
             }
             outSamples.add(FragmentSample(sample.data, duration, sample.isKeyFrame, ctsOffset))
-            lastDur = if (i == samples.lastIndex && nextStartUnknown) defaultDuration else duration
+            lastDur = duration
         }
 
         val totalDuration = outSamples.sumOf { it.duration }

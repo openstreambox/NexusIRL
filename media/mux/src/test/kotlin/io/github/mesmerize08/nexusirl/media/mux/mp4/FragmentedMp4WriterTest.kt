@@ -4,6 +4,7 @@ import io.github.mesmerize08.nexusirl.media.mux.ByteReader
 import io.github.mesmerize08.nexusirl.media.mux.testing.Ffmpeg
 import io.github.mesmerize08.nexusirl.media.mux.ts.MpegTsAudioConfig
 import org.junit.jupiter.api.Assumptions.assumeTrue
+import org.junit.jupiter.api.assertAll
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.io.IOException
@@ -1336,63 +1337,6 @@ class FragmentedMp4WriterTest {
         }
     }
 
-    /** One sample as a player reads it. Times are in ticks of the track, [id] is the number [HeldCut] gave it. */
-    private data class ReadSample(val fragment: Int, val id: Int, val dts: Long, val pts: Long, val duration: Long)
-
-    /** Reads the samples of [trackId] in file order through `tfdt` and `trun`. */
-    private fun readSamples(file: File, trackId: Int): List<ReadSample> {
-        val data = ByteBuffer.wrap(file.readBytes())
-        val samples = ArrayList<ReadSample>()
-        var fragment = -1
-
-        fun forEachBox(start: Int, end: Int, action: (type: String, payload: Int, boxEnd: Int) -> Unit) {
-            var pos = start
-            while (pos + 8 <= end) {
-                val size = data.getInt(pos)
-                action(String(data.array(), pos + 4, 4, Charsets.US_ASCII), pos + 8, pos + size)
-                pos += size
-            }
-        }
-        forEachBox(0, data.limit()) { type, moofPayload, moofEnd ->
-            if (type == "moof") {
-                fragment++
-                forEachBox(moofPayload, moofEnd) { trafType, trafPayload, trafEnd ->
-                    var track = 0
-                    var dts = 0L
-                    if (trafType == "traf") {
-                        forEachBox(trafPayload, trafEnd) { boxType, payload, _ ->
-                            when (boxType) {
-                                "tfhd" -> track = data.getInt(payload + 4)
-                                "tfdt" -> dts = data.getLong(payload + 4)
-                                "trun" -> if (track == trackId) {
-                                    val flags = data.getInt(payload) and 0xFFFFFF
-                                    var sampleData = moofPayload - 8 + data.getInt(payload + 8)
-                                    var pos = payload + 12
-                                    repeat(data.getInt(payload + 4)) {
-                                        val duration = data.getInt(pos).toLong() and 0xFFFF_FFFFL
-                                        val size = data.getInt(pos + 4)
-                                        pos += if (flags and 0x400 != 0) 12 else 8
-                                        var offset = 0
-                                        if (flags and 0x800 != 0) {
-                                            offset = data.getInt(pos)
-                                            pos += 4
-                                        }
-                                        // The number is at the end of the sample, see [HeldCut].
-                                        val id = (data.get(sampleData + size - 2) - 1) * 100 + data.get(sampleData + size - 1) - 1
-                                        samples.add(ReadSample(fragment, id, dts, dts + offset, duration))
-                                        dts += duration
-                                        sampleData += size
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        return samples
-    }
-
     /** Writes numbered pictures and sound in the order given and checks what is in the file against it. */
     private inner class HeldCut(
         private val file: File,
@@ -1421,15 +1365,13 @@ class FragmentedMp4WriterTest {
             writer.start()
         }
 
-        private fun number(id: Int) = byteArrayOf((id / 100 + 1).toByte(), (id % 100 + 1).toByte())
-
         fun picture(millis: Int, key: Boolean = false, bytes: Int = 10) {
             val type = when {
                 codec == Mp4VideoCodec.AVC -> byteArrayOf(if (key) 0x65 else 0x41)
                 // CRA: pictures after it may be shown before it.
                 else -> byteArrayOf(if (key) 0x2A else 0x02, 0x01)
             }
-            val data = byteArrayOf(0, 0, 0, 1) + type + ByteArray(bytes) { 0x55 } + number(picturesUs.size)
+            val data = byteArrayOf(0, 0, 0, 1) + type + ByteArray(bytes) { 0x55 } + sampleNumber(picturesUs.size)
             writer.writeSample(video, data, millis * 1_000L, key)
             picturesUs.add(millis * 1_000L)
         }
@@ -1438,17 +1380,17 @@ class FragmentedMp4WriterTest {
         fun soundUntil(millis: Int, bytes: Int = 10) {
             while (soundUs.size * 1024L * 1_000L / 48L < millis * 1_000L) {
                 val startUs = soundUs.size * 1024L * 1_000L / 48L
-                writer.writeSample(audio, ByteArray(bytes) { 0x55 } + number(soundUs.size), startUs, true)
+                writer.writeSample(audio, ByteArray(bytes) { 0x55 } + sampleNumber(soundUs.size), startUs, true)
                 soundUs.add(startUs)
             }
         }
 
-        fun samples() = readSamples(file, video)
+        fun samples() = readSamples(file.readBytes(), video)
 
         /** Everything is there once and in order, and no picture is moved against the sound. */
         fun assertTruthful(): List<ReadSample> {
             val pictures = samples()
-            val sound = readSamples(file, audio)
+            val sound = readSamples(file.readBytes(), audio)
             assertEquals(picturesUs.indices.toList(), pictures.map { it.id })
             assertEquals(soundUs.indices.toList(), sound.map { it.id })
             for (picture in pictures) {
@@ -1530,13 +1472,69 @@ class FragmentedMp4WriterTest {
     }
 
     @Test
-    fun h264KeyFrameEndsTheFragmentAtOnce(@TempDir dir: File) {
-        HeldCut(File(dir, "h264.mp4")).use { recording ->
-            for (millis in 0..960 step 40) {
-                recording.picture(millis, key = millis == 0)
+    fun soundDoesNotForceOutAPictureThatALateOneMayPrecede(@TempDir dir: File) {
+        // The sound runs on for 2 s before the next picture comes. That one is shown before the last picture, or after it.
+        val inOrder = (0..960 step 40).toList()
+        val reordered = listOf(0) + (40..960 step 80).flatMap { listOf(it + 40, it) }
+        val shown = listOf(
+            Triple("late", inOrder + 1_400, listOf(1_000, 1_480, 1_440)),
+            Triple("in_order", inOrder + 1_400, listOf(1_440, 1_480)),
+            Triple("late_before_the_cut", inOrder.filter { it <= 400 } + 600, listOf(440, 680, 640)),
+            Triple("reordered", reordered + 1_080, listOf(1_000, 1_040, 1_160, 1_120)),
+        )
+        val checks = Mp4VideoCodec.entries.flatMap { codec ->
+            shown.map { (name, before, after) ->
+                {
+                    HeldCut(File(dir, "${codec}_$name.mp4"), codec = codec).use { recording ->
+                        for (millis in before) {
+                            recording.picture(millis, key = millis == 0 || millis == 1_400 && codec == Mp4VideoCodec.HEVC)
+                        }
+                        recording.soundUntil(2_010)
+                        after.forEach { recording.picture(it) }
+                        recording.writer.stop()
+                        val pictures = recording.assertTruthful()
+                        if (name == "in_order") {
+                            for ((picture, next) in pictures.zipWithNext()) {
+                                assertEquals(next.pts - picture.pts, picture.duration, "$codec: hole after $picture")
+                            }
+                        }
+                    }
+                }
             }
-            recording.picture(1_000, key = true)
-            assertEquals(1, recording.writer.flushedFragments)
+        }
+        assertAll(checks)
+    }
+
+    @Test
+    fun aKeyframeRightAfterAHeldCutDoesNotDelayIt(@TempDir dir: File) {
+        for (codec in Mp4VideoCodec.entries) {
+            HeldCut(File(dir, "keyframe_after_$codec.mp4"), codec = codec).use { recording ->
+                for (millis in 0..1_000 step 40) {
+                    recording.soundUntil(millis)
+                    recording.picture(millis, key = millis == 0)
+                }
+                recording.picture(1_040, key = true)
+                assertEquals(1, recording.writer.flushedFragments, "$codec")
+                // The keyframe begins a fragment of its own, so that players can seek to it.
+                recording.writer.stop()
+                val pictures = recording.assertTruthful()
+                assertEquals(listOf(0, 25, 26), pictures.distinctBy { it.fragment }.map { it.id }, "$codec")
+            }
+        }
+    }
+
+    @Test
+    fun aKeyframeEndsTheFragmentAsSoonAsALaterPictureArrives(@TempDir dir: File) {
+        for (codec in Mp4VideoCodec.entries) {
+            HeldCut(File(dir, "keyframe_$codec.mp4"), codec = codec).use { recording ->
+                for (millis in 0..960 step 40) {
+                    recording.picture(millis, key = millis == 0)
+                }
+                recording.picture(1_000, key = true)
+                assertEquals(0, recording.writer.flushedFragments, "$codec")
+                recording.picture(1_040)
+                assertEquals(1, recording.writer.flushedFragments, "$codec")
+            }
         }
     }
 
@@ -1593,7 +1591,7 @@ class FragmentedMp4WriterTest {
 
     @Test
     fun everythingIsWrittenOnceWhateverComesWhileACutIsHeld(@TempDir dir: File) {
-        // The cut is held at an ordinary picture, or at a keyframe with HEVC.
+        // The cut waits at an ordinary picture, or at a keyframe with HEVC.
         fun check(
             name: String,
             maxPendingBytes: Long = FragmentedMp4Writer.DEFAULT_MAX_PENDING_FRAGMENT_BYTES,
@@ -1619,8 +1617,10 @@ class FragmentedMp4WriterTest {
         check("keyframe") {
             soundUntil(1_040)
             picture(1_040, key = true)
-            picture(1_080)
             assertEquals(1, writer.flushedFragments)
+            picture(1_080)
+            // The keyframe begins a fragment, however short that leaves the one before it.
+            assertEquals(2, writer.flushedFragments)
         }
         check("next cut") {
             for (millis in listOf(2_000, 3_000, 4_000)) {
@@ -1791,7 +1791,8 @@ class FragmentedMp4WriterTest {
         }
         decodeStrictly(file)
         val info = probe(file)
-        assertEquals(45, info.streams["video"]!!.second)
+        // The last two of the 45 wait for the pictures after them: a later one may be shown before the last.
+        assertEquals(43, info.streams["video"]!!.second)
         assertTrue(info.formatDurationSec >= 8.5, "Sound lost: ${info.formatDurationSec}")
     }
 
