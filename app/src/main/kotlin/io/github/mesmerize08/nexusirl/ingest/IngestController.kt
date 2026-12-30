@@ -8,6 +8,7 @@ import android.os.Looper
 import android.util.Log
 import io.github.mesmerize08.nexusirl.chat.ChatController
 import io.github.mesmerize08.nexusirl.core.secrets.MissingSecretException
+import io.github.mesmerize08.nexusirl.dji.DjiController
 import io.github.mesmerize08.nexusirl.media.pipeline.VideoPipeline
 import io.github.mesmerize08.nexusirl.media.pipeline.ingest.IngestSource
 import io.github.mesmerize08.nexusirl.settings.Database
@@ -180,6 +181,8 @@ object IngestController {
             onToast = ChatController::showToast,
             onNotify = ::notifyMicsThenPipelines,
             onLogWarning = { message -> Log.w(TAG, message) },
+            onPublishStarted = DjiController::markDjiIsStreamingIfNeeded,
+            onPublishStopped = DjiController::onRtmpStreamDisconnected,
         )
     }
 

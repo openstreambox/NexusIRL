@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import io.github.mesmerize08.nexusirl.chat.ChatController
 import io.github.mesmerize08.nexusirl.diagnostics.Diagnostics
+import io.github.mesmerize08.nexusirl.dji.DjiController
 import io.github.mesmerize08.nexusirl.ingest.IngestController
 import io.github.mesmerize08.nexusirl.location.LocationController
 import io.github.mesmerize08.nexusirl.media.pipeline.VideoEncoderSettings
@@ -81,6 +82,7 @@ import io.github.mesmerize08.nexusirl.ui.ChatControls
 import io.github.mesmerize08.nexusirl.ui.ChatOverlay
 import io.github.mesmerize08.nexusirl.ui.ChatSettingsScreen
 import io.github.mesmerize08.nexusirl.ui.ConnectionPrioritiesScreen
+import io.github.mesmerize08.nexusirl.ui.DjiDevicesScreen
 import io.github.mesmerize08.nexusirl.ui.ImportExportScreen
 import io.github.mesmerize08.nexusirl.ui.LinkConfirmResult
 import io.github.mesmerize08.nexusirl.ui.LinkOfferResult
@@ -143,6 +145,7 @@ class MainActivity : ComponentActivity() {
         StreamController.recoverPendingRecordings(this)
         IngestController.start(this)
         AutoSceneSwitcherController.start(this)
+        DjiController.start(this)
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 // Android 15+ draws edge to edge: keep content clear of the system bars, the camera
@@ -357,6 +360,8 @@ private sealed interface Screen {
 
     data object RtmpServer : Screen
 
+    data object DjiDevices : Screen
+
     data class ConnectionPriorities(val streamId: UUID) : Screen
 }
 
@@ -472,6 +477,7 @@ private fun App(linkSession: SettingsLinkSession) {
             onRemoteAssistant = { screen = Screen.RemoteAssistant },
             onObs = { screen = Screen.Obs },
             onRtmpServer = { screen = Screen.RtmpServer },
+            onDjiDevices = { screen = Screen.DjiDevices },
             onConnectionPriorities = { store.current.selectedStream?.let { screen = Screen.ConnectionPriorities(it.id) } },
             onAutoSceneSwitchers = {
                 listsParent = Screen.Main
@@ -483,6 +489,11 @@ private fun App(linkSession: SettingsLinkSession) {
         is Screen.ConnectionPriorities -> ConnectionPrioritiesScreen(store, current.streamId, onBack = { screen = Screen.Main })
         Screen.Obs -> ObsScreen(store, onEditStream = { screen = Screen.EditStream(it) }, onBack = { screen = Screen.Main })
         Screen.RtmpServer -> RtmpServerScreen(store, onBack = { screen = Screen.Main })
+        Screen.DjiDevices -> DjiDevicesScreen(
+            store,
+            onOpenRtmpServer = { screen = Screen.RtmpServer },
+            onBack = { screen = Screen.Main },
+        )
         Screen.RemoteControl -> RemoteControlScreen(store, onBack = { screen = Screen.Main })
         Screen.Location -> LocationScreen(store, onBack = { screen = Screen.Main })
         Screen.QuickButtons -> QuickButtonsScreen(store, onBack = { screen = Screen.Main })
@@ -547,6 +558,7 @@ private fun MainScreen(
     onRemoteAssistant: () -> Unit,
     onObs: () -> Unit,
     onRtmpServer: () -> Unit,
+    onDjiDevices: () -> Unit,
     onConnectionPriorities: () -> Unit,
     onAutoSceneSwitchers: () -> Unit,
 ) {
@@ -637,6 +649,7 @@ private fun MainScreen(
             onWidgets = onWidgets,
             onLuts = onLuts,
             onObs = onObs,
+            onDjiDevices = onDjiDevices,
             onConnectionPriorities = onConnectionPriorities,
             onAutoSceneSwitchers = onAutoSceneSwitchers,
             onEdit = onQuickButtons,
@@ -651,6 +664,7 @@ private fun MainScreen(
         TextButton(onClick = onMoblink) { Text(stringResource(R.string.moblink)) }
         TextButton(onClick = onRemoteAssistant) { Text(stringResource(R.string.remote_assistant)) }
         TextButton(onClick = onRtmpServer) { Text(stringResource(R.string.rtmp_server)) }
+        TextButton(onClick = onDjiDevices) { Text(stringResource(R.string.dji_devices)) }
         Text(stringResource(R.string.attribution), style = MaterialTheme.typography.bodySmall)
         TextButton(onClick = { showLicenses = true }) {
             Text(stringResource(R.string.open_source_licenses))

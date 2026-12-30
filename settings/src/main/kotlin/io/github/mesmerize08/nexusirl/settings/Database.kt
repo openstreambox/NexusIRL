@@ -112,6 +112,8 @@ data class Database(
     val rtmpServer: SettingsRtmpServer = SettingsRtmpServer(),
     val ingestsSoftwareVideoDecoding: Boolean = false,
     val autoSceneSwitchers: SettingsAutoSceneSwitchers = SettingsAutoSceneSwitchers(),
+    val djiDevices: SettingsDjiDevices = SettingsDjiDevices(),
+    val savedWifiNetworks: List<SettingsWiFi> = emptyList(),
     @Transient override var extra: JsonObject = JsonObject(emptyMap()),
 ) : SwiftPreserving {
     object Serializer : SwiftPreservingSerializer<Database>(generatedSerializer())

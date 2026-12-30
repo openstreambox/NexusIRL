@@ -9,6 +9,20 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
 
+/** One local publish host tagged with how Android classifies its interface. */
+internal enum class PublishHostKind { HOTSPOT, WIFI, ETHERNET, OTHER }
+
+internal data class PublishHost(val host: String, val kind: PublishHostKind)
+
+/** Why the RTMP ingest server's network rules would refuse (or cannot offer) a DJI camera address. */
+internal enum class DjiServerAddressWarning {
+    NO_LOCAL_NETWORK,
+    INGEST_POLICY_REFUSES_NETWORK,
+    FIXED_HOST_UNREACHABLE_BY_CAMERA,
+    INGEST_POLICY_REFUSES_FIXED_HOST,
+    FIXED_HOST_NOT_ACTIVE,
+}
+
 /** Snapshot of one local network interface for pure address filtering tests. */
 internal data class LocalInterface(
     val name: String,
@@ -101,22 +115,160 @@ internal object IngestNetworkPolicy {
             NetworkAnswer(orNull { transports(network) }, orNull { interfaceName(network) })
         }
 
+    /**
+     * Private IPv4 hosts suitable to show as local RTMP publish URLs, preferring the phone's own
+     * hotspot (unlisted by ConnectivityManager) over client Wi-Fi and Ethernet.
+     */
+    fun publishHostDetails(interfaces: List<LocalInterface>, networks: List<NetworkAnswer>?): List<PublishHost> {
+        if (networks == null) {
+            return emptyList()
+        }
+        val candidates = interfaces
+            .filter { it.isUp && !it.isLoopback && !it.isPointToPoint }
+            .filter { classify(it.name, networks) == InterfaceKind.OTHER }
+            .flatMap { iface ->
+                val kind = publishHostKind(iface.name, networks)
+                iface.addresses
+                    .filterIsInstance<Inet4Address>()
+                    .mapNotNull { it.hostAddress }
+                    .filter(::isWifiLanIpv4)
+                    .map { PublishHost(it, kind) }
+            }
+        val order = mapOf(
+            PublishHostKind.HOTSPOT to 0,
+            PublishHostKind.WIFI to 1,
+            PublishHostKind.ETHERNET to 2,
+            PublishHostKind.OTHER to 3,
+        )
+        return candidates
+            .sortedBy { order[it.kind] ?: 3 }
+            .distinctBy { it.host }
+    }
+
+    /**
+     * Evaluates whether a DJI camera can publish to this phone's RTMP server using [fixedUrl]
+     * (null for automatic IP selection), reporting when the ingest server's network rules would
+     * refuse the camera.
+     */
+    fun evaluateDjiServerAddress(
+        fixedUrl: String?,
+        interfaces: List<LocalInterface>,
+        networks: List<NetworkAnswer>?,
+    ): Pair<String?, DjiServerAddressWarning?> {
+        val hosts = publishHostDetails(interfaces, networks)
+        if (fixedUrl == null) {
+            val autoHost = hosts.firstOrNull()?.host
+            if (autoHost != null) {
+                return autoHost to null
+            }
+            val hasBlockedLocalLan = interfaces.any { iface ->
+                iface.isUp &&
+                    !iface.isLoopback &&
+                    !iface.isPointToPoint &&
+                    iface.addresses.filterIsInstance<Inet4Address>().any { addr -> addr.hostAddress?.let(::isWifiLanIpv4) == true } &&
+                    (networks == null || classify(iface.name, networks) != InterfaceKind.OTHER)
+            }
+            val warning = if (hasBlockedLocalLan || networks == null) {
+                DjiServerAddressWarning.INGEST_POLICY_REFUSES_NETWORK
+            } else {
+                DjiServerAddressWarning.NO_LOCAL_NETWORK
+            }
+            return null to warning
+        }
+        val host = extractUrlHost(fixedUrl) ?: return null to DjiServerAddressWarning.INGEST_POLICY_REFUSES_FIXED_HOST
+        val address = parseNumericAddress(host)
+        if (address != null && address.isLoopbackAddress) {
+            return host to DjiServerAddressWarning.FIXED_HOST_UNREACHABLE_BY_CAMERA
+        }
+        if (hosts.any { it.host == host }) {
+            return host to null
+        }
+        val matchingInterface = if (address != null) {
+            interfaces.firstOrNull { iface -> iface.isUp && iface.addresses.any { it == address } }
+        } else {
+            null
+        }
+        if (matchingInterface != null) {
+            val kind = networks?.let { classify(matchingInterface.name, it) }
+            val allowed = kind == InterfaceKind.OTHER || kind == InterfaceKind.VPN
+            return if (allowed && CleartextPolicy.isLocalNetwork(host)) {
+                host to null
+            } else {
+                host to DjiServerAddressWarning.INGEST_POLICY_REFUSES_FIXED_HOST
+            }
+        }
+        if (address != null && !CleartextPolicy.isLocalNetwork(host)) {
+            return host to DjiServerAddressWarning.INGEST_POLICY_REFUSES_FIXED_HOST
+        }
+        return host to DjiServerAddressWarning.FIXED_HOST_NOT_ACTIVE
+    }
+
+    fun localPublishHostDetails(context: Context): List<PublishHost> {
+        val interfaces = readLocalInterfaces() ?: return emptyList()
+        return publishHostDetails(interfaces, listedNetworks(context))
+    }
+
+    fun evaluateLocalDjiServerAddress(context: Context, fixedUrl: String?): Pair<String?, DjiServerAddressWarning?> {
+        val interfaces = readLocalInterfaces() ?: return null to DjiServerAddressWarning.NO_LOCAL_NETWORK
+        return evaluateDjiServerAddress(fixedUrl, interfaces, listedNetworks(context))
+    }
+
+    private fun readLocalInterfaces(): List<LocalInterface>? = try {
+        NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().map { iface ->
+            LocalInterface(
+                name = iface.name,
+                isUp = iface.isUp,
+                isLoopback = iface.isLoopback,
+                isPointToPoint = iface.isPointToPoint,
+                addresses = iface.inetAddresses.toList(),
+            )
+        }
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun publishHostKind(name: String, networks: List<NetworkAnswer>): PublishHostKind {
+        val matchedTransports = networks
+            .filter { it.interfaceName?.let(::baseName) == baseName(name) }
+            .flatMap { it.transports.orEmpty() }
+            .toSet()
+        return when {
+            NetworkCapabilities.TRANSPORT_WIFI in matchedTransports -> PublishHostKind.WIFI
+            NetworkCapabilities.TRANSPORT_ETHERNET in matchedTransports -> PublishHostKind.ETHERNET
+            matchedTransports.isEmpty() -> PublishHostKind.HOTSPOT
+            else -> PublishHostKind.OTHER
+        }
+    }
+
+    private fun extractUrlHost(url: String): String? {
+        val schemeEnd = url.indexOf("://")
+        val afterScheme = if (schemeEnd >= 0) url.substring(schemeEnd + 3) else return null
+        val authorityEnd = afterScheme.indexOfAny(charArrayOf('/', '?', '#', '{')).let { if (it < 0) afterScheme.length else it }
+        val authority = afterScheme.substring(0, authorityEnd).substringAfterLast('@')
+        if (authority.isEmpty()) return null
+        return if (authority.startsWith("[")) {
+            val endBracket = authority.indexOf(']')
+            if (endBracket > 1) authority.substring(1, endBracket) else null
+        } else {
+            authority.substringBefore(':').ifEmpty { null }
+        }
+    }
+
+    private fun parseNumericAddress(host: String): InetAddress? {
+        val ipv4 = host.split('.')
+        val looksNumeric = (ipv4.size == 4 && ipv4.all { it.toIntOrNull() in 0..255 }) || ':' in host
+        if (!looksNumeric) return null
+        return try {
+            InetAddress.getByName(host)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
     // Interfaces are read before the networks, so an interface that shows up in between is not
     // judged by a list that was made before it existed.
     fun localPublishHosts(context: Context): List<String> {
-        val interfaces = try {
-            NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().map { iface ->
-                LocalInterface(
-                    name = iface.name,
-                    isUp = iface.isUp,
-                    isLoopback = iface.isLoopback,
-                    isPointToPoint = iface.isPointToPoint,
-                    addresses = iface.inetAddresses.toList(),
-                )
-            }
-        } catch (e: Exception) {
-            return emptyList()
-        }
+        val interfaces = readLocalInterfaces() ?: return emptyList()
         return publishHosts(interfaces, listedNetworks(context))
     }
 

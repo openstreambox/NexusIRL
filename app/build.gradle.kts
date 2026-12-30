@@ -123,6 +123,7 @@ dependencies {
     implementation(project(":remotecontrol"))
     implementation(project(":moblink"))
     implementation(project(":obs"))
+    implementation(project(":dji"))
     implementation(libs.zxing.core)
     implementation(libs.maplibre)
 

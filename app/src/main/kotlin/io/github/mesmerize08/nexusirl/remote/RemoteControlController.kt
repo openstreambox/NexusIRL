@@ -13,6 +13,7 @@ import androidx.core.graphics.scale
 import io.github.mesmerize08.nexusirl.BuildConfig
 import io.github.mesmerize08.nexusirl.R
 import io.github.mesmerize08.nexusirl.chat.ChatController
+import io.github.mesmerize08.nexusirl.dji.DjiController
 import io.github.mesmerize08.nexusirl.ingest.IngestController
 import io.github.mesmerize08.nexusirl.obs.ObsController
 import io.github.mesmerize08.nexusirl.remotecontrol.RemoteControlAssistantStreamerState
@@ -474,6 +475,7 @@ object RemoteControlController {
             },
             recording = StreamController.recording.value?.let { RemoteControlStatusItem("Recording") },
             rtmpServer = IngestController.remoteStatusText()?.let { RemoteControlStatusItem(it) },
+            djiDevices = DjiController.remoteStatus()?.let { (message, ok) -> RemoteControlStatusItem(message, ok) },
         )
         return RemoteControlResponse.GetStatus(general, topLeft, topRight)
     }
