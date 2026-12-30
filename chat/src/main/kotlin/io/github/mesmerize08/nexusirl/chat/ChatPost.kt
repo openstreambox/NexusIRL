@@ -71,7 +71,14 @@ data class ChatPost(
     val timestampMillis: Long = System.currentTimeMillis(),
     /** The channel's owner (YouTube marks them; Twitch and Kick compare names instead). */
     val isOwner: Boolean = false,
+    /** False for backlog/history messages from before connecting (upstream `ChatPost.live`). */
+    val live: Boolean = true,
+    /** True for shared-chat partner channel messages (upstream `ChatPost.isFromOtherChannel`). */
+    val isFromOtherChannel: Boolean = false,
 ) {
+    /** Upstream `ChatPost.isRedemption()`. */
+    fun isRedemption(): Boolean = highlight?.kind == ChatHighlightKind.REDEMPTION
+
     /** Upstream `ChatPost.text(emoteNames:)`: the message as plain text. */
     fun text(emoteNames: Boolean = true): String = segments.mapNotNull { segment ->
         segment.text?.takeIf { it.isNotEmpty() } ?: if (emoteNames) (segment.url ?: segment.bigGifUrl)?.name?.let { "$it " } else null

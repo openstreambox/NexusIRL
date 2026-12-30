@@ -142,6 +142,7 @@ object ChatController {
         store = settings
         appContext = context.applicationContext
         ChatBot.start(context)
+        ChatSpeechController.start(context)
         val newScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         scope = newScope
         newScope.launch {
@@ -185,6 +186,7 @@ object ChatController {
         handler.removeCallbacks(viewersTick)
         emoteLoaders.clear()
         mutablePosts.value = emptyList()
+        ChatSpeechController.reset()
         if (!config.enabled) {
             mutableConnected.value = emptyMap()
             return
@@ -443,12 +445,14 @@ object ChatController {
      * main thread.
      */
     fun appendForwarded(history: Boolean, posts: List<Pair<Long, ChatPost>>) {
-        val live = !history || latestForwardedId != -1L
+        val botLive = !history || latestForwardedId != -1L
+        val speechLive = !history
         for ((id, post) in posts) {
             if (id > latestForwardedId) {
                 mutablePosts.value = (listOf(post) + mutablePosts.value).take(MAXIMUM_NUMBER_OF_MESSAGES)
                 postListeners.forEach { it(post) }
-                ChatBot.onPost(post, live)
+                ChatBot.onPost(post, botLive)
+                ChatSpeechController.onPost(post, live = speechLive)
                 latestForwardedId = id
             }
         }
@@ -463,15 +467,19 @@ object ChatController {
         override fun onPost(post: ChatPost) = onMain(current) {
             mutablePosts.value = (listOf(post) + mutablePosts.value).take(MAXIMUM_NUMBER_OF_MESSAGES)
             postListeners.forEach { it(post) }
+            // Direct chat bot behavior stays unchanged from osb/main; history filtering is speech-only.
             ChatBot.onPost(post, live = true)
+            ChatSpeechController.onPost(post, live = post.live)
         }
 
         override fun onDeleteMessage(messageId: String) = onMain(current) {
             mutablePosts.value = mutablePosts.value.filterNot { it.messageId == messageId }
+            ChatSpeechController.deleteMessage(messageId)
         }
 
         override fun onDeleteUser(userId: String) = onMain(current) {
             mutablePosts.value = mutablePosts.value.filterNot { it.userId == userId }
+            ChatSpeechController.deleteUser(userId)
         }
 
         override fun onConnectionChanged(platform: ChatPlatform, connected: Boolean) = onMain(current) {

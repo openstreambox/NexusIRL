@@ -6,6 +6,7 @@ and versions follow [Semantic Versioning](https://semver.org) (0.x: anything may
 ## [Unreleased]
 
 ### Added
+- Chat read aloud (Chat settings → Text to speech), as in Moblin: read incoming Twitch, Kick, YouTube and forwarded chat messages using Android's on-device voices, with per-language voice selection, rate, volume, username reading, pause between messages, subscribers-only, shared-chat, spam/link/command/mention/repeated-text filters, Bluetooth-speaker-only mode, Pause TTS and Skip current TTS quick buttons, and skip/clear queue controls.
 - The desktop SRTLA receiver accepts `--bind ADDRESS`. Use `--bind 127.0.0.1` for local tests.
 - `moblin://` setup links can also set up remote control, after a separate confirmation.
 

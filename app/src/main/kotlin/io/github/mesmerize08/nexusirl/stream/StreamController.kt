@@ -11,6 +11,7 @@ import android.os.SystemClock
 import android.provider.MediaStore
 import android.view.Surface
 import io.github.mesmerize08.nexusirl.chat.ChatController
+import io.github.mesmerize08.nexusirl.chat.ChatSpeechController
 import io.github.mesmerize08.nexusirl.core.secrets.KeystoreSecretStore
 import io.github.mesmerize08.nexusirl.core.secrets.MissingSecretException
 import io.github.mesmerize08.nexusirl.effects.TextVariables
@@ -286,10 +287,11 @@ object StreamController {
         refreshLuts(context)
     }
 
-    /** Applies effect and mute buttons (also after imports and when capture starts). */
+    /** Applies effect, mute and TTS pause buttons (also after imports and when capture starts). */
     fun applyQuickButtons(context: Context) {
         applyEffects(context)
         sharedAudio?.muted = isQuickButtonOn(context, QuickButtonType.MUTE)
+        ChatSpeechController.setPaused(isQuickButtonOn(context, QuickButtonType.PAUSE_TTS))
     }
 
     private fun applyEffects(context: Context) {

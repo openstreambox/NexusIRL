@@ -54,10 +54,13 @@ import androidx.compose.ui.unit.sp
 import io.github.mesmerize08.nexusirl.R
 import io.github.mesmerize08.nexusirl.chat.ChatController
 import io.github.mesmerize08.nexusirl.chat.ChatPost
+import io.github.mesmerize08.nexusirl.chat.ChatSpeechController
 import io.github.mesmerize08.nexusirl.chat.EmoteImages
+import io.github.mesmerize08.nexusirl.settings.QuickButtonType
 import io.github.mesmerize08.nexusirl.settings.RgbColor
 import io.github.mesmerize08.nexusirl.settings.SettingsChat
 import io.github.mesmerize08.nexusirl.settings.SettingsStore
+import io.github.mesmerize08.nexusirl.stream.StreamController
 
 private fun RgbColor.color() = Color(argb())
 
@@ -181,6 +184,19 @@ fun ChatControls(store: SettingsStore, onSettings: () -> Unit) {
     }
     val viewers by ChatController.twitchViewers.collectAsState()
     viewers?.let { Text(stringResource(R.string.twitch_viewers, it), style = MaterialTheme.typography.bodySmall) }
+    if (database.chat.enabled && database.chat.textToSpeechEnabled) {
+        val context = LocalContext.current
+        val speechState by ChatSpeechController.state.collectAsState()
+        val pausedButton = database.quickButtons.firstOrNull { it.type == QuickButtonType.PAUSE_TTS }?.isOn == true
+        SpeechQueueControls(
+            paused = pausedButton || speechState.paused,
+            isSpeaking = speechState.isSpeaking,
+            queuedCount = speechState.queuedCount,
+            onTogglePause = { StreamController.setQuickButton(context, QuickButtonType.PAUSE_TTS, !pausedButton) },
+            onSkip = ChatSpeechController::skipCurrentMessage,
+            onClear = ChatSpeechController::clearQueue,
+        )
+    }
     // Sending is public: only to the platforms the selected stream is signed in to.
     val stream = database.selectedStream
     val toTwitch = stream?.twitchLoggedIn == true
