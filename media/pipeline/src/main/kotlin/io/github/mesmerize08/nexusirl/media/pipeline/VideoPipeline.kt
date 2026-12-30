@@ -792,6 +792,8 @@ class VideoPipeline(
                 }
                 hasFrame = false
                 transitionStartNanos = null
+                // The last composed picture may show the camera: no snapshot until the next one.
+                composed = null
                 return@post
             }
             cameraHeldOff = false
