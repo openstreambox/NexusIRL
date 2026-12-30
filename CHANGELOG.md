@@ -27,7 +27,8 @@ and versions follow [Semantic Versioning](https://semver.org) (0.x: anything may
   only the last few seconds, and the file still plays and seeks. A recording left unfinished is
   repaired and saved on the next launch, without holding up going live or a new recording. A full
   disk or storage that is too slow stops the recording with a notice while a live stream keeps
-  running. When no video arrives, the recording goes on with sound only and says so.
+  running. When no video arrives, the recording goes on with sound only and says so. Picture and
+  sound stay together when the camera or a busy phone leaves out frames.
 
 ### Fixed
 - The picture no longer falls behind the sound on a phone that misses frames.

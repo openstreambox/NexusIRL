@@ -352,7 +352,7 @@ class FragmentedMp4Writer(
         }
 
         if (videoToFlush.isEmpty() && audioToFlush.isEmpty()) return
-        emitFragment(videoToFlush, nextVideoStartUs, audioToFlush, nextAudioUs)
+        emitFragment(videoToFlush, nextVideoStartUs, audioToFlush, nextAudioUs, laterVideoFollows = cutUs != null)
     }
 
     @Throws(IOException::class)
@@ -361,6 +361,7 @@ class FragmentedMp4Writer(
         nextVideoStartUs: Long?,
         audioSamples: List<QueuedSample>,
         nextAudioUs: Long?,
+        laterVideoFollows: Boolean = false,
     ) {
         val (candidateOriginUs, candidateInitReorderDelay) = computeInitialOrigin(videoSamples, audioSamples)
 
@@ -373,6 +374,7 @@ class FragmentedMp4Writer(
                 cfg = videoCfg,
                 samples = videoSamples,
                 nextStartUs = nextVideoStartUs,
+                laterVideoFollows = laterVideoFollows,
                 fragmentOriginUs = candidateOriginUs,
                 initialReorderDelayTicks = candidateInitReorderDelay,
             )
@@ -562,6 +564,7 @@ class FragmentedMp4Writer(
         cfg: Mp4VideoTrackConfig,
         samples: List<QueuedSample>,
         nextStartUs: Long?,
+        laterVideoFollows: Boolean,
         fragmentOriginUs: Long,
         initialReorderDelayTicks: Long,
     ): BuiltVideoFragment {
@@ -582,10 +585,18 @@ class FragmentedMp4Writer(
             effectiveReorderDelay = minOf(maxDelay, sortedPts[0].coerceAtLeast(0L))
         }
 
+        // Frames missing between B-frames need a longer delay than the first fragment showed. No frame
+        // may be decoded after its own or a later frame's PTS: players move the whole picture track
+        // by the largest negative composition offset, away from the sound.
+        val latestDts = ptsTicks.copyOf()
+        for (i in latestDts.size - 2 downTo 0) {
+            latestDts[i] = minOf(latestDts[i], latestDts[i + 1] - 1L)
+        }
+
         // Assign strictly monotonic DTS from sorted PTS shifted by the track's reorder delay.
         val dtsTicks = LongArray(samples.size)
         for (i in samples.indices) {
-            val targetDts = sortedPts[i] - effectiveReorderDelay
+            val targetDts = minOf(sortedPts[i] - effectiveReorderDelay, latestDts[i])
             dtsTicks[i] = when {
                 i == 0 && !videoHasEmitted -> targetDts.coerceAtLeast(0L)
                 i == 0 -> maxOf(videoNextDtsTicks, targetDts)
@@ -600,6 +611,7 @@ class FragmentedMp4Writer(
         } else {
             null
         }
+        val nextStartUnknown = laterVideoFollows && nextFragmentDts == null
         // Keep 32-bit trun sample_duration bounded; large jumps (> 60 s, e.g. 15 h) are carried by the next fragment's 64-bit tfdt.
         val maxInterFragmentDuration = minOf(0x7FFF_FFFFL, timescale * MAX_INTER_FRAGMENT_GAP_SECONDS)
 
@@ -615,6 +627,8 @@ class FragmentedMp4Writer(
                 nextFragmentDts != null &&
                     nextFragmentDts > dtsTicks[i] &&
                     (nextFragmentDts - dtsTicks[i]) <= maxInterFragmentDuration -> nextFragmentDts - dtsTicks[i]
+                // The next fragment must be able to start right after the last PTS of this one.
+                nextStartUnknown -> minOf(defaultDuration, sortedPts.last() + 1L - dtsTicks[i])
                 else -> defaultDuration
             }
             val duration = rawDuration.coerceIn(1L, 0xFFFF_FFFFL)
@@ -629,7 +643,7 @@ class FragmentedMp4Writer(
                 firstSyncPts = ptsTicks[i]
             }
             outSamples.add(FragmentSample(sample.data, duration, sample.isKeyFrame, ctsOffset))
-            lastDur = duration
+            lastDur = if (i == samples.lastIndex && nextStartUnknown) defaultDuration else duration
         }
 
         val totalDuration = outSamples.sumOf { it.duration }

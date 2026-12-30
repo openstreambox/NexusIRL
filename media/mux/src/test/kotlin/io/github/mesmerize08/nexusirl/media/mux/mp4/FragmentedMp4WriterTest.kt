@@ -1297,6 +1297,46 @@ class FragmentedMp4WriterTest {
     }
 
     @Test
+    fun missingFramesBetweenBFramesDoNotMoveThePictureAwayFromTheSound(@TempDir dir: File) {
+        assumeTrue(Ffmpeg.available)
+        // An even start, then a camera that leaves out up to nine frames at a time.
+        val src = generateReorderedVideo(dir, hevc = false, seconds = 9, gop = 90)
+        val gaps = longArrayOf(1, 1, 3, 1, 10, 1, 2, 1, 1, 5, 1)
+        var timeUs = 0L
+        val timeOf = src.packets.map { it.ptsUs }.sorted().withIndex().associate { (i, ptsUs) ->
+            val own = timeUs
+            timeUs += (if (i < 30) 1L else gaps[i % gaps.size]) * 33_333L
+            ptsUs to own
+        }
+        val uneven = src.copy(packets = src.packets.map { it.copy(ptsUs = timeOf.getValue(it.ptsUs)) })
+        val file = File(dir, "uneven.mp4")
+        assertTrue(openChannel(file).use { writeReordered(it, uneven, stop = true) } > 9)
+
+        decodeStrictly(file)
+        val (exit, out) = Ffmpeg.run(
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "packet=codec_type,pts_time,dts_time",
+            "-of",
+            "csv=p=0",
+            file.path,
+        )
+        assertEquals(0, exit, out)
+        val packets = out.lines().map { it.trim().split(',') }.filter { it.size >= 3 }
+        val firstSoundSec = packets.first { it[0] == "audio" }[1].toDouble()
+        val pictures = packets.filter { it[0] == "video" }
+        assertEquals(uneven.packets.size, pictures.size)
+        for ((i, picture) in pictures.withIndex()) {
+            val ptsSec = picture[1].toDouble()
+            assertTrue(picture[2].toDouble() <= ptsSec, "Picture $i is decoded after it is shown: $picture")
+            // Sound starts at 0 in the source, so this is the distance between picture and sound.
+            assertEquals(uneven.packets[i].ptsUs / 1_000_000.0, ptsSec - firstSoundSec, 0.002, "Picture $i against the sound")
+        }
+    }
+
+    @Test
     fun fragmentsBetweenDistantKeyframesKeepATruthfulIndex(@TempDir dir: File) {
         assumeTrue(Ffmpeg.available)
         // Keyframes 3 s apart with B-frames: most fragments start in the middle of a GOP and
