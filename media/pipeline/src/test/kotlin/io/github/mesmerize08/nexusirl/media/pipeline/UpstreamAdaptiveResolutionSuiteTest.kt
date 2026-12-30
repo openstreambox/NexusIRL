@@ -220,6 +220,22 @@ class UpstreamAdaptiveResolutionSuiteTest {
     }
 
     @Test
+    fun encoderSizeLimitsNeverReturnsRejectedSize() {
+        val limits = EncoderSizeLimits(minWidth = 320, maxWidth = 1920, minHeight = 320, maxHeight = 1080)
+        val full = VideoSize(1920, 1080)
+        // Rejecting full size itself must return null rather than returning the rejected size.
+        assertEquals(null, limits.resolve(full, full, 30, rejected = setOf(full)))
+        // Rejecting every ladder rung returns null.
+        val allRejected = setOf(
+            VideoSize(640, 360),
+            VideoSize(854, 480),
+            VideoSize(1280, 720),
+            full,
+        )
+        assertEquals(null, limits.resolve(VideoSize(284, 160), full, 30, rejected = allRejected))
+    }
+
+    @Test
     fun shortLabelMatchesUpstream() {
         assertEquals("4K", VideoSize(3840, 2160).shortLabel())
         assertEquals("4K", VideoSize(2160, 3840).shortLabel())

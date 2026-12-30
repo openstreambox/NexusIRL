@@ -69,7 +69,6 @@ import io.github.mesmerize08.nexusirl.remote.RemoteControlAssistantController
 import io.github.mesmerize08.nexusirl.remote.RemoteControlController
 import io.github.mesmerize08.nexusirl.settings.QuickButtonType
 import io.github.mesmerize08.nexusirl.stream.Microphones
-import io.github.mesmerize08.nexusirl.stream.StreamConfig
 import io.github.mesmerize08.nexusirl.stream.StreamController
 import io.github.mesmerize08.nexusirl.stream.ThermalState
 import io.github.mesmerize08.nexusirl.ui.AlertToastHost
@@ -149,33 +148,21 @@ class MainActivity : ComponentActivity() {
         }
         // Debug builds only: allow automated tests to start a stream via an intent extra.
         if (BuildConfig.DEBUG) {
-            intent.getStringExtra(EXTRA_DEBUG_URL)?.let {
-                val hevc = intent.getBooleanExtra(EXTRA_DEBUG_HEVC, false)
-                val adaptive = intent.getBooleanExtra(EXTRA_DEBUG_ADAPTIVE_RESOLUTION, false)
-                val video = DEFAULT_SETTINGS.copy(
-                    width = intent.getIntExtra(EXTRA_DEBUG_WIDTH, DEFAULT_SETTINGS.width),
-                    height = intent.getIntExtra(EXTRA_DEBUG_HEIGHT, DEFAULT_SETTINGS.height),
-                    fps = intent.getIntExtra(EXTRA_DEBUG_FPS, DEFAULT_SETTINGS.fps),
-                    hevc = hevc,
-                    bitrate = intent.getLongExtra(EXTRA_DEBUG_BITRATE, DEFAULT_SETTINGS.bitrate),
-                    rateControl = if (adaptive) {
-                        io.github.mesmerize08.nexusirl.media.pipeline.VideoRateControl.CBR
-                    } else {
-                        DEFAULT_SETTINGS.rateControl
-                    },
-                    limitDataRate = adaptive || DEFAULT_SETTINGS.limitDataRate,
-                    adaptiveResolution = adaptive,
-                    adaptiveResolutionThresholdsFactor = intent.getStringExtra(EXTRA_DEBUG_ADAPTIVE_THRESHOLD)?.toDoubleOrNull() ?: 1.0,
-                )
-                StreamController.goLive(
-                    this,
-                    StreamConfig(
-                        url = it,
-                        video = video,
-                        srtLatency = if (adaptive) 3000 else 2000,
-                        allowSoftwareHevc = hevc && intent.getBooleanExtra(EXTRA_DEBUG_ALLOW_SW_HEVC, false),
-                    ),
-                )
+            io.github.mesmerize08.nexusirl.stream.DebugStreamArgs.parse(intent, DEFAULT_SETTINGS)?.let { config ->
+                StreamController.goLive(this, config)
+                if (intent.getBooleanExtra(io.github.mesmerize08.nexusirl.stream.DebugStreamArgs.EXTRA_AV_MARKER, false)) {
+                    lifecycleScope.launch {
+                        var lastFlash = false
+                        while (true) {
+                            val flash = (System.currentTimeMillis() % 4_000L) < 250L
+                            if (flash != lastFlash || flash) {
+                                lastFlash = flash
+                                StreamController.setDebugFlashOverlay(flash)
+                            }
+                            kotlinx.coroutines.delay(25)
+                        }
+                    }
+                }
             }
         }
     }
@@ -312,13 +299,6 @@ class MainActivity : ComponentActivity() {
     companion object {
         const val EXTRA_DEBUG_URL = "debug_url"
         const val EXTRA_DEBUG_HEVC = "debug_hevc"
-        const val EXTRA_DEBUG_WIDTH = "debug_width"
-        const val EXTRA_DEBUG_HEIGHT = "debug_height"
-        const val EXTRA_DEBUG_FPS = "debug_fps"
-        const val EXTRA_DEBUG_BITRATE = "debug_bitrate"
-        const val EXTRA_DEBUG_ADAPTIVE_RESOLUTION = "debug_adaptive_resolution"
-        const val EXTRA_DEBUG_ADAPTIVE_THRESHOLD = "debug_adaptive_threshold"
-        const val EXTRA_DEBUG_ALLOW_SW_HEVC = "debug_allow_sw_hevc"
         const val EXTRA_DEBUG_NO_SECURE = "debug_no_secure"
         val DEFAULT_SETTINGS = VideoEncoderSettings(width = 1280, height = 720, fps = 30, bitrate = 3_000_000)
     }

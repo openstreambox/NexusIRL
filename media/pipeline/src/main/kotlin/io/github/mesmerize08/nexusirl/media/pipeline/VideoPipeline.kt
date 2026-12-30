@@ -32,6 +32,7 @@ import io.github.mesmerize08.nexusirl.media.pipeline.gl.TextureRenderer
 import io.github.mesmerize08.nexusirl.media.pipeline.ingest.IngestSource
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
 /**
@@ -165,6 +166,11 @@ class VideoPipeline(
 
     /** Attached encoders and their EGL surfaces (GL thread only). */
     private val encoders = mutableListOf<Pair<VideoEncoder, EGLSurface>>()
+    private val liveEncoderSurfaces = AtomicInteger(0)
+
+    /** Live EGL window surfaces currently attached to video encoders (for leak tests). */
+    internal val liveEncoderSurfaceCount: Int
+        get() = liveEncoderSurfaces.get()
     private var previewSurface: EGLSurface? = null
     private var cameraSource: CameraSource? = null
     private var sourceAspect = settings.width.toFloat() / settings.height
@@ -269,15 +275,7 @@ class VideoPipeline(
             android.util.Log.e(TAG, "Video encoder failed: $e")
             return null
         }
-        var attached = false
-        val ran = runOnGlThread {
-            val egl = egl ?: return@runOnGlThread
-            encoders += encoder to egl.createWindowSurface(encoder.inputSurface)
-            encoder.setStillPicture(stillPicture.isStill)
-            attached = true
-        }
-        // Not run (the GL thread was stalled or gone) means never attached: safe to release.
-        if (!ran || !attached) {
+        if (!attachEncoder(encoder)) {
             encoder.release()
             return null
         }
@@ -285,32 +283,27 @@ class VideoPipeline(
     }
 
     /**
-     * Atomically replaces [old] with [new] on the GL thread and releases [old]'s EGL window
-     * surface, without interrupting the preview or any other attached encoder (such as recording).
-     * Returns true when swapped; the caller then releases [old] off the GL thread.
+     * Attaches an already-started [encoder] to the GL thread without disturbing the preview or
+     * other encoders (such as an active stream encoder during adaptive-resolution hand-over, or
+     * recording). Returns true when attached; false if EGL is unavailable, surface creation fails,
+     * or the GL thread did not run in time (nothing is attached in that case).
      */
-    fun swapEncoder(old: VideoEncoder, new: VideoEncoder): Boolean {
-        var swapped = false
+    fun attachEncoder(encoder: VideoEncoder): Boolean {
+        var attached = false
         val ran = runOnGlThread {
             val egl = egl ?: return@runOnGlThread
-            val index = encoders.indexOfFirst { it.first === old }
-            if (index < 0) {
-                return@runOnGlThread
-            }
-            val newSurface = try {
-                egl.createWindowSurface(new.inputSurface)
+            val surface = try {
+                egl.createWindowSurface(encoder.inputSurface)
             } catch (e: Exception) {
-                android.util.Log.e(TAG, "Could not attach replacement encoder surface: $e")
+                android.util.Log.e(TAG, "Could not attach encoder surface: $e")
                 return@runOnGlThread
             }
-            val oldSurface = encoders[index].second
-            encoders[index] = new to newSurface
-            new.setStillPicture(stillPicture.isStill)
-            egl.makeNothingCurrent()
-            egl.releaseSurface(oldSurface)
-            swapped = true
+            liveEncoderSurfaces.incrementAndGet()
+            encoders += encoder to surface
+            encoder.setStillPicture(stillPicture.isStill)
+            attached = true
         }
-        return ran && swapped
+        return ran && attached
     }
 
     /**
@@ -323,6 +316,7 @@ class VideoPipeline(
                 encoders.remove(entry)
                 egl?.makeNothingCurrent()
                 egl?.releaseSurface(entry.second)
+                liveEncoderSurfaces.decrementAndGet()
             }
         }
         if (runOnGlThread(detach)) {
@@ -1268,6 +1262,7 @@ class VideoPipeline(
                 previewSurface?.let { egl.releaseSurface(it) }
                 for ((encoder, surface) in encoders) {
                     egl.releaseSurface(surface)
+                    liveEncoderSurfaces.decrementAndGet()
                     encoder.release()
                 }
                 renderer?.release()

@@ -128,10 +128,11 @@ data class EncoderSizeLimits(
     /**
      * Aligns [requested] to this encoder's width/height alignment without exceeding
      * [configuredSize]. If the aligned size is not supported (e.g. 160p below the encoder's
-     * minimum size, or a size that previously failed to configure in [rejected]), steps up the
-     * adaptive ladder to the next size that works, ending at [configuredSize].
+     * minimum size, or a size that previously failed in [rejected]), steps up the adaptive ladder
+     * to the next size that works, ending at [configuredSize]. Returns null when every candidate
+     * (including [configuredSize]) is rejected or unsupported.
      */
-    fun resolve(requested: VideoSize, configuredSize: VideoSize, fps: Int, rejected: Set<VideoSize> = emptySet()): VideoSize {
+    fun resolve(requested: VideoSize, configuredSize: VideoSize, fps: Int, rejected: Set<VideoSize> = emptySet()): VideoSize? {
         val candidates = buildCandidates(requested, configuredSize)
         for (candidate in candidates) {
             val aligned = align(candidate, configuredSize) ?: continue
@@ -145,7 +146,7 @@ data class EncoderSizeLimits(
                 return aligned
             }
         }
-        return configuredSize
+        return configuredSize.takeIf { it !in rejected }
     }
 
     private fun buildCandidates(requested: VideoSize, configuredSize: VideoSize): List<VideoSize> {

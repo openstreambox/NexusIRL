@@ -119,6 +119,7 @@ fun StreamEditorScreen(store: SettingsStore, streamId: UUID?, onDone: () -> Unit
     val urlValid = StreamUrlSecrets.isValid(url)
     val scheme = url.substringBefore("://", "").lowercase()
     val isSrt = scheme == "srt" || scheme == "srtla"
+    val isRtmp = scheme == "rtmp" || scheme == "rtmps"
     // Shown in place of the editor, so the unsaved edits stay.
     var showConnectionPriorities by remember(streamId) { mutableStateOf(false) }
     if (showConnectionPriorities && original != null) {
@@ -262,6 +263,9 @@ fun StreamEditorScreen(store: SettingsStore, streamId: UUID?, onDone: () -> Unit
             } else {
                 OutlinedButton(onClick = { showConnectionPriorities = true }) { Text(stringResource(R.string.connection_priorities)) }
             }
+        }
+        if (isRtmp) {
+            RtmpAdaptiveBitrateSection(stream, enabled = !live) { stream = it }
         }
         ObsSettingsSection(stream, obsUrl, obsPassword, { stream = it }, { obsUrl = it }, { obsPassword = it })
         HorizontalDivider()

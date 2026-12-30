@@ -5,6 +5,7 @@ import io.github.mesmerize08.nexusirl.media.mux.ts.MpegTsAudioConfig
 import io.github.mesmerize08.nexusirl.media.mux.ts.MpegTsVideoConfig
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class SwitchableVideoSinkTest {
@@ -115,7 +116,75 @@ class SwitchableVideoSinkTest {
     }
 
     @Test
-    fun cutoverNeverEmitsNonMonotonicPts() {
+    fun staleWarmKeyFrameAtDuplicatePtsRequestsFreshKeyFrameInsteadOfEmittingDuplicate() {
+        val downstream = RecordingSink()
+        val cutovers = ArrayList<Int>()
+        val staleRequests = ArrayList<Int>()
+        val switchSink = SwitchableVideoSink(
+            downstream = downstream,
+            onCutover = { cutovers += it },
+            onStaleWarmKeyFrame = { staleRequests += it },
+        )
+
+        val enc1 = switchSink.sinkFor(1)
+        val enc2 = switchSink.sinkFor(2)
+
+        enc1.setVideoConfig(cfg(1))
+        enc1.writeVideo(byteArrayOf(1), pts(1_000_000), null, true)
+        enc2.setVideoConfig(cfg(2))
+        // Replacement finishes the same frame timestamp that enc1 already emitted: must NOT emit a
+        // duplicate frame or cut over yet; must request a fresh key frame on the next tick.
+        enc2.writeVideo(byteArrayOf(2), pts(1_000_000), null, true)
+        assertEquals(emptyList(), cutovers)
+        assertEquals(listOf(2), staleRequests)
+
+        // Fresh key frame on the next tick cuts over cleanly with its exact rising timestamp.
+        enc2.writeVideo(byteArrayOf(2), pts(1_033_333), null, true)
+
+        assertEquals(listOf(2), cutovers)
+        val frames = downstream.events.filterIsInstance<Event.Frame>()
+        assertEquals(2, frames.size)
+        assertEquals(1_000_000L, frames[0].ptsUs)
+        assertEquals(1_033_333L, frames[1].ptsUs)
+    }
+
+    @Test
+    fun abandonedGenerationLateKeyFrameNeverCutsOver() {
+        val downstream = RecordingSink()
+        val cutovers = ArrayList<Int>()
+        val switchSink = SwitchableVideoSink(downstream) { cutovers += it }
+
+        val enc1 = switchSink.sinkFor(1)
+        val enc2 = switchSink.sinkFor(2)
+
+        enc1.setVideoConfig(cfg(1))
+        enc1.writeVideo(byteArrayOf(1), pts(1_000_000), null, true)
+        enc2.setVideoConfig(cfg(2))
+
+        // Replacement timed out before delivering a key frame -> abandon generation 2.
+        assertTrue(switchSink.abandon(2))
+
+        // Late key frame and config from generation 2 must never cut over or reach downstream.
+        enc2.writeVideo(byteArrayOf(2), pts(1_033_333), null, true)
+        enc2.setVideoConfig(cfg(2))
+        enc2.writeVideo(byteArrayOf(2), pts(1_066_666), null, true)
+
+        // Generation 1 keeps flowing untouched.
+        enc1.writeVideo(byteArrayOf(1), pts(1_033_333), null, false)
+
+        assertEquals(emptyList(), cutovers)
+        assertEquals(
+            listOf(
+                Event.Config(1),
+                Event.Frame(1, 1_000_000, true),
+                Event.Frame(1, 1_033_333, false),
+            ),
+            downstream.events,
+        )
+    }
+
+    @Test
+    fun abandonAfterCutoverReturnsFalseAndKeepsNewGeneration() {
         val downstream = RecordingSink()
         val switchSink = SwitchableVideoSink(downstream)
 
@@ -125,11 +194,11 @@ class SwitchableVideoSinkTest {
         enc1.setVideoConfig(cfg(1))
         enc1.writeVideo(byteArrayOf(1), pts(1_000_000), null, true)
         enc2.setVideoConfig(cfg(2))
-        // Even if the new codec reports the same or slightly earlier PTS, downstream sees strictly rising PTS.
-        enc2.writeVideo(byteArrayOf(2), pts(1_000_000), null, true)
+        enc2.writeVideo(byteArrayOf(2), pts(1_033_333), null, true)
 
-        val frames = downstream.events.filterIsInstance<Event.Frame>()
-        assertEquals(2, frames.size)
-        assertTrue(frames[1].ptsUs > frames[0].ptsUs, "Expected strictly rising PTS: $frames")
+        // Cutover already happened -> abandon must report false and leave generation 2 active.
+        assertFalse(switchSink.abandon(2))
+        enc2.writeVideo(byteArrayOf(2), pts(1_066_666), null, false)
+        assertEquals(3, downstream.events.filterIsInstance<Event.Frame>().size)
     }
 }

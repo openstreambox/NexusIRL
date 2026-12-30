@@ -1117,4 +1117,18 @@ object StreamController {
 
     private fun exposures(info: CameraInfo, video: VideoPipeline): List<Long> =
         CameraFactors.exposures(info.minExposureNs, info.maxExposureNs, 1_000_000_000L / video.settings.fps)
+
+    /** Debug-only full-frame white flash overlay for synchronized A/V marker measurements on the emulator. */
+    internal fun setDebugFlashOverlay(on: Boolean) {
+        val video = pipeline ?: return
+        if (!on) {
+            video.setOverlays(emptyList())
+            return
+        }
+        val bitmap = android.graphics.Bitmap.createBitmap(16, 16, android.graphics.Bitmap.Config.ARGB_8888)
+        bitmap.eraseColor(android.graphics.Color.WHITE)
+        val width = video.settings.width.toFloat()
+        val height = video.settings.height.toFloat()
+        video.setOverlays(listOf(io.github.mesmerize08.nexusirl.media.pipeline.Overlay("debug-av-marker", bitmap, 0f, 0f, width, height)))
+    }
 }

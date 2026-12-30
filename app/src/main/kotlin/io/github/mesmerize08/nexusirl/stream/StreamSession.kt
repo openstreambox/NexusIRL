@@ -18,9 +18,6 @@ import io.github.mesmerize08.nexusirl.moblink.MoblinkStreamerController
 import io.github.mesmerize08.nexusirl.moblink.MoblinkTunnel
 import io.github.mesmerize08.nexusirl.net.MultiNetworkManager
 import io.github.mesmerize08.nexusirl.settings.StreamUrlSecrets
-import io.github.mesmerize08.nexusirl.transport.abr.AdaptiveBitrateListener
-import io.github.mesmerize08.nexusirl.transport.abr.AdaptiveBitrateSrtBelabox
-import io.github.mesmerize08.nexusirl.transport.abr.AdaptiveBitrateSrtFight
 import io.github.mesmerize08.nexusirl.transport.rtmp.RtmpAdaptiveBitrateDriver
 import io.github.mesmerize08.nexusirl.transport.rtmp.RtmpCode
 import io.github.mesmerize08.nexusirl.transport.rtmp.RtmpMetadata
@@ -189,7 +186,7 @@ class StreamSession(
             // Keep going (audio still streams) but say why there is no picture.
             status = status.copy(detail = "The video encoder could not start. Try a lower resolution or H.264.")
         } else {
-            status = status.copy(videoResolution = VideoSize(settings.width, settings.height).shortLabel())
+            status = status.copy(videoResolution = AdaptiveBitrateSession.initialResolutionLabel(settings))
         }
         val encoded = audio.add(fanOut, config.audioFormat, config.audioBitrate)
         audioBitrate = encoded?.bitrate
@@ -371,13 +368,9 @@ class StreamSession(
         )
         // Upstream Media.srtSetAdaptiveBitrateAlgorithm: no algorithm when adaptive bitrate is off.
         val driver = config.srtAdaptiveBitrate?.let { choice ->
-            val setBitrate = AdaptiveBitrateListener { encoder?.setBitrate(it) }
-            val adaptiveBitrate = if (choice.belabox) {
-                AdaptiveBitrateSrtBelabox(targetBitrate, setBitrate, clock)
-            } else {
-                AdaptiveBitrateSrtFight(targetBitrate, setBitrate, clock)
+            val adaptiveBitrate = AdaptiveBitrateSession.createSrtAlgorithm(choice, targetBitrate, clock) {
+                encoder?.setBitrate(it)
             }
-            adaptiveBitrate.setSettings(choice.settings)
             SrtAdaptiveBitrateDriver(
                 stream,
                 adaptiveBitrate,
@@ -466,14 +459,9 @@ class StreamSession(
         )
         stream.setMetadata(rtmpMetadata())
         val driver = if (config.rtmpAdaptiveBitrateEnabled) {
-            val setBitrate = AdaptiveBitrateListener { encoder?.setBitrate(it) }
-            val adaptiveBitrate = AdaptiveBitrateSrtFight(
-                targetBitrate,
-                setBitrate,
-                clock,
-                rttMax = 500.0,
-                pifMax = 100.0,
-            )
+            val adaptiveBitrate = AdaptiveBitrateSession.createRtmpAlgorithm(targetBitrate, clock) {
+                encoder?.setBitrate(it)
+            }
             RtmpAdaptiveBitrateDriver(
                 stream,
                 adaptiveBitrate,
@@ -627,7 +615,7 @@ class StreamSession(
     )
 
     private fun handleResolutionChanged(size: VideoSize) {
-        if (stopped) {
+        if (stopped || !settings.adaptiveResolution) {
             return
         }
         val label = size.shortLabel()

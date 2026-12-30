@@ -267,9 +267,10 @@ class MpegTsWriterTest {
         val idr2 = byteArrayOf(0, 0, 0, 1, 0x65) + ByteArray(500) { 3 }
         writer.setVideoConfig(MpegTsVideoConfig.Avc(sps2, pps2))
         writer.writeVideo(idr2, MediaTime.fromSeconds(1.066), null, true)
-        // Flush delayed video frames.
+        // Flush delayed video frames (MpegTsWriter delays output by 2 frames).
         writer.writeVideo(pFrame, MediaTime.fromSeconds(1.100), null, false)
         writer.writeVideo(pFrame, MediaTime.fromSeconds(1.133), null, false)
+        writer.writeVideo(pFrame, MediaTime.fromSeconds(1.166), null, false)
 
         val demuxer = TestTsDemuxer()
         demuxer.feed(capture.all)
@@ -282,5 +283,26 @@ class MpegTsWriterTest {
         }
         assertTrue(nalsAfterSwitch.any { it.contentEquals(sps2) }, "Missing updated SPS before new key frame")
         assertTrue(nalsAfterSwitch.any { it.contentEquals(pps2) }, "Missing updated PPS before new key frame")
+        // Non-sync frames within the 5 s post-switch window also carry updated SPS/PPS so a
+        // transport drop of the cutover IDR does not leave decoders parsing new slices with old SPS.
+        val nalsOnPFrame = getNalUnits(videoPes[3].payload).map {
+            videoPes[3].payload.copyOfRange(it.dataOffset(), it.dataOffset() + it.dataLength)
+        }
+        assertTrue(nalsOnPFrame.any { it.contentEquals(sps2) }, "Expected SPS repeated on P-frame right after switch")
+        assertTrue(nalsOnPFrame.any { it.contentEquals(pps2) }, "Expected PPS repeated on P-frame right after switch")
+
+        // Past the 5 s repeat window, non-sync frames return to normal (no repeated SPS/PPS).
+        writer.writeVideo(pFrame, MediaTime.fromSeconds(7.0), null, false)
+        writer.writeVideo(pFrame, MediaTime.fromSeconds(7.033), null, false)
+        writer.writeVideo(pFrame, MediaTime.fromSeconds(7.066), null, false)
+        writer.writeVideo(pFrame, MediaTime.fromSeconds(7.100), null, false)
+        val demuxer2 = TestTsDemuxer()
+        demuxer2.feed(capture.all)
+        demuxer2.finish()
+        val latePes = demuxer2.pesPackets.filter { it.pid == 256 }.last()
+        val lateNals = getNalUnits(latePes.payload).map {
+            latePes.payload.copyOfRange(it.dataOffset(), it.dataOffset() + it.dataLength)
+        }
+        assertTrue(lateNals.none { it.contentEquals(sps2) }, "Expected SPS repeat to stop after 5 s window")
     }
 }

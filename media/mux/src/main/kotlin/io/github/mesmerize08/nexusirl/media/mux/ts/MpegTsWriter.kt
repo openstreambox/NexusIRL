@@ -61,6 +61,8 @@ class MpegTsWriter(
     private var programMappingTable = MpegTsProgramMapping()
     private var audioConfig: MpegTsAudioConfig? = null
     private var videoConfig: MpegTsVideoConfig? = null
+    private var lastVideoPts: MediaTime? = null
+    private var repeatConfigUntilPts: MediaTime? = null
     private var programClockReferenceTimestamp: MediaTime? = null
     private val timecodeGenerator = if (timecodeClock != null) MpegTsTimecodeGenerator() else null
 
@@ -80,6 +82,8 @@ class MpegTsWriter(
         programMappingTable = MpegTsProgramMapping()
         audioConfig = null
         videoConfig = null
+        lastVideoPts = null
+        repeatConfigUntilPts = null
         videoDataOffset = 0
         videoData[0] = null
         videoData[1] = null
@@ -137,6 +141,11 @@ class MpegTsWriter(
         // Keep PID 256 continuity intact across mid-stream parameter-set changes (adaptive resolution).
         if (videoConfig == null) {
             videoContinuityCounter = 0
+        } else {
+            // Repeat parameter sets briefly after a mid-stream resolution switch so that if SRT
+            // TLPKTDROP drops the cutover IDR during congestion, following P-frames still carry
+            // matching SPS/PPS(/VPS) instead of being parsed against the previous size's headers.
+            repeatConfigUntilPts = lastVideoPts?.let { it + PARAMETER_SET_REPEAT_DURATION } ?: MediaTime.ZERO
         }
         addStreamSpecificData(data)
         videoConfig = config
@@ -152,20 +161,35 @@ class MpegTsWriter(
         if (!canWrite() || config == null) {
             return
         }
+        lastVideoPts = presentationTimeStamp
+        val includeParameterSets = isSync || shouldRepeatVideoConfig(presentationTimeStamp)
         val timecode = makeTimecode(presentationTimeStamp, decodeTimeStamp)
         val data = when (config) {
-            is MpegTsVideoConfig.Avc -> packH264(isSync, config, accessUnit)
-            is MpegTsVideoConfig.Hevc -> packH265(isSync, config, timecode, accessUnit)
+            is MpegTsVideoConfig.Avc -> packH264(isSync, includeParameterSets, config, accessUnit)
+            is MpegTsVideoConfig.Hevc -> packH265(includeParameterSets, config, timecode, accessUnit)
         }
         val pes = MpegTsPacketizedElementaryStream(VIDEO_STREAM_ID, presentationTimeStamp, decodeTimeStamp, data)
         val packets = pes.arrayOfPackets(VIDEO_PACKET_ID, isSync, null)
         writeVideoData(encode(VIDEO_PACKET_ID, packets))
     }
 
-    private fun packH264(isSync: Boolean, config: MpegTsVideoConfig.Avc, accessUnit: ByteArray): ByteArray {
+    private fun shouldRepeatVideoConfig(presentationTimeStamp: MediaTime): Boolean {
+        val until = repeatConfigUntilPts ?: return false
+        if (until == MediaTime.ZERO) {
+            repeatConfigUntilPts = presentationTimeStamp + PARAMETER_SET_REPEAT_DURATION
+            return true
+        }
+        if (presentationTimeStamp <= until) {
+            return true
+        }
+        repeatConfigUntilPts = null
+        return false
+    }
+
+    private fun packH264(isSync: Boolean, includeParameterSets: Boolean, config: MpegTsVideoConfig.Avc, accessUnit: ByteArray): ByteArray {
         val output = ByteArrayOutputStream(accessUnit.size + 64)
-        if (isSync) {
-            output.write(AvcNalUnit.AUD_10_WITH_START_CODE)
+        output.write(if (isSync) AvcNalUnit.AUD_10_WITH_START_CODE else AvcNalUnit.AUD_30_WITH_START_CODE)
+        if (includeParameterSets) {
             config.sequenceParameterSet?.let {
                 output.write(NAL_UNIT_START_CODE)
                 output.write(it)
@@ -174,17 +198,20 @@ class MpegTsWriter(
                 output.write(NAL_UNIT_START_CODE)
                 output.write(it)
             }
-        } else {
-            output.write(AvcNalUnit.AUD_30_WITH_START_CODE)
         }
         // Upstream has AVC picture timing SEI disabled (`if let timecode, false`).
         output.write(accessUnit)
         return output.toByteArray()
     }
 
-    private fun packH265(isSync: Boolean, config: MpegTsVideoConfig.Hevc, timecode: MpegTsTimecode?, accessUnit: ByteArray): ByteArray {
+    private fun packH265(
+        includeParameterSets: Boolean,
+        config: MpegTsVideoConfig.Hevc,
+        timecode: MpegTsTimecode?,
+        accessUnit: ByteArray,
+    ): ByteArray {
         val output = ByteArrayOutputStream(accessUnit.size + 128)
-        if (isSync) {
+        if (includeParameterSets) {
             for (parameterSet in listOf(config.videoParameterSet, config.sequenceParameterSet, config.pictureParameterSet)) {
                 parameterSet?.let {
                     output.write(NAL_UNIT_START_CODE)
@@ -328,6 +355,7 @@ class MpegTsWriter(
         private const val AUDIO_STREAM_ID = 192
         private const val VIDEO_STREAM_ID = 224
         private val SEGMENT_DURATION = MediaTime(2, 1)
+        private val PARAMETER_SET_REPEAT_DURATION = MediaTime(5, 1)
 
         private fun newProgramAssociationTable() = MpegTsProgramAssociation().apply {
             programs[1] = PROGRAM_MAPPING_TABLE_PACKET_ID
