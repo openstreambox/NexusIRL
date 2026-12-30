@@ -1,7 +1,9 @@
 package io.github.mesmerize08.nexusirl
 
+import android.content.Intent
 import android.graphics.Bitmap
 import android.media.AudioAttributes
+import android.speech.tts.TextToSpeech
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.darkColorScheme
@@ -13,10 +15,12 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.mesmerize08.nexusirl.chat.AndroidLanguageDetector
 import io.github.mesmerize08.nexusirl.chat.AndroidSpeechSpeaker
+import io.github.mesmerize08.nexusirl.chat.ChatController
 import io.github.mesmerize08.nexusirl.chat.ChatPlatform
 import io.github.mesmerize08.nexusirl.chat.ChatPost
 import io.github.mesmerize08.nexusirl.chat.ChatSpeechController
 import io.github.mesmerize08.nexusirl.chat.SpeechEngineStatus
+import io.github.mesmerize08.nexusirl.chat.UtteranceOutcome
 import io.github.mesmerize08.nexusirl.chat.makeChatPostTextSegments
 import io.github.mesmerize08.nexusirl.chat.speech.DeviceSpeechVoice
 import io.github.mesmerize08.nexusirl.chat.speech.SpeechSpeaker
@@ -61,16 +65,19 @@ class ChatTextToSpeechInstrumentedTest {
     }
 
     @Test
-    fun realTextToSpeechEngineProbesCleanlyAndExcludesSharedAudioCapture() {
+    fun realTextToSpeechEngineInitializesAndCompletesWithOnDone() {
         // Verify our audio attributes explicitly exclude shared phone audio (AudioPlaybackCapture).
         assertEquals(AudioAttributes.USAGE_ASSISTANT, AndroidSpeechSpeaker.AUDIO_ATTRIBUTES.usage)
         assertEquals(AudioAttributes.CONTENT_TYPE_SPEECH, AndroidSpeechSpeaker.AUDIO_ATTRIBUTES.contentType)
         assertEquals(AudioAttributes.ALLOW_CAPTURE_BY_NONE, AndroidSpeechSpeaker.AUDIO_ATTRIBUTES.allowedCapturePolicy)
 
         val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val engines = context.packageManager.queryIntentServices(Intent(TextToSpeech.Engine.INTENT_ACTION_TTS_SERVICE), 0)
+        val hasEngine = engines.isNotEmpty()
         val initLatch = CountDownLatch(1)
         var finalStatus = SpeechEngineStatus.IDLE
         var voicesCount = 0
+        var lastOutcome: UtteranceOutcome? = null
         val speaker = AndroidSpeechSpeaker(
             context = context,
             onReady = {},
@@ -82,25 +89,29 @@ class ChatTextToSpeechInstrumentedTest {
                 }
             },
             onAudioOutputChanged = {},
+            onUtteranceOutcome = { outcome -> lastOutcome = outcome },
         )
         try {
-            // Wait up to 8 s for Android's TextToSpeech service binding on the emulator.
-            initLatch.await(8, TimeUnit.SECONDS)
-            android.util.Log.i("ChatTtsTest", "Real Android TTS status=$finalStatus voices=$voicesCount")
-            if (finalStatus == SpeechEngineStatus.READY && voicesCount > 0) {
+            assertTrue("Android TextToSpeech initialization timed out", initLatch.await(8, TimeUnit.SECONDS))
+            android.util.Log.i("ChatTtsTest", "Real Android TTS hasEngine=$hasEngine status=$finalStatus voices=$voicesCount")
+            if (hasEngine) {
+                assertEquals("Engine-equipped image must initialize READY", SpeechEngineStatus.READY, finalStatus)
+                val offlineVoice = speaker.availableVoices().firstOrNull { !it.isNetworkRequired }
+                assertTrue("Engine-equipped image must expose an installed offline voice", offlineVoice != null)
                 val speakLatch = CountDownLatch(1)
-                val firstVoice = speaker.availableVoices().first()
                 speaker.speak(
                     text = "Chat speech check",
-                    voiceId = firstVoice.id,
-                    languageCode = firstVoice.languageCode,
+                    voiceId = offlineVoice!!.id,
+                    languageCode = offlineVoice.languageCode,
                     rate = 0.5f,
                     volume = 0.6f,
                     onFinished = { speakLatch.countDown() },
                 )
-                assertTrue("Real TTS engine should finish or error cleanly", speakLatch.await(10, TimeUnit.SECONDS))
+                assertTrue("Real TTS utterance timed out", speakLatch.await(10, TimeUnit.SECONDS))
+                assertEquals("Real TTS utterance must complete via onDone, not error or stop", UtteranceOutcome.DONE, lastOutcome)
+            } else {
+                assertTrue(finalStatus == SpeechEngineStatus.NO_VOICES || finalStatus == SpeechEngineStatus.UNAVAILABLE)
             }
-            // Probe TextClassifier language detection on the emulator (never crashes).
             val detector = AndroidLanguageDetector(context)
             detector.probe()
             android.util.Log.i("ChatTtsTest", "Android TextClassifier language detection available=${detector.available.value}")
@@ -195,9 +206,52 @@ class ChatTextToSpeechInstrumentedTest {
         Thread.sleep(200)
         assertEquals(listOf("first message", "third message", "fifth message"), testSpeaker.spoken.toList())
 
+        // Preview while chat is speaking goes through the queue without dropping or wedging waiting chat.
+        send(ChatPlatform.TWITCH, "p1", "u10", "chat before preview")
+        send(ChatPlatform.KICK, "p2", "u11", "chat after preview")
+        waitUntil(5_000) { testSpeaker.spoken.size == 4 }
+        ChatSpeechController.previewVoice(context, "en", "en-test-voice", 0.5f, 0.7f)
+        testSpeaker.finishCurrent()
+        waitUntil(5_000) { testSpeaker.spoken.size == 5 }
+        assertTrue(testSpeaker.spoken[4].contains("This is your chat speaking"))
+        testSpeaker.finishCurrent()
+        waitUntil(5_000) { testSpeaker.spoken.size == 6 }
+        assertEquals("chat after preview", testSpeaker.spoken[5])
+        testSpeaker.finishCurrent()
+
+        // Forwarded reconnect history with higher IDs must not be spoken (ID 10 live -> spoken, ID 11 history -> skipped).
+        val forwardedLive = ChatPost(
+            platform = ChatPlatform.TWITCH,
+            messageId = "f10",
+            displayName = "FwdUser",
+            user = "FwdUser",
+            userId = "uf1",
+            userColor = null,
+            userBadges = emptyList(),
+            segments = makeChatPostTextSegments("forwarded live ten"),
+            isAction = false,
+            isSubscriber = true,
+            isModerator = false,
+            bits = null,
+            highlight = null,
+        )
+        val forwardedReconnectHistory = forwardedLive.copy(
+            messageId = "f11",
+            segments = makeChatPostTextSegments("forwarded history eleven"),
+        )
+        compose.runOnUiThread {
+            ChatController.appendForwarded(history = false, posts = listOf(10L to forwardedLive))
+            ChatController.appendForwarded(history = true, posts = listOf(11L to forwardedReconnectHistory))
+        }
+        waitUntil(5_000) { testSpeaker.spoken.size == 7 }
+        assertEquals("forwarded live ten", testSpeaker.spoken[6])
+        testSpeaker.finishCurrent()
+        Thread.sleep(200)
+        assertEquals(7, testSpeaker.spoken.size)
+
         // Turning TTS off stops cleanly and releases the engine.
         send(ChatPlatform.TWITCH, "m7", "u7", "seventh message before off")
-        waitUntil(5_000) { testSpeaker.spoken.size == 4 }
+        waitUntil(5_000) { testSpeaker.spoken.size == 8 }
         store.update { it.copy(chat = it.chat.copy(textToSpeechEnabled = false)) }
         waitUntil(5_000) { ChatSpeechController.engineStatus.value == SpeechEngineStatus.IDLE }
         assertFalse(ChatSpeechController.state.value.isSpeaking)

@@ -44,14 +44,17 @@ class YouTubeLiveChat(
     private val emoteSet: EmoteSet = EmoteSet(),
     private val client: OkHttpClient = ReconnectingWebSocket.SHARED_CLIENT,
     private val baseUrl: String = "https://www.youtube.com",
-    private val clockMillis: () -> Long = System::currentTimeMillis,
 ) {
     private var continuation = ""
     private var delayMillis = 2000
 
-    /** Epoch millis when this connection started, used to mark pre-connect replay items non-live. */
+    /**
+     * True after every [getInitialContinuation] (initial connect and each reconnect) until the
+     * first `get_live_chat` response is processed. Everything in that first response is pre-connect
+     * replay history (`live = false`) regardless of timestamps or device clock skew.
+     */
     @Volatile
-    private var connectedAtMillis: Long? = null
+    private var initialPollPending = false
 
     @Volatile
     private var thread: Thread? = null
@@ -64,8 +67,8 @@ class YouTubeLiveChat(
         val worker = Thread({
             while (!Thread.currentThread().isInterrupted) {
                 try {
-                    connectedAtMillis = clockMillis()
                     getInitialContinuation()
+                    initialPollPending = true
                     setConnected(true)
                     while (!Thread.currentThread().isInterrupted) {
                         handleGetLiveChat(post("$baseUrl/youtubei/v1/live_chat/get_live_chat?prettyPrint=false", makeGetLiveChatBody()))
@@ -125,10 +128,14 @@ class YouTubeLiveChat(
     }
 
     /** Handles one `get_live_chat` response (upstream `handleGetLiveChat`); public for tests. */
-    fun handleGetLiveChat(data: String) = handleGetLiveChat(data, connectedAtMillis)
+    fun handleGetLiveChat(data: String) {
+        val live = !initialPollPending
+        handleGetLiveChat(data, live)
+        initialPollPending = false
+    }
 
-    /** Test-accessible overload with an explicit [connectedAtMillis] cutoff for pre-connect items. */
-    fun handleGetLiveChat(data: String, connectedAtMillis: Long?) {
+    /** Handles one `get_live_chat` response with explicit [live] flag (false for initial replay). */
+    fun handleGetLiveChat(data: String, live: Boolean) {
         val root = try {
             Json.parseToJsonElement(data)
         } catch (e: Exception) {
@@ -138,27 +145,32 @@ class YouTubeLiveChat(
             ?: throw YouTubeChatException("No live chat continuation")
         var numberOfMessages = 0
         for (action in liveChat.array("actions").orEmpty()) {
+            // YouTube innertube moderation actions for deleting one message or purging an author.
+            action.obj("markChatItemAsDeletedAction").string("targetItemId")?.let(listener::onDeleteMessage)
+            action.obj("removeChatItemAction").string("targetItemId")?.let(listener::onDeleteMessage)
+            action.obj("markChatItemsByAuthorAsDeletedAction").string("externalChannelId")?.let(listener::onDeleteUser)
+            action.obj("removeChatItemByAuthorAction").string("externalChannelId")?.let(listener::onDeleteUser)
             val item = action.obj("addChatItemAction").obj("item") ?: continue
-            item.obj("liveChatTextMessageRenderer")?.let { numberOfMessages += handleChatDescription(it, null, null, connectedAtMillis) }
+            item.obj("liveChatTextMessageRenderer")?.let { numberOfMessages += handleChatDescription(it, null, null, live) }
             item.obj("liveChatPaidMessageRenderer")?.let {
-                numberOfMessages += handleChatDescription(it, purchaseText(it, "Super Chat"), superChat, connectedAtMillis)
+                numberOfMessages += handleChatDescription(it, purchaseText(it, "Super Chat"), superChat, live)
             }
             item.obj("liveChatPaidStickerRenderer")?.let {
-                numberOfMessages += handleChatDescription(it, purchaseText(it, "Super Sticker"), superSticker, connectedAtMillis)
+                numberOfMessages += handleChatDescription(it, purchaseText(it, "Super Sticker"), superSticker, live)
             }
             item.obj("liveChatMembershipItemRenderer")?.let {
-                numberOfMessages += handleChatDescription(it, null, member, connectedAtMillis)
+                numberOfMessages += handleChatDescription(it, null, member, live)
             }
             item.obj("liveChatSponsorshipsGiftPurchaseAnnouncementRenderer")?.let { renderer ->
-                val timestampUsec = renderer.string("timestampUsec")
+                val messageId = renderer.string("id")
                 renderer.obj("header").obj("liveChatSponsorshipsHeaderRenderer")?.let {
-                    numberOfMessages += handleGiftPurchase(it, timestampUsec, connectedAtMillis)
+                    numberOfMessages += handleGiftPurchase(it, messageId, live)
                 }
             }
             item.obj("liveChatSponsorshipsGiftRedemptionAnnouncementRenderer")?.let {
-                numberOfMessages += handleChatDescription(it, null, giftedMemberships, connectedAtMillis)
+                numberOfMessages += handleChatDescription(it, null, giftedMemberships, live)
             }
-            item.obj("giftMessageViewModel")?.let { numberOfMessages += handleGiftMessage(it) }
+            item.obj("giftMessageViewModel")?.let { numberOfMessages += handleGiftMessage(it, live) }
         }
         continuation = liveChat.array("continuations")?.firstOrNull().obj("invalidationContinuationData").string("continuation")
             ?: throw YouTubeChatException("Continuation missing")
@@ -203,16 +215,7 @@ class YouTubeLiveChat(
         return ("OWNER" in types) to ("MODERATOR" in types)
     }
 
-    private fun isLiveTimestamp(timestampUsec: String?, connectedAtMillis: Long?): Boolean {
-        if (connectedAtMillis == null || timestampUsec == null) {
-            return true
-        }
-        val messageMillis = timestampUsec.toLongOrNull()?.div(1000L) ?: return true
-        // Allow 2 s of clock skew between device and YouTube servers.
-        return messageMillis >= connectedAtMillis - 2_000L
-    }
-
-    private fun handleChatDescription(description: JsonObject, text: String?, highlight: ChatHighlight?, connectedAtMillis: Long?): Int {
+    private fun handleChatDescription(description: JsonObject, text: String?, highlight: ChatHighlight?, live: Boolean): Int {
         val id = intArrayOf(0)
         val segments = mutableListOf<ChatPostSegment>()
         text?.let { segments += emoteSet.createSegments(it, id) }
@@ -223,43 +226,55 @@ class YouTubeLiveChat(
         }
         val (isOwner, isModerator) = roles(description.array("authorBadges"))
         emit(
-            description.obj("authorName").string("simpleText") ?: return 0,
-            description.string("authorExternalChannelId"),
-            segments,
-            isOwner,
-            isModerator,
-            highlight,
-            live = isLiveTimestamp(description.string("timestampUsec"), connectedAtMillis),
+            messageId = description.string("id"),
+            user = description.obj("authorName").string("simpleText") ?: return 0,
+            userId = description.string("authorExternalChannelId"),
+            segments = segments,
+            isOwner = isOwner,
+            isModerator = isModerator,
+            highlight = highlight,
+            live = live,
         )
         return 1
     }
 
-    private fun handleGiftPurchase(header: JsonObject, timestampUsec: String?, connectedAtMillis: Long?): Int {
+    private fun handleGiftPurchase(header: JsonObject, messageId: String?, live: Boolean): Int {
         val segments = runsToSegments(header.obj("primaryText").array("runs"), intArrayOf(0), emojis = false)
         if (segments.isEmpty()) {
             return 0
         }
         val (isOwner, isModerator) = roles(header.array("authorBadges"))
         emit(
-            header.obj("authorName").string("simpleText") ?: return 0,
-            header.string("authorExternalChannelId"),
-            segments,
-            isOwner,
-            isModerator,
-            giftedMemberships,
-            live = isLiveTimestamp(timestampUsec, connectedAtMillis),
+            messageId = messageId ?: header.string("id"),
+            user = header.obj("authorName").string("simpleText") ?: return 0,
+            userId = header.string("authorExternalChannelId"),
+            segments = segments,
+            isOwner = isOwner,
+            isModerator = isModerator,
+            highlight = giftedMemberships,
+            live = live,
         )
         return 1
     }
 
-    private fun handleGiftMessage(model: JsonObject): Int {
+    private fun handleGiftMessage(model: JsonObject, live: Boolean): Int {
         val user = model.obj("authorName").string("content") ?: return 0
         val text = model.obj("text").string("content") ?: return 0
-        emit(user, null, emoteSet.createSegments(text, intArrayOf(0)), false, false, jewels, live = true)
+        emit(
+            messageId = model.string("id"),
+            user = user,
+            userId = null,
+            segments = emoteSet.createSegments(text, intArrayOf(0)),
+            isOwner = false,
+            isModerator = false,
+            highlight = jewels,
+            live = live,
+        )
         return 1
     }
 
     private fun emit(
+        messageId: String?,
         user: String,
         userId: String?,
         segments: List<ChatPostSegment>,
@@ -271,7 +286,7 @@ class YouTubeLiveChat(
         listener.onPost(
             ChatPost(
                 platform = ChatPlatform.YOUTUBE,
-                messageId = null,
+                messageId = messageId,
                 displayName = user,
                 user = user,
                 userId = userId,

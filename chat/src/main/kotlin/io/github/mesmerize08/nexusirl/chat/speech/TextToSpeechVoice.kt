@@ -138,7 +138,8 @@ object TextToSpeechVoiceResolver {
     /**
      * Upstream `TextToSpeechVoice.find(voices:language:)`, adapted for Android's on-device voices.
      * Paid external voices (`ttsMonster`, `elevenLabs`) and unknown iOS voice identifiers are kept
-     * in settings for round trips, and fall back here to an installed on-device voice for [language].
+     * in settings for round trips, and fall back here to an installed offline voice for [language].
+     * Network-required voices are only used when explicitly selected by the user.
      */
     fun find(voices: Map<String, SettingsVoice>, availableVoices: List<DeviceSpeechVoice>, language: String): ResolvedSpeechVoice? {
         val code = normalizeLanguageCode(language)
@@ -156,9 +157,7 @@ object TextToSpeechVoiceResolver {
             }
         }
         val fallback = availableVoices
-            .filter { normalizeLanguageCode(it.languageCode) == code }
-            .sortedBy { it.isNetworkRequired }
-            .firstOrNull()
+            .firstOrNull { normalizeLanguageCode(it.languageCode) == code && !it.isNetworkRequired }
         return fallback?.let { ResolvedSpeechVoice(it.id, code) }
     }
 

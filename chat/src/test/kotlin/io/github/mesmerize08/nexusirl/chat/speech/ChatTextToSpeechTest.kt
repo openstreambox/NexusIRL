@@ -8,6 +8,7 @@ import io.github.mesmerize08.nexusirl.chat.ChatPost
 import io.github.mesmerize08.nexusirl.chat.ChatPostSegment
 import io.github.mesmerize08.nexusirl.chat.makeChatPostTextSegments
 import io.github.mesmerize08.nexusirl.settings.SettingsChat
+import io.github.mesmerize08.nexusirl.settings.SettingsChatFilter
 import io.github.mesmerize08.nexusirl.settings.SettingsVoice
 import io.github.mesmerize08.nexusirl.settings.SettingsVoiceApple
 import io.github.mesmerize08.nexusirl.settings.SettingsVoiceElevenLabs
@@ -27,11 +28,19 @@ class ChatTextToSpeechTest {
         val volume: Float,
     )
 
-    private class FakeSpeaker(var voices: List<DeviceSpeechVoice> = DEFAULT_VOICES) : SpeechSpeaker {
+    private class FakeSpeaker(
+        var voices: List<DeviceSpeechVoice> = DEFAULT_VOICES,
+        var ready: Boolean = true,
+        var bluetoothConfirmed: Boolean = true,
+    ) : SpeechSpeaker {
         val spoken = mutableListOf<SpokenUtterance>()
         var stopCount = 0
         var idleCount = 0
         private var currentFinish: (() -> Unit)? = null
+
+        override fun isReady(): Boolean = ready
+
+        override fun isOutputBluetoothConfirmed(): Boolean = bluetoothConfirmed
 
         override fun availableVoices(): List<DeviceSpeechVoice> = voices
 
@@ -450,6 +459,167 @@ class ChatTextToSpeechTest {
         assertEquals(
             "English (United States)",
             TextToSpeechVoiceResolver.formatVoiceDisplayName("en-US-language", us, isNetworkRequired = false),
+        )
+    }
+
+    @Test
+    fun automaticVoiceSelectionOnlyPicksOfflineVoicesUnlessExplicitlyChosen() {
+        val onlyNetwork = listOf(
+            DeviceSpeechVoice("en-net", "en-US", "en", "English (network)", isNetworkRequired = true),
+        )
+        // Automatic choice must not pick a network voice.
+        assertEquals(null, TextToSpeechVoiceResolver.find(emptyMap(), onlyNetwork, "en"))
+        // Imported paid voice fallback also must not auto-pick a network voice.
+        val imported = mapOf(
+            "en" to SettingsVoice(type = SettingsVoiceType.TTS_MONSTER, ttsMonster = SettingsVoiceTtsMonster("Axel", "abc")),
+        )
+        assertEquals(null, TextToSpeechVoiceResolver.find(imported, onlyNetwork, "en"))
+        // Explicit user selection of a network voice is honored.
+        assertEquals(
+            "en-net",
+            TextToSpeechVoiceResolver.find(
+                mapOf("en" to SettingsVoice(apple = SettingsVoiceApple("en-net"))),
+                onlyNetwork,
+                "en",
+            )?.voiceId,
+        )
+    }
+
+    @Test
+    fun messagesWaitUntilVoicesAreLoadedBeforeDequeueing() {
+        val speaker = FakeSpeaker(voices = emptyList(), ready = false)
+        val scheduler = FakeScheduler()
+        val tts = ChatTextToSpeech(speaker, scheduler, clockNanos = { scheduler.nowNanos }, defaultSystemLanguage = { "en" })
+        tts.setSayUsername(false)
+
+        tts.say("m1", "A", "u1", "waiting first", isRedemption = false)
+        tts.say("m2", "B", "u2", "waiting second", isRedemption = false)
+        assertTrue(speaker.spoken.isEmpty())
+
+        // Engine finishes initializing with voices: both queued messages must speak in order.
+        speaker.voices = DEFAULT_VOICES
+        speaker.ready = true
+        tts.onEngineReady()
+        assertEquals(listOf("waiting first"), speaker.spoken.map { it.text })
+        speaker.finishCurrent()
+        scheduler.advanceMillis(1_000)
+        assertEquals(listOf("waiting first", "waiting second"), speaker.spoken.map { it.text })
+    }
+
+    @Test
+    fun pauseHoldsEvenWhenNextMessageArrivesRightAfterPreviousEnded() {
+        val speaker = FakeSpeaker()
+        val scheduler = FakeScheduler()
+        val tts = ChatTextToSpeech(speaker, scheduler, clockNanos = { scheduler.nowNanos }, defaultSystemLanguage = { "en" })
+        tts.setSayUsername(false)
+        tts.setPauseBetweenMessages(1.0)
+
+        tts.say("m1", "A", "u1", "first", isRedemption = false)
+        assertEquals(listOf("first"), speaker.spoken.map { it.text })
+        val idleBefore = speaker.idleCount
+        // Finish m1 while queue is empty: focus is released immediately and pause starts.
+        speaker.finishCurrent()
+        assertTrue(speaker.idleCount > idleBefore, "Focus/onIdle must fire after every utterance")
+
+        // m2 arrives 200 ms later: must wait the remaining 800 ms of the 1.0 s pause.
+        scheduler.advanceMillis(200)
+        tts.say("m2", "B", "u2", "second", isRedemption = false)
+        assertEquals(listOf("first"), speaker.spoken.map { it.text })
+
+        scheduler.advanceMillis(799)
+        assertEquals(listOf("first"), speaker.spoken.map { it.text })
+
+        scheduler.advanceMillis(1)
+        assertEquals(listOf("first", "second"), speaker.spoken.map { it.text })
+    }
+
+    @Test
+    fun voicePreviewRunsThroughQueueWithoutDroppingOrBlockingChat() {
+        val speaker = FakeSpeaker()
+        val scheduler = FakeScheduler()
+        val tts = ChatTextToSpeech(speaker, scheduler, clockNanos = { scheduler.nowNanos }, defaultSystemLanguage = { "en" })
+        tts.setSayUsername(false)
+        tts.setPauseBetweenMessages(0.5)
+
+        tts.say("m1", "A", "u1", "chat one", isRedemption = false)
+        tts.say("m2", "B", "u2", "chat two", isRedemption = false)
+        // Preview triggered while m1 is actively speaking: must NOT cancel m1 or wedge the queue.
+        tts.sayVoicePreview("de", "de-de-local", 0.5f, 0.8f, "Hier sprechen Ihre Zuschauer!")
+        assertEquals(0, speaker.stopCount)
+        assertEquals(listOf("chat one"), speaker.spoken.map { it.text })
+
+        // m1 completes -> preview speaks next with requested German voice -> m2 resumes afterwards.
+        speaker.finishCurrent()
+        scheduler.advanceMillis(500)
+        assertEquals(listOf("chat one", "Hier sprechen Ihre Zuschauer!"), speaker.spoken.map { it.text })
+        assertEquals("de-de-local", speaker.spoken[1].voiceId)
+        assertEquals(0.5f, speaker.spoken[1].rate)
+        assertEquals(0.8f, speaker.spoken[1].volume)
+
+        speaker.finishCurrent()
+        scheduler.advanceMillis(500)
+        assertEquals(listOf("chat one", "Hier sprechen Ihre Zuschauer!", "chat two"), speaker.spoken.map { it.text })
+    }
+
+    @Test
+    fun bluetoothRouteRecheckedRightBeforeSpeakingQueuedMessage() {
+        val speaker = FakeSpeaker(bluetoothConfirmed = true)
+        val scheduler = FakeScheduler()
+        val tts = ChatTextToSpeech(speaker, scheduler, clockNanos = { scheduler.nowNanos }, defaultSystemLanguage = { "en" })
+        tts.setSayUsername(false)
+        tts.setBluetoothSpeakerOnly(true)
+        tts.setPauseBetweenMessages(0.5)
+
+        tts.say("m1", "A", "u1", "while on bt", isRedemption = false)
+        tts.say("m2", "B", "u2", "must not leak to speaker", isRedemption = false)
+        assertEquals(listOf("while on bt"), speaker.spoken.map { it.text })
+
+        // Route switches to phone speaker while BT remains connected (no disconnect callback).
+        speaker.bluetoothConfirmed = false
+        speaker.finishCurrent()
+        scheduler.advanceMillis(1_000)
+        assertEquals(listOf("while on bt"), speaker.spoken.map { it.text })
+    }
+
+    @Test
+    fun moblinChatFiltersAndChatEnabledGateSpeechInFirstMatchOrder() {
+        // chat.enabled = false blocks even live messages (e.g. forwarded chat).
+        val disabledChat = SettingsChat(enabled = false, textToSpeechEnabled = true)
+        assertFalse(SpeechPolicy.isEnabledForMessage(disabledChat, post(), isBluetoothAudioOutput = true))
+
+        // Upstream SettingsSuite filter vectors + first-match order.
+        val allowVip = SettingsChatFilter(enabled = true, user = "Erik", textToSpeech = true)
+        val blockErik = SettingsChatFilter(enabled = true, user = "erik", textToSpeech = false)
+        val blockPrefix = SettingsChatFilter(enabled = true, user = "", messageStartWords = listOf("hell", "h"), textToSpeech = false)
+        val disabledBlock = SettingsChatFilter(enabled = false, user = "Alice", textToSpeech = false)
+
+        // First match wins: allowVip precedes blockErik -> spoken.
+        val allowFirst = SettingsChat(textToSpeechEnabled = true, filters = listOf(allowVip, blockErik))
+        assertTrue(SpeechPolicy.isEnabledForMessage(allowFirst, post(user = "ERIK"), isBluetoothAudioOutput = true))
+
+        // Reversed order: blockErik precedes allowVip -> blocked.
+        val blockFirst = SettingsChat(textToSpeechEnabled = true, filters = listOf(blockErik, allowVip))
+        assertFalse(SpeechPolicy.isEnabledForMessage(blockFirst, post(user = "Erik"), isBluetoothAudioOutput = true))
+
+        // Disabled filter is ignored.
+        val withDisabled = SettingsChat(textToSpeechEnabled = true, filters = listOf(disabledBlock))
+        assertTrue(SpeechPolicy.isEnabledForMessage(withDisabled, post(user = "Alice"), isBluetoothAudioOutput = true))
+
+        // Multi-word prefix filter: exact match on earlier words, prefix match on last word.
+        val withPrefix = SettingsChat(textToSpeechEnabled = true, filters = listOf(blockPrefix))
+        assertFalse(
+            SpeechPolicy.isEnabledForMessage(
+                withPrefix,
+                post(segments = makeChatPostTextSegments("hell hi ho")),
+                isBluetoothAudioOutput = true,
+            ),
+        )
+        assertTrue(
+            SpeechPolicy.isEnabledForMessage(
+                withPrefix,
+                post(segments = makeChatPostTextSegments("hello hi ho")),
+                isBluetoothAudioOutput = true,
+            ),
         )
     }
 

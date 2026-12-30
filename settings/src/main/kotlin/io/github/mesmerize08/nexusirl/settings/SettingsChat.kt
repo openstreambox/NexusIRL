@@ -11,6 +11,7 @@ import io.github.mesmerize08.nexusirl.core.codable.SwiftPreserving
 import io.github.mesmerize08.nexusirl.core.codable.SwiftPreservingSerializer
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.KeepGeneratedSerializer
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 import kotlinx.serialization.json.JsonObject
@@ -36,6 +37,8 @@ data class SettingsChat(
     val maximumAge: Int = 30,
     val maximumAgeEnabled: Boolean = false,
     val enabled: Boolean = true,
+    @SerialName("usernamesToIgnore")
+    val filters: List<SettingsChatFilter> = emptyList(),
     val mirrored: Boolean = false,
     val badges: Boolean = true,
     val botEnabled: Boolean = false,

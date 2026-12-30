@@ -3,6 +3,7 @@
 
 package io.github.mesmerize08.nexusirl.settings
 
+import io.github.mesmerize08.nexusirl.core.codable.SUuid
 import io.github.mesmerize08.nexusirl.core.codable.SwiftPreserving
 import io.github.mesmerize08.nexusirl.core.codable.SwiftPreservingSerializer
 import io.github.mesmerize08.nexusirl.core.codable.SwiftRawValueEnum
@@ -10,6 +11,7 @@ import io.github.mesmerize08.nexusirl.core.codable.SwiftRawValueEnumSerializer
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.KeepGeneratedSerializer
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 import kotlinx.serialization.descriptors.SerialDescriptor
@@ -18,6 +20,33 @@ import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import java.util.UUID
+
+/**
+ * Upstream `SettingsChatFilter` (`usernamesToIgnore` in `SettingsChat.swift` @6c649424f).
+ * Used on Android for chat text-to-speech filtering while preserving all fields and unknown keys
+ * across iOS settings round trips.
+ */
+@KeepGeneratedSerializer
+@Serializable(with = SettingsChatFilter.Serializer::class)
+data class SettingsChatFilter(
+    val id: SUuid = UUID.randomUUID(),
+    val enabled: Boolean = true,
+    @SerialName("value")
+    val user: String = "",
+    @SerialName("messageWords")
+    val messageStartWords: List<String> = emptyList(),
+    @SerialName("showOnScreen")
+    val showInChat: Boolean = true,
+    val showInActivityFeed: Boolean = false,
+    val textToSpeech: Boolean = true,
+    val chatBot: Boolean = true,
+    val poll: Boolean = true,
+    val print: Boolean = true,
+    @Transient override var extra: JsonObject = JsonObject(emptyMap()),
+) : SwiftPreserving {
+    object Serializer : SwiftPreservingSerializer<SettingsChatFilter>(generatedSerializer())
+}
 
 /** Upstream `SettingsVoiceType`. Unknown values fall back to [APPLE], as upstream. */
 @Serializable(with = SettingsVoiceType.Serializer::class)

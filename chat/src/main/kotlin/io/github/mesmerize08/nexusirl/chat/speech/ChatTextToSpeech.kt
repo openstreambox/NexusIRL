@@ -4,7 +4,9 @@
 package io.github.mesmerize08.nexusirl.chat.speech
 
 import io.github.mesmerize08.nexusirl.chat.ChatPost
+import io.github.mesmerize08.nexusirl.chat.ChatPostSegment
 import io.github.mesmerize08.nexusirl.settings.SettingsChat
+import io.github.mesmerize08.nexusirl.settings.SettingsChatFilter
 import io.github.mesmerize08.nexusirl.settings.SettingsVoice
 import java.util.Locale
 
@@ -18,6 +20,12 @@ fun interface LanguageDetector {
 
 /** Platform speech synthesizer (Android `TextToSpeech` in `:app`, fake in JVM tests). */
 interface SpeechSpeaker {
+    /** False while the platform speech engine is still initializing asynchronously. */
+    fun isReady(): Boolean = true
+
+    /** Whether Android's active playback route for speech is confirmed to be Bluetooth. */
+    fun isOutputBluetoothConfirmed(): Boolean = true
+
     fun availableVoices(): List<DeviceSpeechVoice>
 
     /**
@@ -56,9 +64,52 @@ object SpeechPolicy {
     fun isOutputAllowed(chat: SettingsChat, isBluetoothAudioOutput: Boolean): Boolean =
         !chat.textToSpeechBluetoothSpeakerOnly || isBluetoothAudioOutput
 
-    /** Upstream `isTextToSpeechEnabledForMessage(post:)`. */
+    /**
+     * Upstream `SettingsChatFilter.isMatching(user:segments:)` (`SettingsChat.swift` @6c649424f).
+     * Word segments in NexusIRL carry a trailing space, so text segments are trimmed before
+     * comparing against [SettingsChatFilter.messageStartWords].
+     */
+    fun matchesChatFilter(filter: SettingsChatFilter, user: String?, segments: List<ChatPostSegment>): Boolean {
+        if (!filter.enabled) {
+            return false
+        }
+        if (filter.user.isNotEmpty() && (user == null || !user.equals(filter.user, ignoreCase = true))) {
+            return false
+        }
+        val iterator = segments.iterator()
+        for ((index, word) in filter.messageStartWords.withIndex()) {
+            val text = nextNonEmptyText(iterator) ?: return false
+            if (index == filter.messageStartWords.lastIndex) {
+                if (!text.startsWith(word)) {
+                    return false
+                }
+            } else if (text != word) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /** Upstream `ModelChat.evaluateFilters`: first matching filter in list order wins. */
+    fun evaluateChatFilter(filters: List<SettingsChatFilter>, user: String?, segments: List<ChatPostSegment>): SettingsChatFilter? =
+        filters.firstOrNull { matchesChatFilter(it, user, segments) }
+
+    private fun nextNonEmptyText(iterator: Iterator<ChatPostSegment>): String? {
+        while (iterator.hasNext()) {
+            val text = iterator.next().text?.trim()
+            if (!text.isNullOrEmpty()) {
+                return text
+            }
+        }
+        return null
+    }
+
+    /** Upstream `isTextToSpeechEnabledForMessage(post:)`, plus `chat.enabled` and `usernamesToIgnore`. */
     fun isEnabledForMessage(chat: SettingsChat, post: ChatPost, isBluetoothAudioOutput: Boolean): Boolean {
-        if (!chat.textToSpeechEnabled || !post.live) {
+        if (!chat.enabled || !chat.textToSpeechEnabled || !post.live) {
+            return false
+        }
+        if (evaluateChatFilter(chat.filters, post.user, post.segments)?.textToSpeech == false) {
             return false
         }
         if (!chat.textToSpeechSharedChat && post.isFromOtherChannel) {
@@ -156,6 +207,11 @@ class ChatTextToSpeech(
         val isRedemption: Boolean,
         val isPreview: Boolean,
         val enqueuedAtNanos: Long,
+        val plainTextPreview: Boolean = false,
+        val previewLanguageCode: String? = null,
+        val previewVoiceId: String? = null,
+        val previewRate: Float? = null,
+        val previewVolume: Float? = null,
     )
 
     private data class RecentMessage(val normalizedText: String, val timestampNanos: Long)
@@ -175,6 +231,7 @@ class ChatTextToSpeech(
     private var filterEnabled: Boolean = true
     private var filterMentionsEnabled: Boolean = true
     private var filterMentionsOnlyAtStart: Boolean = false
+    private var bluetoothSpeakerOnly: Boolean = false
     private var streamerMentions: List<String> = emptyList()
     private var running: Boolean = true
     private var paused: Boolean = false
@@ -196,6 +253,7 @@ class ChatTextToSpeech(
             filterEnabled = chat.textToSpeechFilter
             filterMentionsEnabled = chat.textToSpeechFilterMentions
             filterMentionsOnlyAtStart = chat.textToSpeechFilterMentionsOnlyAtStart
+            bluetoothSpeakerOnly = chat.textToSpeechBluetoothSpeakerOnly
             this.streamerMentions = streamerMentions.map { it.lowercase(Locale.ROOT) }
         }
     }
@@ -278,6 +336,41 @@ class ChatTextToSpeech(
         }
     }
 
+    /**
+     * Queues a voice-picker test sample through the prioritized queue so active chat finishes
+     * cleanly and waiting chat resumes afterwards without losing messages or wedging playback.
+     */
+    fun sayVoicePreview(languageCode: String, voiceId: String?, rate: Float, volume: Float, text: String) {
+        val cleaned = SpeechPolicy.cleanText(text)
+        if (cleaned.isEmpty()) {
+            return
+        }
+        scheduler.execute {
+            if (!running) {
+                return@execute
+            }
+            enqueueBounded(
+                prioritizedMessageQueue,
+                QueuedMessage(
+                    messageId = null,
+                    userId = null,
+                    user = "",
+                    message = cleaned,
+                    isRedemption = false,
+                    isPreview = true,
+                    enqueuedAtNanos = clockNanos(),
+                    plainTextPreview = true,
+                    previewLanguageCode = languageCode,
+                    previewVoiceId = voiceId,
+                    previewRate = rate,
+                    previewVolume = volume,
+                ),
+            )
+            publishState()
+            trySayNextMessage()
+        }
+    }
+
     fun deleteMessage(messageId: String) {
         scheduler.execute {
             messageQueue.removeAll { it.messageId == messageId }
@@ -325,6 +418,8 @@ class ChatTextToSpeech(
     fun setDetectLanguagePerMessage(value: Boolean) = scheduler.execute { this.detectLanguagePerMessage = value }
 
     fun setPauseBetweenMessages(value: Double) = scheduler.execute { this.pauseBetweenMessages = value }
+
+    fun setBluetoothSpeakerOnly(value: Boolean) = scheduler.execute { this.bluetoothSpeakerOnly = value }
 
     fun reset(running: Boolean) {
         scheduler.execute {
@@ -386,7 +481,7 @@ class ChatTextToSpeech(
         isSpeaking = false
         currentlyPlayingMessage = null
         publishState()
-        if (hasQueuedMessages() && !paused) {
+        if (running) {
             sayNextMessageAfterPause(SKIP_PAUSE_SECONDS)
         } else {
             speaker.onIdle()
@@ -498,6 +593,19 @@ class ChatTextToSpeech(
     }
 
     private fun resolveVoice(message: QueuedMessage, nowNanos: Long): Pair<ResolvedSpeechVoice, String>? {
+        if (message.plainTextPreview) {
+            val lang = TextToSpeechVoiceResolver.normalizeLanguageCode(
+                message.previewLanguageCode ?: defaultLanguage ?: defaultSystemLanguage(),
+            )
+            val availableVoices = speaker.availableVoices()
+            val explicit = message.previewVoiceId?.takeIf { it.isNotEmpty() }
+            val resolved = if (explicit != null && availableVoices.any { it.id == explicit }) {
+                ResolvedSpeechVoice(explicit, lang)
+            } else {
+                TextToSpeechVoiceResolver.find(emptyMap(), availableVoices, lang)
+            } ?: return null
+            return resolved to ""
+        }
         val detection = if (detectLanguagePerMessage || filterEnabled) {
             languageDetector.detect(message.message)
         } else {
@@ -521,7 +629,7 @@ class ChatTextToSpeech(
     }
 
     private fun trySayNextMessage() {
-        if (!running || paused || isSpeaking || isPausingBetweenMessages) {
+        if (!running || isSpeaking || isPausingBetweenMessages || !speaker.isReady()) {
             return
         }
         val now = clockNanos()
@@ -532,8 +640,17 @@ class ChatTextToSpeech(
             return
         }
         val (message, voice, says) = next
+        if (!message.isPreview && bluetoothSpeakerOnly && !speaker.isOutputBluetoothConfirmed()) {
+            // Active audio route is not confirmed Bluetooth: drop waiting chat without speaking.
+            messageQueue.removeAll { !it.isPreview }
+            prioritizedMessageQueue.removeAll { !it.isPreview }
+            publishState()
+            speaker.onIdle()
+            return
+        }
         currentlyPlayingMessage = message
         val text = when {
+            message.plainTextPreview -> message.message
             message.isRedemption -> "${message.user} ${message.message}"
             (sayUsername && shouldSayUser(message.user, now)) || message.isPreview -> {
                 if (says.isNotEmpty()) "${message.user} $says: ${message.message}" else "${message.user}: ${message.message}"
@@ -542,18 +659,18 @@ class ChatTextToSpeech(
         }
         if (!message.isPreview) {
             recordSpokenText(message.message, now)
+            latestUserThatSaidSomething = message.user
+            sayLatestUserAgainNanos = now + SAY_USER_AGAIN_NANOS
         }
         isSpeaking = true
         val generation = ++utteranceGeneration
-        latestUserThatSaidSomething = message.user
-        sayLatestUserAgainNanos = now + SAY_USER_AGAIN_NANOS
         publishState()
         speaker.speak(
             text = text,
             voiceId = voice.voiceId,
             languageCode = voice.languageCode,
-            rate = rate,
-            volume = volume,
+            rate = message.previewRate ?: rate,
+            volume = message.previewVolume ?: volume,
             onFinished = { sayFinished(generation) },
         )
     }
@@ -561,7 +678,15 @@ class ChatTextToSpeech(
     private fun findNextMessageToSay(nowNanos: Long): Triple<QueuedMessage, ResolvedSpeechVoice, String>? {
         val maxAgeNanos = maxMessageAgeMillis * 1_000_000L
         while (true) {
-            val message = prioritizedMessageQueue.removeFirstOrNull() ?: messageQueue.removeFirstOrNull() ?: return null
+            val message = if (paused) {
+                if (prioritizedMessageQueue.firstOrNull()?.isPreview == true) {
+                    prioritizedMessageQueue.removeFirst()
+                } else {
+                    return null
+                }
+            } else {
+                prioritizedMessageQueue.removeFirstOrNull() ?: messageQueue.removeFirstOrNull() ?: return null
+            }
             if (!message.isPreview && maxAgeNanos > 0L && (nowNanos - message.enqueuedAtNanos) > maxAgeNanos) {
                 continue
             }
@@ -584,11 +709,11 @@ class ChatTextToSpeech(
             }
             isSpeaking = false
             currentlyPlayingMessage = null
+            // Always release transient audio focus between utterances.
+            speaker.onIdle()
             publishState()
-            if (hasQueuedMessages() && !paused && running) {
+            if (running) {
                 sayNextMessageAfterPause(pauseBetweenMessages)
-            } else {
-                speaker.onIdle()
             }
         }
     }
@@ -596,8 +721,9 @@ class ChatTextToSpeech(
     private fun sayNextMessageAfterPause(pauseSeconds: Double) {
         stopPauseBetweenMessages()
         val delayMillis = (pauseSeconds * 1000.0).toLong().coerceAtLeast(0L)
-        if (delayMillis >= RELEASE_FOCUS_PAUSE_THRESHOLD_MILLIS) {
-            speaker.onIdle()
+        if (delayMillis == 0L) {
+            trySayNextMessage()
+            return
         }
         isPausingBetweenMessages = true
         pauseTimer = scheduler.schedule(delayMillis) {
@@ -623,7 +749,6 @@ class ChatTextToSpeech(
         const val DEFAULT_DUPLICATE_WINDOW_MILLIS = 15_000L
         private const val SKIP_PAUSE_SECONDS = 0.5
         private const val SAY_USER_AGAIN_NANOS = 30_000_000_000L
-        private const val RELEASE_FOCUS_PAUSE_THRESHOLD_MILLIS = 1_500L
         private const val MAX_RECENT_MESSAGES = 16
 
         private val WWW_LINK = Regex("""(?i)(?:^|\s)www\.\S+""")

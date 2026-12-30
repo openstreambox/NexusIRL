@@ -211,29 +211,130 @@ class YouTubeLiveChatTest {
     }
 
     @Test
-    fun preConnectMessagesAreMarkedNotLive() {
-        val connectedAtMillis = 1_700_000_100_000L
-        val oldTimestampUsec = (connectedAtMillis - 10_000L) * 1_000L
-        val freshTimestampUsec = (connectedAtMillis + 5_000L) * 1_000L
-        val data = getLiveChat(
+    fun firstPollAfterConnectAndReconnectIsHistoryRegardlessOfTimestamps() {
+        val server = MockWebServer()
+        // Timestamps hours in the future and hours in the past, plus undated and gift items:
+        // phone clock skew cannot affect whether the first response is marked non-live.
+        val futureUsec = (System.currentTimeMillis() + 5L * 3_600_000L) * 1_000L
+        val pastUsec = (System.currentTimeMillis() - 5L * 3_600_000L) * 1_000L
+        val initialBatch = getLiveChat(
             listOf(
                 action(
-                    """"liveChatTextMessageRenderer": {"authorName": {"simpleText": "Old"}, "timestampUsec": "$oldTimestampUsec", "message": {"runs": [{"text": "before connect"}]}}""",
+                    """"liveChatTextMessageRenderer": {"id": "yt-old-1", "authorName": {"simpleText": "FutureClock"}, "timestampUsec": "$futureUsec", "message": {"runs": [{"text": "initial future"}]}}""",
                 ),
                 action(
-                    """"liveChatTextMessageRenderer": {"authorName": {"simpleText": "New"}, "timestampUsec": "$freshTimestampUsec", "message": {"runs": [{"text": "after connect"}]}}""",
+                    """"liveChatTextMessageRenderer": {"id": "yt-old-2", "authorName": {"simpleText": "PastClock"}, "timestampUsec": "$pastUsec", "message": {"runs": [{"text": "initial past"}]}}""",
+                ),
+                action(
+                    """"liveChatTextMessageRenderer": {"id": "yt-old-3", "authorName": {"simpleText": "Undated"}, "message": {"runs": [{"text": "initial undated"}]}}""",
+                ),
+                action(
+                    """"giftMessageViewModel": {"id": "yt-gift-1", "authorName": {"content": "Jeweler"}, "text": {"content": "sent 50 Jewels"}}""",
                 ),
             ),
+            continuation = "c2",
         )
+        val liveBatch = getLiveChat(
+            listOf(
+                action(
+                    """"liveChatTextMessageRenderer": {"id": "yt-live-1", "authorName": {"simpleText": "LivePast"}, "timestampUsec": "$pastUsec", "message": {"runs": [{"text": "live after connect"}]}}""",
+                ),
+                action(
+                    """"giftMessageViewModel": {"id": "yt-gift-2", "authorName": {"content": "Jeweler2"}, "text": {"content": "sent 100 Jewels"}}""",
+                ),
+            ),
+            continuation = "c3",
+        )
+        val reconnectReplayBatch = getLiveChat(
+            listOf(
+                action(
+                    """"liveChatTextMessageRenderer": {"id": "yt-re-1", "authorName": {"simpleText": "ReReplay"}, "timestampUsec": "$futureUsec", "message": {"runs": [{"text": "reconnect replay"}]}}""",
+                ),
+            ),
+            continuation = "c4",
+        )
+        val reconnectLiveBatch = getLiveChat(
+            listOf(
+                action(
+                    """"liveChatTextMessageRenderer": {"id": "yt-re-2", "authorName": {"simpleText": "ReLive"}, "message": {"runs": [{"text": "reconnect live"}]}}""",
+                ),
+            ),
+            continuation = "c5",
+        )
+        val popoutHtml = """<html>"continuation":"c1"</html>"""
+        server.enqueue(MockResponse().setBody(popoutHtml))
+        server.enqueue(MockResponse().setBody(initialBatch))
+        server.enqueue(MockResponse().setBody(liveBatch))
+        // Force a reconnect by returning an error on the third poll.
+        server.enqueue(MockResponse().setResponseCode(500))
+        server.enqueue(MockResponse().setBody(popoutHtml))
+        server.enqueue(MockResponse().setBody(reconnectReplayBatch))
+        server.enqueue(MockResponse().setBody(reconnectLiveBatch))
+        server.start()
+        val posts = java.util.concurrent.CopyOnWriteArrayList<ChatPost>()
+        val done = java.util.concurrent.CountDownLatch(8)
+        val chat = YouTubeLiveChat(
+            "video",
+            object : ChatListener {
+                override fun onPost(post: ChatPost) {
+                    posts += post
+                    done.countDown()
+                }
+            },
+            baseUrl = server.loopbackUrl("").toString().removeSuffix("/"),
+        )
+        try {
+            chat.start()
+            assertTrue(done.await(15, java.util.concurrent.TimeUnit.SECONDS), "Timed out waiting for YouTube posts, got ${posts.size}")
+            // First 4 posts (initial batch, including future/past/undated/gift) are history (live = false).
+            assertEquals(listOf(false, false, false, false), posts.subList(0, 4).map { it.live })
+            assertEquals(listOf("yt-old-1", "yt-old-2", "yt-old-3", "yt-gift-1"), posts.subList(0, 4).map { it.messageId })
+            // Next 2 posts (second poll) are live (live = true).
+            assertEquals(listOf(true, true), posts.subList(4, 6).map { it.live })
+            // After reconnect: first poll is history (live = false), second poll is live (live = true).
+            assertEquals(listOf(false, true), posts.subList(6, 8).map { it.live })
+        } finally {
+            chat.stop()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun moderationActionsDispatchDeleteMessageAndDeleteUser() {
+        val deletedMessages = mutableListOf<String>()
+        val deletedUsers = mutableListOf<String>()
         val posts = mutableListOf<ChatPost>()
-        YouTubeLiveChat(
+        val chat = YouTubeLiveChat(
             "video",
             object : ChatListener {
                 override fun onPost(post: ChatPost) {
                     posts += post
                 }
+
+                override fun onDeleteMessage(messageId: String) {
+                    deletedMessages += messageId
+                }
+
+                override fun onDeleteUser(userId: String) {
+                    deletedUsers += userId
+                }
             },
-        ).handleGetLiveChat(data, connectedAtMillis)
-        assertEquals(listOf(false, true), posts.map { it.live })
+        )
+        chat.handleGetLiveChat(
+            getLiveChat(
+                listOf(
+                    action(
+                        """"liveChatTextMessageRenderer": {"id": "msg-1", "authorName": {"simpleText": "A"}, "authorExternalChannelId": "UC-A", "message": {"runs": [{"text": "hello"}]}}""",
+                    ),
+                    """{"markChatItemAsDeletedAction": {"targetItemId": "msg-1"}}""",
+                    """{"removeChatItemAction": {"targetItemId": "msg-2"}}""",
+                    """{"markChatItemsByAuthorAsDeletedAction": {"externalChannelId": "UC-A"}}""",
+                    """{"removeChatItemByAuthorAction": {"externalChannelId": "UC-B"}}""",
+                ),
+            ),
+        )
+        assertEquals(listOf("msg-1"), posts.map { it.messageId })
+        assertEquals(listOf("msg-1", "msg-2"), deletedMessages)
+        assertEquals(listOf("UC-A", "UC-B"), deletedUsers)
     }
 }

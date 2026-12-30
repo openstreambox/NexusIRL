@@ -445,13 +445,14 @@ object ChatController {
      * main thread.
      */
     fun appendForwarded(history: Boolean, posts: List<Pair<Long, ChatPost>>) {
-        val live = !history || latestForwardedId != -1L
+        val botLive = !history || latestForwardedId != -1L
+        val speechLive = !history
         for ((id, post) in posts) {
             if (id > latestForwardedId) {
                 mutablePosts.value = (listOf(post) + mutablePosts.value).take(MAXIMUM_NUMBER_OF_MESSAGES)
                 postListeners.forEach { it(post) }
-                ChatBot.onPost(post, live)
-                ChatSpeechController.onPost(post, live)
+                ChatBot.onPost(post, botLive)
+                ChatSpeechController.onPost(post, live = speechLive)
                 latestForwardedId = id
             }
         }
@@ -466,7 +467,8 @@ object ChatController {
         override fun onPost(post: ChatPost) = onMain(current) {
             mutablePosts.value = (listOf(post) + mutablePosts.value).take(MAXIMUM_NUMBER_OF_MESSAGES)
             postListeners.forEach { it(post) }
-            ChatBot.onPost(post, live = post.live)
+            // Direct chat bot behavior stays unchanged from osb/main; history filtering is speech-only.
+            ChatBot.onPost(post, live = true)
             ChatSpeechController.onPost(post, live = post.live)
         }
 

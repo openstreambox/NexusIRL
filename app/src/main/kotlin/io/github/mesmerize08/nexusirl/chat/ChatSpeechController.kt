@@ -103,7 +103,12 @@ object ChatSpeechController {
     fun onPost(post: ChatPost, live: Boolean) {
         val database = store?.current ?: return
         val effectivePost = if (post.live == live) post else post.copy(live = live)
-        if (!SpeechPolicy.isEnabledForMessage(database.chat, effectivePost, mutableBluetoothOutput.value)) {
+        val bluetoothConfirmed = if (database.chat.textToSpeechBluetoothSpeakerOnly) {
+            speaker?.isOutputBluetoothConfirmed() ?: appContext?.let(AndroidSpeechSpeaker::isBluetoothOutputConfirmed) ?: false
+        } else {
+            mutableBluetoothOutput.value
+        }
+        if (!SpeechPolicy.isEnabledForMessage(database.chat, effectivePost, bluetoothConfirmed)) {
             return
         }
         val message = SpeechPolicy.cleanMessageText(effectivePost, sayEmotes = database.chat.textToSpeechSayEmotes)
@@ -149,23 +154,18 @@ object ChatSpeechController {
         }
     }
 
-    /** Speaks Moblin's localized sample phrase immediately to test a chosen voice. */
+    /** Queues Moblin's localized sample phrase through [ChatTextToSpeech] without dropping or blocking chat. */
     fun previewVoice(context: Context, languageCode: String, voiceId: String?, rate: Float, volume: Float) {
         start(context)
         ensureEngine()
         val text = TextToSpeechVoiceResolver.testMessage(languageCode)
-        val activeSpeaker = speaker ?: return
-        scheduler?.execute {
-            activeSpeaker.stop()
-            activeSpeaker.speak(
-                text = text,
-                voiceId = voiceId,
-                languageCode = languageCode,
-                rate = rate,
-                volume = volume,
-                onFinished = { activeSpeaker.onIdle() },
-            )
-        }
+        engine?.sayVoicePreview(
+            languageCode = languageCode,
+            voiceId = voiceId,
+            rate = rate,
+            volume = volume,
+            text = text,
+        )
     }
 
     /** Stops and releases everything (used in tests and when turning TTS off). */
@@ -239,7 +239,11 @@ object ChatSpeechController {
         val activeSpeaker: SpeechSpeaker = if (override != null) {
             val voices = override.availableVoices()
             mutableAvailableVoices.value = voices
-            mutableEngineStatus.value = if (voices.isEmpty()) SpeechEngineStatus.NO_VOICES else SpeechEngineStatus.READY
+            mutableEngineStatus.value = if (voices.any { !it.isNetworkRequired }) {
+                SpeechEngineStatus.READY
+            } else {
+                SpeechEngineStatus.NO_VOICES
+            }
             override
         } else {
             AndroidSpeechSpeaker(

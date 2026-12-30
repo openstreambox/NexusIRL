@@ -169,4 +169,46 @@ class SettingsTextToSpeechTest {
         assertEquals(CredentialKind.WHOLE, SettingsCredentials.kind(listOf("chat", "ttsMonster"), "apiToken"))
         assertEquals(CredentialKind.WHOLE, SettingsCredentials.kind(listOf("chat", "elevenLabs"), "apiKey"))
     }
+
+    @Test
+    fun chatFiltersRoundTripWithUpstreamKeysDefaultsAndUnknownFields() {
+        val ios = """
+            {
+              "chat": {
+                "usernamesToIgnore": [
+                  {
+                    "id": "11111111-2222-3333-4444-555555555555",
+                    "value": "Nightbot",
+                    "messageWords": ["!song", "req"],
+                    "showOnScreen": true,
+                    "textToSpeech": false,
+                    "futureFilterFlag": 42
+                  },
+                  {
+                    "enabled": false,
+                    "value": "VIP",
+                    "textToSpeech": true
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val decoded = Database.fromJson(ios)
+        assertEquals(2, decoded.chat.filters.size)
+        val first = decoded.chat.filters[0]
+        assertTrue(first.enabled, "Upstream decoder defaults missing enabled to true")
+        assertEquals("Nightbot", first.user)
+        assertEquals(listOf("!song", "req"), first.messageStartWords)
+        assertTrue(first.showInChat)
+        assertFalse(first.textToSpeech)
+        assertFalse(decoded.chat.filters[1].enabled)
+
+        val reencoded = SwiftJson.parseToJsonElement(decoded.toJson()).jsonObject["chat"]!!.jsonObject
+        val filtersJson = reencoded["usernamesToIgnore"]!!
+        assertTrue(filtersJson.toString().contains("\"futureFilterFlag\":42"))
+        assertTrue(filtersJson.toString().contains("\"value\":\"Nightbot\""))
+        assertTrue(filtersJson.toString().contains("\"messageWords\":[\"!song\",\"req\"]"))
+        assertTrue(filtersJson.toString().contains("\"showOnScreen\":true"))
+        assertTrue(filtersJson.toString().contains("\"textToSpeech\":false"))
+    }
 }
