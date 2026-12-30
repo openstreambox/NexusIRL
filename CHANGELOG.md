@@ -6,6 +6,7 @@ and versions follow [Semantic Versioning](https://semver.org) (0.x: anything may
 ## [Unreleased]
 
 ### Added
+- Automatic scene switching (Scenes → Auto scene switchers, and the Auto scene switcher quick button), off by default: cycle through configured scenes in order or shuffled (without repeating the same entry across rounds), skip disabled scenes and offline RTMP cameras, leave an RTMP scene immediately when its camera disconnects, show the active switcher in the status bar, and control it from a remote control assistant or web remote.
 - Chat read aloud (Chat settings → Text to speech), as in Moblin: read incoming Twitch, Kick, YouTube and forwarded chat messages using Android's on-device voices, with per-language voice selection, rate, volume, username reading, pause between messages, subscribers-only, shared-chat, spam/link/command/mention/repeated-text filters, Bluetooth-speaker-only mode, Pause TTS and Skip current TTS quick buttons, and skip/clear queue controls.
 - RTMP server ingest, as in Moblin (RTMP server): receive H.264/HEVC video and AAC audio over
   Wi-Fi or hotspot from an action camera, drone or second phone, pick any configured RTMP stream

@@ -84,7 +84,14 @@ fun ScenePicker(store: SettingsStore) {
 }
 
 @Composable
-fun ScenesScreen(store: SettingsStore, onEdit: (UUID) -> Unit, onWidgets: () -> Unit, onLuts: () -> Unit, onBack: () -> Unit) {
+fun ScenesScreen(
+    store: SettingsStore,
+    onEdit: (UUID) -> Unit,
+    onWidgets: () -> Unit,
+    onLuts: () -> Unit,
+    onAutoSwitchers: () -> Unit,
+    onBack: () -> Unit,
+) {
     val database by store.database.collectAsState()
     Page(
         title = stringResource(R.string.scenes),
@@ -130,6 +137,10 @@ fun ScenesScreen(store: SettingsStore, onEdit: (UUID) -> Unit, onWidgets: () -> 
         )
         SwitchRow(stringResource(R.string.force_scene_switch_transition), database.forceSceneSwitchTransition) { on ->
             store.update { it.copy(forceSceneSwitchTransition = on) }
+        }
+        HorizontalDivider()
+        OutlinedButton(onClick = onAutoSwitchers, modifier = Modifier.fillMaxWidth()) {
+            Text(stringResource(R.string.auto_scene_switchers))
         }
     }
 }

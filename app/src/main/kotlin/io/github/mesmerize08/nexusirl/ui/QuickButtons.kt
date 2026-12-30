@@ -34,6 +34,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import io.github.mesmerize08.nexusirl.R
 import io.github.mesmerize08.nexusirl.chat.ChatSpeechController
+import io.github.mesmerize08.nexusirl.scene.AutoSceneSwitcherController
 import io.github.mesmerize08.nexusirl.settings.QuickButtonType
 import io.github.mesmerize08.nexusirl.settings.SettingsQuickButton
 import io.github.mesmerize08.nexusirl.settings.SettingsStore
@@ -64,6 +65,7 @@ val SUPPORTED_QUICK_BUTTONS = setOf(
     QuickButtonType.PORTRAIT,
     QuickButtonType.OBS,
     QuickButtonType.CONNECTION_PRIORITIES,
+    QuickButtonType.AUTO_SCENE_SWITCHER,
     QuickButtonType.PAUSE_TTS,
     QuickButtonType.SKIP_CURRENT_TTS,
 )
@@ -77,6 +79,7 @@ fun QuickButtonBar(
     onLuts: () -> Unit,
     onObs: () -> Unit,
     onConnectionPriorities: () -> Unit,
+    onAutoSceneSwitchers: () -> Unit,
     onEdit: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -85,12 +88,18 @@ fun QuickButtonBar(
     val status by StreamController.status.collectAsState()
     val recording by StreamController.recording.collectAsState()
     val camera by StreamController.camera.collectAsState()
+    val currentAutoSwitcherId by AutoSceneSwitcherController.currentSwitcherId.collectAsState()
     val buttons = database.quickButtons.filter { it.enabled && it.type in SUPPORTED_QUICK_BUTTONS }.sortedBy { it.page }
     fun toast(message: String) = Toast.makeText(context, message, Toast.LENGTH_LONG).show()
     var picker by remember { mutableStateOf<QuickButtonType?>(null) }
     when (picker) {
         QuickButtonType.MIC -> MicPicker(onDismiss = { picker = null })
         QuickButtonType.BITRATE -> BitratePicker(store, onDismiss = { picker = null })
+        QuickButtonType.AUTO_SCENE_SWITCHER -> AutoSceneSwitcherPickerDialog(
+            store = store,
+            onOpenSettings = onAutoSceneSwitchers,
+            onDismiss = { picker = null },
+        )
         else -> Unit
     }
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -104,6 +113,7 @@ fun QuickButtonBar(
                 QuickButtonType.SKIP_CURRENT_TTS,
                 -> false
                 QuickButtonType.PORTRAIT -> database.portrait
+                QuickButtonType.AUTO_SCENE_SWITCHER -> currentAutoSwitcherId != null || picker == QuickButtonType.AUTO_SCENE_SWITCHER
                 else -> button.isOn
             }
             FilterChip(
@@ -141,7 +151,7 @@ fun QuickButtonBar(
                                 Toast.LENGTH_SHORT,
                             ).show()
                         }
-                        QuickButtonType.MIC, QuickButtonType.BITRATE -> picker = button.type
+                        QuickButtonType.MIC, QuickButtonType.BITRATE, QuickButtonType.AUTO_SCENE_SWITCHER -> picker = button.type
                         QuickButtonType.WIDGETS -> onWidgets()
                         QuickButtonType.LUTS -> onLuts()
                         QuickButtonType.OBS -> onObs()

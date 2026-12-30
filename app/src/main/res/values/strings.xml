@@ -519,4 +519,14 @@
     <string name="adaptive_resolution_help">Automatically lower resolution when the available bandwidth is low. Generally gives better image quality at low (&lt; 750 Kbps) bitrates.</string>
     <string name="adaptive_resolution_obs_warning">Warning: OBS typically requires hardware decoding not to crash when enabled.</string>
     <string name="rtmp">RTMP</string>
+    <string name="auto_scene_switcher">Auto scene switcher</string>
+    <string name="auto_scene_switchers">Auto scene switchers</string>
+    <string name="auto_scene_switcher_current">Current</string>
+    <string name="auto_scene_switcher_none">-- None --</string>
+    <string name="auto_scene_switchers_empty">No auto scene switchers yet.</string>
+    <string name="status_auto_scene_switcher">Auto · %1$s</string>
+    <string name="create">Create</string>
+    <string name="shuffle">Shuffle</string>
+    <string name="scene">Scene</string>
+    <string name="time">Time</string>
 </resources>
