@@ -39,6 +39,33 @@ class EncoderStopTest {
         }
     }
 
+    private class CountingMuxer : Mp4Muxer {
+        val samples = AtomicInteger()
+        val lateCalls = AtomicInteger()
+
+        @Volatile
+        var closed = false
+
+        override fun addAudioTrack(sampleRate: Int, channels: Int, audioSpecificConfig: ByteArray) = 0
+
+        override fun addVideoTrack(mime: String, width: Int, height: Int, codecSpecificData: List<ByteArray>) = 1
+
+        override fun start() = Unit
+
+        override fun writeSample(track: Int, data: ByteArray, presentationUs: Long, isKeyFrame: Boolean) {
+            samples.incrementAndGet()
+            if (closed) {
+                lateCalls.incrementAndGet()
+            }
+        }
+
+        override fun stop() = Unit
+
+        override fun release() {
+            closed = true
+        }
+    }
+
     private val settings = VideoEncoderSettings(width = 640, height = 360, fps = 30, bitrate = 1_000_000)
     private val cleanup = EncoderCleanup()
     private val hang = CountDownLatch(1)
@@ -126,6 +153,36 @@ class EncoderStopTest {
 
         hang.countDown()
         assertReleasedAndUsableAgain()
+    }
+
+    /** The recording is closed, and may be published, while its encoder still hangs: nothing may reach the file then. */
+    @Test
+    fun aRecordingIsClosedForGoodWhileItsEncoderStillHangs() {
+        val file = CountingMuxer()
+        val recorder = Mp4Recorder(file, settings.width, settings.height)
+        recorder.setNoAudio()
+        val encoder = pipeline.startEncoder(settings, recorder)
+        assertNotNull("no encoder", encoder)
+        assertTrue("nothing recorded", waitUntil(5_000) { file.samples.get() > 0 })
+        val hanging = CountDownLatch(1)
+        encoder!!.onFrameTimestamp = {
+            hanging.countDown()
+            hang.await()
+        }
+        assertTrue(hanging.await(5, TimeUnit.SECONDS))
+
+        assertFalse(pipeline.stopEncoder(encoder))
+        assertTrue("not saved", recorder.stop())
+        val closed = CountDownLatch(1)
+        recorder.whenClosed { closed.countDown() }
+        assertTrue(closed.await(5, TimeUnit.SECONDS))
+        assertTrue(file.closed)
+        val samples = file.samples.get()
+
+        hang.countDown()
+        assertReleasedAndUsableAgain()
+        assertEquals("written after the end", samples, file.samples.get())
+        assertEquals(0, file.lateCalls.get())
     }
 
     private fun startedEncoder(): VideoEncoder {
