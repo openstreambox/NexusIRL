@@ -181,8 +181,8 @@ class SrtStream(
         executor.execute { srtlaClient?.addMoblink(host, port, relayId, name, via) }
     }
 
-    fun removeMoblink(host: String, port: Int) {
-        executor.execute { srtlaClient?.removeMoblink(host, port) }
+    fun removeMoblink(host: String, port: Int, relayId: UUID) {
+        executor.execute { srtlaClient?.removeMoblink(host, port, relayId) }
     }
 
     fun setConnectionPriorities(priorities: ConnectionPriorities) {

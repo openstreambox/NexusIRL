@@ -1,5 +1,6 @@
 package io.github.mesmerize08.nexusirl.moblink
 
+import io.github.mesmerize08.nexusirl.core.clock.ManualSerialExecutor
 import io.github.mesmerize08.nexusirl.core.websocket.ReconnectingWebSocket
 import io.github.mesmerize08.nexusirl.remotecontrol.remoteControlHashPassword
 import io.github.mesmerize08.nexusirl.transport.srt.net.BondingInterface
@@ -16,8 +17,10 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 /** Per-relay tunnel restart on [MoblinkStreamer]. */
 class MoblinkStreamerRestartTest {
@@ -32,6 +35,7 @@ class MoblinkStreamerRestartTest {
     private class Events(private val onRemoved: (MoblinkTunnel) -> Unit = {}) : MoblinkStreamerListener {
         val added = LinkedBlockingQueue<MoblinkTunnel>()
         val removed = LinkedBlockingQueue<MoblinkTunnel>()
+        val changed = LinkedBlockingQueue<Unit>()
 
         override fun tunnelAdded(tunnel: MoblinkTunnel) {
             added += tunnel
@@ -40,6 +44,10 @@ class MoblinkStreamerRestartTest {
         override fun tunnelRemoved(tunnel: MoblinkTunnel) {
             removed += tunnel
             onRemoved(tunnel)
+        }
+
+        override fun relaysChanged() {
+            changed += Unit
         }
     }
 
@@ -88,7 +96,7 @@ class MoblinkStreamerRestartTest {
         val id2 = UUID.randomUUID()
         val requests1 = LinkedBlockingQueue<MoblinkMessageToRelay.Request>()
         val requests2 = LinkedBlockingQueue<MoblinkMessageToRelay.Request>()
-        streamer.startTunnels("127.0.0.1", 15000)
+        val gen = streamer.startTunnels("127.0.0.1", 15000)
         val relay1 = connectRelay(port, id1, "Relay-1", requests1)
         val relay2 = connectRelay(port, id2, "Relay-2", requests2)
         try {
@@ -104,7 +112,7 @@ class MoblinkStreamerRestartTest {
             requests1.clear()
             requests2.clear()
 
-            streamer.restartTunnel(id1)
+            streamer.restartTunnel(id1, gen)
             assertEquals(16001, assertNotNull(events.removed.poll(5, TimeUnit.SECONDS)).port)
             val restarted = nextStartTunnel(requests1)
             assertEquals(MoblinkRequest.StartTunnel("127.0.0.1", 15000), restarted.data)
@@ -129,12 +137,12 @@ class MoblinkStreamerRestartTest {
         val streamer = MoblinkStreamer(port, "1234", events).also { it.start() }
         val id = UUID.randomUUID()
         val requests = LinkedBlockingQueue<MoblinkMessageToRelay.Request>()
-        streamer.startTunnels("127.0.0.1", 15000)
+        val gen = streamer.startTunnels("127.0.0.1", 15000)
         val relay = connectRelay(port, id, "Relay", requests)
         try {
             val first = nextStartTunnel(requests)
             // First request has not been answered yet when restartTunnel asks again.
-            streamer.restartTunnel(id)
+            streamer.restartTunnel(id, gen)
             val second = nextStartTunnel(requests)
 
             // Late answer to the first request arrives before the answer to the second.
@@ -143,10 +151,10 @@ class MoblinkStreamerRestartTest {
             assertEquals(17002, assertNotNull(events.added.poll(5, TimeUnit.SECONDS)).port)
 
             // Another restart where the second request's answer arrives after the third's.
-            streamer.restartTunnel(id)
+            streamer.restartTunnel(id, gen)
             assertEquals(17002, assertNotNull(events.removed.poll(5, TimeUnit.SECONDS)).port)
             val third = nextStartTunnel(requests)
-            streamer.restartTunnel(id)
+            streamer.restartTunnel(id, gen)
             val fourth = nextStartTunnel(requests)
             replyToTunnel(relay, fourth, 17004)
             replyToTunnel(relay, third, 17003)
@@ -165,14 +173,14 @@ class MoblinkStreamerRestartTest {
         val streamer = MoblinkStreamer(port, "1234", events).also { it.start() }
         val id = UUID.randomUUID()
         val requests = LinkedBlockingQueue<MoblinkMessageToRelay.Request>()
-        streamer.startTunnels("127.0.0.1", 15000)
+        val gen = streamer.startTunnels("127.0.0.1", 15000)
         val relay = connectRelay(port, id, "Relay", requests)
         try {
             replyToTunnel(relay, nextStartTunnel(requests), 18000)
             val original = assertNotNull(events.added.poll(5, TimeUnit.SECONDS))
             assertEquals(18000, original.port)
 
-            streamer.restartTunnel(id)
+            streamer.restartTunnel(id, gen)
             assertEquals(original, events.removed.poll(5, TimeUnit.SECONDS))
             replyToTunnel(relay, nextStartTunnel(requests), 18000)
             val replacement = assertNotNull(events.added.poll(5, TimeUnit.SECONDS))
@@ -190,7 +198,7 @@ class MoblinkStreamerRestartTest {
         val streamer = MoblinkStreamer(port, "1234", events).also { it.start() }
         val id = UUID.randomUUID()
         val requests = LinkedBlockingQueue<MoblinkMessageToRelay.Request>()
-        streamer.startTunnels("127.0.0.1", 15000)
+        val gen = streamer.startTunnels("127.0.0.1", 15000)
         val relay = connectRelay(port, id, "Relay", requests)
         try {
             replyToTunnel(relay, nextStartTunnel(requests), 19000)
@@ -198,8 +206,8 @@ class MoblinkStreamerRestartTest {
             requests.clear()
 
             // Unknown relay id does nothing, while known relay id restarts.
-            streamer.restartTunnel(UUID.randomUUID())
-            streamer.restartTunnel(id)
+            streamer.restartTunnel(UUID.randomUUID(), gen)
+            streamer.restartTunnel(id, gen)
             assertEquals(19000, assertNotNull(events.removed.poll(5, TimeUnit.SECONDS)).port)
             replyToTunnel(relay, nextStartTunnel(requests), 19001)
             assertEquals(19001, assertNotNull(events.added.poll(5, TimeUnit.SECONDS)).port)
@@ -208,7 +216,7 @@ class MoblinkStreamerRestartTest {
             // After stopTunnels, restartTunnel sends nothing.
             streamer.stopTunnels()
             assertEquals(19001, assertNotNull(events.removed.poll(5, TimeUnit.SECONDS)).port)
-            streamer.restartTunnel(id)
+            streamer.restartTunnel(id, gen)
             streamer.updateStatus()
             assertEquals(MoblinkRequest.Status, requests.poll(5, TimeUnit.SECONDS)?.data)
         } finally {
@@ -230,7 +238,7 @@ class MoblinkStreamerRestartTest {
         streamer = MoblinkStreamer(port, "1234", events).also { it.start() }
         val id = UUID.randomUUID()
         val requests = LinkedBlockingQueue<MoblinkMessageToRelay.Request>()
-        streamer.startTunnels("127.0.0.1", 15000)
+        val gen = streamer.startTunnels("127.0.0.1", 15000)
         val relay = connectRelay(port, id, "Relay", requests)
         try {
             replyToTunnel(relay, nextStartTunnel(requests), 20000)
@@ -238,7 +246,7 @@ class MoblinkStreamerRestartTest {
             requests.clear()
 
             stopOnRemove = true
-            streamer.restartTunnel(id)
+            streamer.restartTunnel(id, gen)
             assertEquals(tunnel, events.removed.poll(5, TimeUnit.SECONDS))
             streamer.updateStatus()
             assertEquals(MoblinkRequest.Status, requests.poll(5, TimeUnit.SECONDS)?.data)
@@ -266,10 +274,10 @@ class MoblinkStreamerRestartTest {
         try {
             Thread.sleep(300)
             relay.setInterfaces(listOf(Cellular()))
-            streamer.startTunnels("127.0.0.1", server.localPort)
+            val gen = streamer.startTunnels("127.0.0.1", server.localPort)
             val first = assertNotNull(events.added.poll(10, TimeUnit.SECONDS))
 
-            streamer.restartTunnel(relayId)
+            streamer.restartTunnel(relayId, gen)
             assertEquals(first, events.removed.poll(5, TimeUnit.SECONDS))
             val second = assertNotNull(events.added.poll(10, TimeUnit.SECONDS))
             assertEquals(relayId, second.relayId)
@@ -286,5 +294,300 @@ class MoblinkStreamerRestartTest {
             streamer.stop()
             server.close()
         }
+    }
+
+    @Test
+    fun restartFromEndedStreamDoesNothingToNewStreamWithSameDestination() {
+        val port = ServerSocket(0).use { it.localPort }
+        val events = Events()
+        val streamer = MoblinkStreamer(port, "1234", events).also { it.start() }
+        val id = UUID.randomUUID()
+        val requests = LinkedBlockingQueue<MoblinkMessageToRelay.Request>()
+        val gen1 = streamer.startTunnels("127.0.0.1", 15000)
+        val relay = connectRelay(port, id, "Relay", requests)
+        try {
+            replyToTunnel(relay, nextStartTunnel(requests), 21001)
+            assertEquals(21001, assertNotNull(events.added.poll(5, TimeUnit.SECONDS)).port)
+
+            // Stream 1 ends and Stream 2 starts with the exact same address and port.
+            streamer.stopTunnels()
+            assertEquals(21001, assertNotNull(events.removed.poll(5, TimeUnit.SECONDS)).port)
+            val gen2 = streamer.startTunnels("127.0.0.1", 15000)
+            assertTrue(gen2 != gen1)
+            replyToTunnel(relay, nextStartTunnel(requests), 21002)
+            assertEquals(21002, assertNotNull(events.added.poll(5, TimeUnit.SECONDS)).port)
+            requests.clear()
+
+            // A delayed restart from Stream 1 must not touch Stream 2's tunnel.
+            streamer.restartTunnel(id, gen1)
+            streamer.updateStatus()
+            assertEquals(MoblinkRequest.Status, requests.poll(5, TimeUnit.SECONDS)?.data)
+            assertNull(events.removed.poll(100, TimeUnit.MILLISECONDS))
+
+            // A delayed startTunnels from an older generation after stopTunnels is also ignored.
+            streamer.stopTunnels(gen2 + 1)
+            assertEquals(21002, assertNotNull(events.removed.poll(5, TimeUnit.SECONDS)).port)
+            requests.clear()
+            streamer.startTunnels("127.0.0.1", 15000, gen2)
+            streamer.updateStatus()
+            assertEquals(MoblinkRequest.Status, requests.poll(5, TimeUnit.SECONDS)?.data)
+        } finally {
+            relay.cancel()
+            streamer.stop()
+        }
+    }
+
+    @Test
+    fun restartingFromRemovalCallbackSendsSingleRequest() {
+        val port = ServerSocket(0).use { it.localPort }
+        lateinit var streamer: MoblinkStreamer
+        val id = UUID.randomUUID()
+        var gen = 0L
+        var restartOnRemove = false
+        val events = Events {
+            if (restartOnRemove) {
+                restartOnRemove = false
+                streamer.restartTunnel(id, gen)
+            }
+        }
+        streamer = MoblinkStreamer(port, "1234", events).also { it.start() }
+        val requests = LinkedBlockingQueue<MoblinkMessageToRelay.Request>()
+        gen = streamer.startTunnels("127.0.0.1", 15000)
+        val relay = connectRelay(port, id, "Relay", requests)
+        try {
+            replyToTunnel(relay, nextStartTunnel(requests), 21500)
+            assertEquals(21500, assertNotNull(events.added.poll(5, TimeUnit.SECONDS)).port)
+            requests.clear()
+
+            restartOnRemove = true
+            streamer.restartTunnel(id, gen)
+            assertEquals(21500, assertNotNull(events.removed.poll(5, TimeUnit.SECONDS)).port)
+            streamer.updateStatus()
+
+            // Exactly one StartTunnel request must arrive before the Status barrier.
+            val seen = ArrayList<MoblinkRequest>()
+            while (true) {
+                val request = assertNotNull(requests.poll(5, TimeUnit.SECONDS)).data
+                seen.add(request)
+                if (request == MoblinkRequest.Status) break
+            }
+            assertEquals(listOf(MoblinkRequest.StartTunnel("127.0.0.1", 15000), MoblinkRequest.Status), seen)
+        } finally {
+            relay.cancel()
+            streamer.stop()
+        }
+    }
+
+    @Test
+    fun rejectedOrPortlessStartTunnelRetriesWithBackoffAndResetsOnSuccess() {
+        val port = ServerSocket(0).use { it.localPort }
+        val scheduler = ManualSerialExecutor()
+        val events = Events()
+        val streamer = MoblinkStreamer(port, "1234", events, scheduler = scheduler).also { it.start() }
+        val id = UUID.randomUUID()
+        val requests = LinkedBlockingQueue<MoblinkMessageToRelay.Request>()
+        val gen = streamer.startTunnels("127.0.0.1", 15000)
+        val relay = connectRelay(port, id, "Relay", requests)
+        try {
+            // 1. Initial StartTunnel rejected -> retries after 500 ms.
+            val first = nextStartTunnel(requests)
+            relay.send(MoblinkMessageToStreamer.Response(first.id, MoblinkResult.UNKNOWN_REQUEST).toJson())
+            waitForRequestProcessed(streamer, relay, requests, events)
+
+            val expectedDelays = listOf(500L, 1_000L, 2_000L, 4_000L, 8_000L, 10_000L, 10_000L)
+            for ((index, delay) in expectedDelays.withIndex()) {
+                scheduler.advanceMillis(delay - 1)
+                streamer.updateStatus()
+                assertEquals(MoblinkRequest.Status, requests.poll(5, TimeUnit.SECONDS)?.data, "retried early on step $index")
+
+                scheduler.advanceMillis(1)
+                val retry = nextStartTunnel(requests)
+                when (index) {
+                    // Answer OK without port (null data) on try 1, Status response on try 2, error on rest.
+                    0 -> relay.send(MoblinkMessageToStreamer.Response(retry.id, MoblinkResult.OK, null).toJson())
+                    1 -> relay.send(MoblinkMessageToStreamer.Response(retry.id, MoblinkResult.OK, MoblinkResponse.Status()).toJson())
+                    else -> relay.send(MoblinkMessageToStreamer.Response(retry.id, MoblinkResult.UNKNOWN_REQUEST).toJson())
+                }
+                waitForRequestProcessed(streamer, relay, requests, events)
+            }
+
+            // Next retry succeeds -> tunnel added and backoff resets to 500 ms.
+            scheduler.advanceMillis(10_000)
+            val ok = nextStartTunnel(requests)
+            replyToTunnel(relay, ok, 22001)
+            assertEquals(22001, assertNotNull(events.added.poll(5, TimeUnit.SECONDS)).port)
+
+            // Reject after a restart -> waits 500 ms again (not 10 s).
+            streamer.restartTunnel(id, gen)
+            assertEquals(22001, assertNotNull(events.removed.poll(5, TimeUnit.SECONDS)).port)
+            val afterRestart = nextStartTunnel(requests)
+            relay.send(MoblinkMessageToStreamer.Response(afterRestart.id, MoblinkResult.UNKNOWN_REQUEST).toJson())
+            waitForRequestProcessed(streamer, relay, requests, events)
+
+            scheduler.advanceMillis(499)
+            streamer.updateStatus()
+            assertEquals(MoblinkRequest.Status, requests.poll(5, TimeUnit.SECONDS)?.data)
+            scheduler.advanceMillis(1)
+            val fastRetry = nextStartTunnel(requests)
+            replyToTunnel(relay, fastRetry, 22002)
+            assertEquals(22002, assertNotNull(events.added.poll(5, TimeUnit.SECONDS)).port)
+        } finally {
+            relay.cancel()
+            streamer.stop()
+        }
+    }
+
+    @Test
+    fun unansweredStartTunnelTimesOutAfterFiveSecondsAndIgnoresLateReply() {
+        val port = ServerSocket(0).use { it.localPort }
+        val scheduler = ManualSerialExecutor()
+        val events = Events()
+        val streamer = MoblinkStreamer(port, "1234", events, scheduler = scheduler).also { it.start() }
+        val id = UUID.randomUUID()
+        val requests = LinkedBlockingQueue<MoblinkMessageToRelay.Request>()
+        streamer.startTunnels("127.0.0.1", 15000)
+        val relay = connectRelay(port, id, "Relay", requests)
+        try {
+            val first = nextStartTunnel(requests)
+            // No answer for 5 s -> times out and schedules retry after 500 ms.
+            scheduler.advanceMillis(5_000)
+            // Late reply to timed-out request arrives during the 500 ms wait and must not add a tunnel.
+            replyToTunnel(relay, first, 23001)
+            waitForRequestProcessed(streamer, relay, requests, events)
+            assertNull(events.added.poll(100, TimeUnit.MILLISECONDS))
+
+            scheduler.advanceMillis(499)
+            streamer.updateStatus()
+            assertEquals(MoblinkRequest.Status, requests.poll(5, TimeUnit.SECONDS)?.data)
+            scheduler.advanceMillis(1)
+            val second = nextStartTunnel(requests)
+            assertTrue(second.id != first.id)
+
+            // Second request also unanswered -> 5 s timeout + 1 s wait before third.
+            scheduler.advanceMillis(5_999)
+            streamer.updateStatus()
+            assertEquals(MoblinkRequest.Status, requests.poll(5, TimeUnit.SECONDS)?.data)
+            scheduler.advanceMillis(1)
+            val third = nextStartTunnel(requests)
+            replyToTunnel(relay, third, 23003)
+            assertEquals(23003, assertNotNull(events.added.poll(5, TimeUnit.SECONDS)).port)
+        } finally {
+            relay.cancel()
+            streamer.stop()
+        }
+    }
+
+    @Test
+    fun pendingStartTunnelRetryCancelsOnStopNewStartRestartCloseReplaceAndLeavesNoThread() {
+        val port = ServerSocket(0).use { it.localPort }
+        val scheduler = ManualSerialExecutor()
+        val events = Events()
+        val streamer = MoblinkStreamer(port, "1234", events, scheduler = scheduler).also { it.start() }
+        val id = UUID.randomUUID()
+        val requests = LinkedBlockingQueue<MoblinkMessageToRelay.Request>()
+        val gen1 = streamer.startTunnels("127.0.0.1", 15000)
+        val relay = connectRelay(port, id, "Relay", requests)
+        var replacement: WebSocket? = null
+        try {
+            // Cancel on stopTunnels.
+            val req1 = nextStartTunnel(requests)
+            relay.send(MoblinkMessageToStreamer.Response(req1.id, MoblinkResult.UNKNOWN_REQUEST).toJson())
+            waitForRequestProcessed(streamer, relay, requests, events)
+            streamer.stopTunnels()
+            scheduler.advanceMillis(15_000)
+            streamer.updateStatus()
+            assertEquals(MoblinkRequest.Status, requests.poll(5, TimeUnit.SECONDS)?.data)
+
+            // Cancel on new startTunnels.
+            val gen2 = streamer.startTunnels("127.0.0.1", 15001)
+            val req2 = nextStartTunnel(requests)
+            relay.send(MoblinkMessageToStreamer.Response(req2.id, MoblinkResult.UNKNOWN_REQUEST).toJson())
+            waitForRequestProcessed(streamer, relay, requests, events)
+            val gen3 = streamer.startTunnels("127.0.0.1", 15002)
+            assertTrue(gen3 != gen2 && gen2 != gen1)
+            val req3 = nextStartTunnel(requests)
+            assertEquals(MoblinkRequest.StartTunnel("127.0.0.1", 15002), req3.data)
+
+            // Cancel on restartTunnel (no duplicate request when old retry time elapses).
+            relay.send(MoblinkMessageToStreamer.Response(req3.id, MoblinkResult.UNKNOWN_REQUEST).toJson())
+            waitForRequestProcessed(streamer, relay, requests, events)
+            streamer.restartTunnel(id, gen3)
+            val req4 = nextStartTunnel(requests)
+            replyToTunnel(relay, req4, 24001)
+            assertEquals(24001, assertNotNull(events.added.poll(5, TimeUnit.SECONDS)).port)
+            scheduler.advanceMillis(15_000)
+            streamer.updateStatus()
+            assertEquals(MoblinkRequest.Status, requests.poll(5, TimeUnit.SECONDS)?.data)
+
+            // Cancel when replaced by a reconnecting relay with the same id.
+            streamer.restartTunnel(id, gen3)
+            assertEquals(24001, assertNotNull(events.removed.poll(5, TimeUnit.SECONDS)).port)
+            val req5 = nextStartTunnel(requests)
+            relay.send(MoblinkMessageToStreamer.Response(req5.id, MoblinkResult.UNKNOWN_REQUEST).toJson())
+            waitForRequestProcessed(streamer, relay, requests, events)
+            val requests2 = LinkedBlockingQueue<MoblinkMessageToRelay.Request>()
+            replacement = connectRelay(port, id, "Relay", requests2)
+            val req6 = nextStartTunnel(requests2)
+            replyToTunnel(replacement, req6, 24002)
+            assertEquals(24002, assertNotNull(events.added.poll(5, TimeUnit.SECONDS)).port)
+            scheduler.advanceMillis(15_000)
+            streamer.updateStatus()
+            assertEquals(MoblinkRequest.Status, requests2.poll(5, TimeUnit.SECONDS)?.data)
+
+            // Cancel on relay close.
+            streamer.restartTunnel(id, gen3)
+            assertEquals(24002, assertNotNull(events.removed.poll(5, TimeUnit.SECONDS)).port)
+            val req7 = nextStartTunnel(requests2)
+            replacement.send(MoblinkMessageToStreamer.Response(req7.id, MoblinkResult.UNKNOWN_REQUEST).toJson())
+            waitForRequestProcessed(streamer, replacement, requests2, events)
+            replacement.close(1000, null)
+            Thread.sleep(200)
+            scheduler.advanceMillis(15_000)
+            assertNull(events.added.poll(100, TimeUnit.MILLISECONDS))
+        } finally {
+            replacement?.cancel()
+            relay.cancel()
+            streamer.stop()
+        }
+
+        // Default scheduler thread shuts down cleanly on stop().
+        val port2 = ServerSocket(0).use { it.localPort }
+        val defaultStreamer = MoblinkStreamer(port2, "1234", Events()).also { it.start() }
+        defaultStreamer.startTunnels("127.0.0.1", 15000)
+        val reqs = LinkedBlockingQueue<MoblinkMessageToRelay.Request>()
+        val ws = connectRelay(port2, UUID.randomUUID(), "Relay", reqs)
+        try {
+            nextStartTunnel(reqs)
+            assertTrue(Thread.getAllStackTraces().keys.any { it.name == "moblink-streamer" && it.isAlive })
+        } finally {
+            ws.cancel()
+            defaultStreamer.stop()
+        }
+        val deadline = System.currentTimeMillis() + 3_000
+        while (
+            Thread.getAllStackTraces().keys.any { it.name == "moblink-streamer" && it.isAlive } &&
+            System.currentTimeMillis() < deadline
+        ) {
+            Thread.sleep(25)
+        }
+        assertFalse(Thread.getAllStackTraces().keys.any { it.name == "moblink-streamer" && it.isAlive })
+    }
+
+    /**
+     * Round-trips a Status request and reply on the same TCP stream so any preceding client message
+     * is guaranteed to have been processed by the streamer before returning.
+     */
+    private fun waitForRequestProcessed(
+        streamer: MoblinkStreamer,
+        relay: WebSocket,
+        requests: LinkedBlockingQueue<MoblinkMessageToRelay.Request>,
+        events: Events,
+    ) {
+        events.changed.clear()
+        streamer.updateStatus()
+        val statusReq = generateSequence { assertNotNull(requests.poll(5, TimeUnit.SECONDS)) }
+            .first { it.data == MoblinkRequest.Status }
+        relay.send(MoblinkMessageToStreamer.Response(statusReq.id, MoblinkResult.OK, MoblinkResponse.Status(50)).toJson())
+        assertNotNull(events.changed.poll(5, TimeUnit.SECONDS))
     }
 }

@@ -37,7 +37,7 @@ and versions follow [Semantic Versioning](https://semver.org) (0.x: anything may
 - RTMP streams keep the real time between the first picture and the first sound, instead of starting both at zero.
 - Stopping the remote control assistant no longer hangs when its streamer is closing the connection.
 - Ignore replies for old Moblink tunnels after switching or stopping a stream.
-- A Moblink relay path that fails during an SRTLA stream now asks that relay for a new tunnel (with growing wait between tries, reset once data flows again) instead of staying dead until the relay reconnects.
+- A Moblink relay path that fails during an SRTLA stream now asks that relay for a new tunnel (with growing wait between tries, reset once data flows again) and retries failed or unanswered tunnel requests, instead of staying dead until the relay reconnects.
 - SRT and SRTLA no longer open hundreds of sockets a second on a network without a route to the server. They try again twice a second, and the message for a failed connection says what went wrong.
 - The stream log has a line for every failed connection attempt, also when it fails like the one before.
 

@@ -98,7 +98,9 @@ class SrtlaClient(
                 onDisconnected(connectTimeoutMessage())
             }
             state = State.WAIT_FOR_REMOTE_SOCKET_CONNECTED
-            listener.onMoblinkDestinationAddress(host, port)
+            if (!passThrough) {
+                listener.onMoblinkDestinationAddress(host, port)
+            }
         }
     }
 
@@ -172,7 +174,7 @@ class SrtlaClient(
      */
     fun addMoblink(host: String, port: Int, relayId: UUID, name: String, via: BondingInterface? = null) {
         executor.execute {
-            if (state == State.IDLE) {
+            if (passThrough || state == State.IDLE) {
                 return@execute
             }
             moblinkRestart.onTunnelAdded(relayId)
@@ -189,14 +191,15 @@ class SrtlaClient(
         }
     }
 
-    fun removeMoblink(host: String, port: Int) {
+    fun removeMoblink(host: String, port: Int, relayId: UUID) {
         executor.execute {
-            if (state == State.IDLE) {
+            if (passThrough || state == State.IDLE) {
                 return@execute
             }
-            val connection = remoteConnections.firstOrNull { it.destinationHost == host && it.destinationPort == port }
-                ?: return@execute
-            connection.relayId?.let(moblinkRestart::onTunnelRemoved)
+            val connection = remoteConnections.firstOrNull {
+                it.relayId == relayId && it.destinationHost == host && it.destinationPort == port
+            } ?: return@execute
+            moblinkRestart.onTunnelRemoved(relayId)
             stopRemote(connection)
             remoteConnections.remove(connection)
         }

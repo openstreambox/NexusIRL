@@ -108,6 +108,7 @@ class MoblinkTunnelRestartTest {
         var ready = 0
         val errors = ArrayList<String>()
         val restarts = ArrayList<UUID>()
+        val destinations = ArrayList<String>()
 
         override fun onReady() {
             ready += 1
@@ -118,6 +119,10 @@ class MoblinkTunnelRestartTest {
         }
 
         override fun onPacketFromServer(packet: ByteArray) = Unit
+
+        override fun onMoblinkDestinationAddress(address: String, port: Int) {
+            destinations.add("$address:$port")
+        }
 
         override fun onMoblinkRestartTunnel(relayId: UUID) {
             restarts.add(relayId)
@@ -181,7 +186,7 @@ class MoblinkTunnelRestartTest {
         assertEquals(listOf(relay1), events.restarts.toList())
 
         // Relay opens a new tunnel on a new port; it joins the existing group and carries data.
-        client.removeMoblink("192.168.1.10", 40001)
+        client.removeMoblink("192.168.1.10", 40001, relay1)
         client.addMoblink("192.168.1.10", 40002, relay1, "Relay-1", wifi)
         executor.advanceMillis(100)
         sendData(client, 30)
@@ -210,7 +215,7 @@ class MoblinkTunnelRestartTest {
             assertEquals(index, events.restarts.size, "fired early on try ${index + 1}")
             executor.advanceMillis(1)
             assertEquals(index + 1, events.restarts.size, "did not fire at ${delay}ms on try ${index + 1}")
-            client.removeMoblink("192.168.1.10", currentPort)
+            client.removeMoblink("192.168.1.10", currentPort, relay1)
         }
 
         // Registering (REG3) without carrying data does NOT reset the 10 s backoff.
@@ -224,7 +229,7 @@ class MoblinkTunnelRestartTest {
         assertEquals(beforeNoData, events.restarts.size)
         executor.advanceMillis(1)
         assertEquals(beforeNoData + 1, events.restarts.size)
-        client.removeMoblink("192.168.1.10", noDataPort)
+        client.removeMoblink("192.168.1.10", noDataPort, relay1)
 
         // Now the relay comes back and carries data -> backoff resets to 500 ms.
         val workingPort = port++
@@ -252,7 +257,7 @@ class MoblinkTunnelRestartTest {
         assertEquals(emptyList(), events.restarts.toList())
 
         // Relay disconnects during the 500 ms wait.
-        client.removeMoblink("192.168.1.10", 42001)
+        client.removeMoblink("192.168.1.10", 42001, relay1)
         executor.advanceMillis(15_000)
         assertEquals(emptyList(), events.restarts.toList())
     }
@@ -359,7 +364,7 @@ class MoblinkTunnelRestartTest {
 
         // Relay recovers and hands out the exact same host and port.
         links.silentEndpoints.remove(endpoint)
-        client.removeMoblink("192.168.1.10", 46001)
+        client.removeMoblink("192.168.1.10", 46001, relay1)
         client.addMoblink("192.168.1.10", 46001, relay1, "Relay-1", wifi)
         executor.advanceMillis(100)
         sendData(client, 30)
@@ -403,6 +408,86 @@ class MoblinkTunnelRestartTest {
         executor.advanceMillis(500)
         assertEquals(listOf(relay1), restarted.toList())
         stream.stop()
+    }
+
+    @Test
+    fun plainSrtDoesNotAnnounceDestinationOrAcceptMoblink() {
+        val client = SrtlaClient(events, passThrough = true, 7, false, links, executor, executor.clock)
+        client.start(SERVER_HOST, SERVER_PORT, 6.0)
+        executor.advanceMillis(100)
+        assertEquals(emptyList(), events.destinations.toList())
+
+        client.addMoblink("192.168.1.10", 48001, relay1, "Relay-1", wifi)
+        executor.advanceMillis(10_000)
+        assertEquals(0, links.opens("192.168.1.10:48001"))
+        assertEquals(emptyList(), events.restarts.toList())
+        client.stop()
+    }
+
+    @Test
+    fun removeMoblinkMatchesRelayIdAndLeavesOtherRelayAndDirectPathAlone() {
+        val client = startClient(wifi)
+        // Two relays sharing the direct server endpoint, plus two relays sharing another endpoint.
+        client.addMoblink(SERVER_HOST, SERVER_PORT, relay1, "Relay-1", via = null)
+        client.addMoblink(SERVER_HOST, SERVER_PORT, relay2, "Relay-2", via = null)
+        executor.advanceMillis(100)
+        assertEquals(listOf("WiFi", "Relay-1", "Relay-2"), client.connectionStatistics().map { it.name })
+
+        // Removing relay2 must leave both WiFi (direct path) and relay1 untouched.
+        client.removeMoblink(SERVER_HOST, SERVER_PORT, relay2)
+        executor.advanceMillis(100)
+        assertEquals(listOf("WiFi", "Relay-1"), client.connectionStatistics().map { it.name })
+        assertEquals(null, links.closes["wlan0"])
+
+        // Removing an unrelated relay id removes nothing.
+        client.removeMoblink(SERVER_HOST, SERVER_PORT, UUID.randomUUID())
+        executor.advanceMillis(100)
+        assertEquals(listOf("WiFi", "Relay-1"), client.connectionStatistics().map { it.name })
+        assertEquals(null, links.closes["wlan0"])
+
+        // Two relays sharing a relay endpoint: removing relay2 leaves relay1 active.
+        client.removeMoblink(SERVER_HOST, SERVER_PORT, relay1)
+        client.addMoblink("192.168.1.10", 49001, relay1, "Relay-1", wifi)
+        client.addMoblink("192.168.1.10", 49001, relay2, "Relay-2", wifi)
+        executor.advanceMillis(100)
+        client.removeMoblink("192.168.1.10", 49001, relay2)
+        executor.advanceMillis(100)
+        assertEquals(listOf("WiFi", "Relay-1"), client.connectionStatistics().map { it.name })
+        assertEquals(1, links.openCount("192.168.1.10:49001"))
+    }
+
+    @Test
+    fun switchingOffAllPrioritiesReEnablesAndRestartsRelay() {
+        val client = startClient(wifi)
+        links.brokenEndpoints.add("192.168.1.10:49101")
+        client.addMoblink("192.168.1.10", 49101, relay1, "Relay-1", wifi)
+        executor.advanceMillis(200)
+
+        // Switching off Relay-1 while Wi-Fi stays enabled defers its restart.
+        client.setConnectionPriorities(
+            ConnectionPriorities(
+                enabled = true,
+                priorities = listOf(
+                    ConnectionPriority("WiFi", 1, enabled = true),
+                    ConnectionPriority("Relay-1", 1, enabled = false, relayId = relay1),
+                ),
+            ),
+        )
+        executor.advanceMillis(15_000)
+        assertEquals(emptyList(), events.restarts.toList())
+
+        // Upstream Moblin rule: switching off the last enabled entry turns every path on again.
+        client.setConnectionPriorities(
+            ConnectionPriorities(
+                enabled = true,
+                priorities = listOf(
+                    ConnectionPriority("WiFi", 1, enabled = false),
+                    ConnectionPriority("Relay-1", 1, enabled = false, relayId = relay1),
+                ),
+            ),
+        )
+        executor.advanceMillis(500)
+        assertEquals(listOf(relay1), events.restarts.toList())
     }
 
     companion object {

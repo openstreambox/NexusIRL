@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Runs this device as a Moblink streamer while enabled: other phones on the Wi-Fi running Moblin's
@@ -40,6 +41,7 @@ object MoblinkStreamerController {
 
     @Volatile
     private var streamer: MoblinkStreamer? = null
+    private val nextTunnelSession = AtomicLong(0)
     private var nsd: NsdManager? = null
     private var registration: NsdManager.RegistrationListener? = null
 
@@ -180,18 +182,25 @@ object MoblinkStreamerController {
             ?: "${Build.MANUFACTURER} ${Build.MODEL}"
 
     /** Upstream `startTunnels`: an SRTLA stream knows its server. Any thread. */
-    fun startTunnels(host: String, port: Int) {
-        streamer?.let { current -> Thread({ current.startTunnels(host, port) }, "moblink-tunnels").apply { isDaemon = true }.start() }
+    fun startTunnels(host: String, port: Int): Long {
+        val session = nextTunnelSession.incrementAndGet()
+        streamer?.let { current ->
+            Thread({ current.startTunnels(host, port, session) }, "moblink-tunnels").apply { isDaemon = true }.start()
+        }
+        return session
     }
 
     /** Upstream `stopTunnels`: the stream ended. Any thread. */
     fun stopTunnels() {
-        streamer?.stopTunnels()
+        val stopGeneration = nextTunnelSession.incrementAndGet()
+        streamer?.stopTunnels(stopGeneration)
     }
 
     /** Upstream `restartTunnel`: a relay path failed, ask it for a new tunnel. Any thread. */
-    fun restartTunnel(relayId: UUID) {
-        streamer?.let { current -> Thread({ current.restartTunnel(relayId) }, "moblink-restart").apply { isDaemon = true }.start() }
+    fun restartTunnel(relayId: UUID, session: Long) {
+        streamer?.let { current ->
+            Thread({ current.restartTunnel(relayId, session) }, "moblink-restart").apply { isDaemon = true }.start()
+        }
     }
 
     private const val STATUS_MILLIS = 10_000L

@@ -351,21 +351,23 @@ class StreamSession(
             executor,
             clock,
             object : SrtStream.Listener {
+                private var moblinkSession = 0L
+
                 override fun onConnected() = handleConnected(eventGeneration)
 
                 override fun onDisconnected(message: String) = handleDisconnected(eventGeneration, message)
 
                 // Upstream moblinkStreamerDestinationAddress: relays tunnel to the SRTLA server.
                 override fun onMoblinkDestinationAddress(host: String, port: Int) {
-                    if (!ending) {
-                        MoblinkStreamerController.startTunnels(host, port)
+                    if (!ending && eventGeneration == generation && !stopped) {
+                        moblinkSession = MoblinkStreamerController.startTunnels(host, port)
                     }
                 }
 
                 // Upstream moblinkStreamerRestartTunnel: a relay path failed, ask it for a new tunnel.
                 override fun onMoblinkRestartTunnel(relayId: UUID) {
-                    if (!ending && eventGeneration == generation && !stopped) {
-                        MoblinkStreamerController.restartTunnel(relayId)
+                    if (!ending && eventGeneration == generation && !stopped && moblinkSession != 0L) {
+                        MoblinkStreamerController.restartTunnel(relayId, moblinkSession)
                     }
                 }
             },
@@ -416,7 +418,7 @@ class StreamSession(
                 networks?.current()?.firstOrNull { it.type == InterfaceType.WIFI },
             )
 
-            override fun removeMoblink(tunnel: MoblinkTunnel) = stream.removeMoblink(tunnel.host, tunnel.port)
+            override fun removeMoblink(tunnel: MoblinkTunnel) = stream.removeMoblink(tunnel.host, tunnel.port, tunnel.relayId)
 
             override fun setConnectionPriorities(priorities: ConnectionPriorities) = stream.setConnectionPriorities(priorities)
 
