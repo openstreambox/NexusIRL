@@ -58,11 +58,11 @@ internal data class RandomAccessEntry(
     val sampleNumber: Int = 1,
 )
 
-/** One fragment entry recorded for building `sidx` (Android seeking) at normal stop. */
+/** One `sidx` entry: a run of fragments that starts on a keyframe. */
 internal data class SegmentIndexEntry(val referencedSize: Long, val subsegmentDuration: Long)
 
-/** Two-phase `sidx` write: sync [bodyBytes] at [bodyOffset] first, then switch [headerBytes] at [headerOffset]. */
-internal data class SidxStagedWrite(val bodyOffset: Long, val bodyBytes: ByteArray, val headerOffset: Long, val headerBytes: ByteArray)
+/** Two-phase `sidx` write: sync [bodyBytes] at [bodyOffset] first, then switch the box type to [typeBytes] at [typeOffset]. */
+internal data class SidxStagedWrite(val bodyOffset: Long, val bodyBytes: ByteArray, val typeOffset: Long, val typeBytes: ByteArray)
 
 /** Init segment bytes together with offsets of duration fields and reserved `sidx` slot. */
 internal data class InitSegment(
@@ -91,7 +91,7 @@ internal object Mp4BoxWriter {
     /** Size in bytes of a version-1 `mehd` box (and its placeholder `free` box). */
     const val MEHD_V1_BOX_SIZE = 20
 
-    /** Default reserved `free` slot right after `moov` for writing global `sidx` v1 at stop (holds 5457 fragments = ~3 h at 2 s). */
+    /** Default reserved `free` slot right after `moov` for writing global `sidx` v1 at stop (holds 5458 entries, ~3 h of 2 s keyframe intervals). */
     const val DEFAULT_SIDX_SLOT_SIZE = 65_536
 
     /** Header size of a version-1 `sidx` box before its 12-byte reference entries. */
@@ -117,8 +117,8 @@ internal object Mp4BoxWriter {
         sidxSlotSize: Int = 0,
     ): InitSegment {
         require(video != null || audio != null) { "At least one track is required" }
-        require(sidxSlotSize == 0 || sidxSlotSize >= SIDX_V1_HEADER_SIZE + SIDX_ENTRY_SIZE + 8) {
-            "sidxSlotSize must be 0 or at least 60 bytes"
+        require(sidxSlotSize == 0 || sidxSlotSize >= SIDX_V1_HEADER_SIZE + SIDX_ENTRY_SIZE) {
+            "sidxSlotSize must be 0 or at least 52 bytes"
         }
         val ftyp = buildFtyp()
         val tracks = buildList {
@@ -150,7 +150,7 @@ internal object Mp4BoxWriter {
         out.writeBytes(ftyp)
         out.writeBytes(moov)
         val sidxSlotOffset = if (sidxSlotSize > 0) {
-            // Keep the sidx slot 8-byte aligned so switching its 8-byte box header never straddles a sector boundary.
+            // Keep the sidx slot 8-byte aligned so switching its four type bytes never straddles a sector boundary.
             val pad = (8 - (out.size % 8)) % 8
             if (pad != 0) {
                 out.writeBytes(box("free") { writeZeroes(pad) })
@@ -175,13 +175,14 @@ internal object Mp4BoxWriter {
     }
 
     /**
-     * Builds a two-phase write for a version-1 `sidx` box plus a trailing 8-byte `free` box header
-     * inside a reserved [slotSize]-byte `free` box directly before the first `moof`.
+     * Builds a two-phase write that turns a reserved [slotSize]-byte `free` box directly before the
+     * first `moof` into a version-1 `sidx` box of exactly the same size.
      *
-     * Phase 1 writes the `sidx` body and trailing `free` header inside the existing `free` box
-     * payload (leaving the outer `[slotSize]["free"]` header intact until synced). Phase 2 switches
-     * the 8-byte `[sidxSize]["sidx"]` header at [slotOffset]. Downscales `sidx.timescale` when any
-     * subsegment duration exceeds uint32 so durations never wrap modulo 2^32.
+     * Phase 1 writes the `sidx` body into the `free` payload. Phase 2 replaces only the four type
+     * bytes. The size field never changes, so wherever a crash cuts the switch, the box still spans
+     * the slot and players step over it to the first `moof`. The unused end of the slot stays inside
+     * the box as zeroes. Downscales `sidx.timescale` when any subsegment duration exceeds uint32 so
+     * durations never wrap modulo 2^32.
      */
     fun buildStagedSidxWriteForSlot(
         slotOffset: Long,
@@ -191,13 +192,10 @@ internal object Mp4BoxWriter {
         entries: List<SegmentIndexEntry>,
         slotSize: Int,
     ): SidxStagedWrite? {
-        if (entries.isEmpty() || slotSize < SIDX_V1_HEADER_SIZE + SIDX_ENTRY_SIZE + 8) return null
-        val maxEntries = (slotSize - 8 - SIDX_V1_HEADER_SIZE) / SIDX_ENTRY_SIZE
-        if (maxEntries <= 0) return null
+        if (entries.isEmpty() || slotSize < SIDX_V1_HEADER_SIZE + SIDX_ENTRY_SIZE) return null
+        val maxEntries = minOf((slotSize - SIDX_V1_HEADER_SIZE) / SIDX_ENTRY_SIZE, 0xFFFF)
         val coalesced = coalesceSidxEntries(entries, maxEntries)
-        val sidxSize = SIDX_V1_HEADER_SIZE + coalesced.size * SIDX_ENTRY_SIZE
-        val remainingFree = slotSize - sidxSize
-        if (remainingFree != 0 && remainingFree < 8) return null
+        if (coalesced.size > maxEntries) return null
 
         val maxDur = coalesced.maxOf { it.subsegmentDuration }
         val (sidxTimescale, scaledEpt, scaledEntries) = if (maxDur > 0xFFFF_FFFFL) {
@@ -218,7 +216,7 @@ internal object Mp4BoxWriter {
             writeUInt32(referenceTrackId.toLong())
             writeUInt32(sidxTimescale)
             writeUInt64(scaledEpt)
-            writeUInt64(remainingFree.toLong()) // bytes from end of sidx across trailing free box to first moof
+            writeUInt64(0L) // first_offset: the first moof directly follows the slot
             writeUInt16(0) // reserved
             writeUInt16(scaledEntries.size)
             for (entry in scaledEntries) {
@@ -227,21 +225,11 @@ internal object Mp4BoxWriter {
                 writeUInt32(0x9000_0000L) // starts_with_SAP=1, SAP_type=1, SAP_delta_time=0
             }
         }
-        val headerBytes = sidx.copyOfRange(0, 8)
-        val bodyBytes = if (remainingFree == 0) {
-            sidx.copyOfRange(8, sidx.size)
-        } else {
-            val out = ByteWriter((sidx.size - 8) + 8)
-            out.writeBytes(sidx.copyOfRange(8, sidx.size))
-            out.writeUInt32(remainingFree.toLong())
-            out.writeUtf8Bytes("free")
-            out.toByteArray()
-        }
         return SidxStagedWrite(
             bodyOffset = slotOffset + 8L,
-            bodyBytes = bodyBytes,
-            headerOffset = slotOffset,
-            headerBytes = headerBytes,
+            bodyBytes = sidx.copyOfRange(8, sidx.size),
+            typeOffset = slotOffset + 4L,
+            typeBytes = sidx.copyOfRange(4, 8),
         )
     }
 
@@ -339,6 +327,15 @@ internal object Mp4BoxWriter {
         }
         return w.toByteArray()
     }
+
+    /**
+     * Empty `free` box written right after the last fragment, before the `sidx` is switched on.
+     *
+     * If the `sidx` reaches exactly to the end of the file or to the `mfra`, FFmpeg takes its entries
+     * for a complete list of fragments and skips every `moof` in between after a seek. One entry here
+     * covers several fragments, so those pictures would be missing.
+     */
+    fun buildIndexEndMarker(): ByteArray = box("free", ByteArray(0))
 
     /** Builds `mfra` (64-bit `tfra` v1 per track + `mfro`) appended at normal stop for instant seeking. */
     fun buildMfra(entriesByTrack: Map<Int, List<RandomAccessEntry>>): ByteArray {
