@@ -328,6 +328,43 @@ class AdaptiveVideoEncoderTest {
         assertEquals(0, host.attached.size)
     }
 
+    /** As when a camera that is slow to open leaves every encoder without frames for the whole hand-over. */
+    @Test
+    fun handoverWithoutAnyFramesDoesNotRuleOutTheSize() {
+        val wanted = VideoSize(284, 160)
+        val host = FakeHost(autoEmitOnAttach = false)
+        val sink = VerifyingSink()
+        val settings = VideoEncoderSettings(width = 1280, height = 720, fps = 30, bitrate = 3_000_000, adaptiveResolution = true)
+        val encoder = AdaptiveVideoEncoder.startForTest(
+            settings = settings,
+            host = host,
+            sizeLimits = null,
+            sink = sink,
+            cutoverTimeoutMs = 1_100,
+            initialRetryBackoffNanos = 200_000_000,
+        )
+        assertNotNull(encoder)
+
+        encoder.setBitrate(50_000)
+        encoder.onFrameTimestamp(10_000_000_000L)
+        assertTrue(waitUntil { host.attached.any { it.width == wanted.width } })
+        assertTrue(waitUntil { host.createdEncoders.first { it.width == wanted.width }.released })
+
+        // Frames again: the wanted size is tried once more and taken.
+        var time = 13_000_000_000L
+        assertTrue(
+            waitUntil(6_000) {
+                time += 33_333_333
+                host.pumpFrame(time)
+                encoder.currentSize == wanted
+            },
+            "sizes tried: ${host.createdSizes}",
+        )
+        assertTrue(sink.violations.isEmpty(), "Sink violations: ${sink.violations}")
+        encoder.stop()
+        assertEquals(0, host.liveCodecs.get())
+    }
+
     @Test
     fun lateKeyFrameAfterRollbackNeverCutsOver() {
         val silent160 = VideoSize(284, 160)

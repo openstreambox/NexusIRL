@@ -421,7 +421,7 @@ class AdaptiveVideoEncoder private constructor(
                         null
                     } else {
                         val now = clock.nanoTime()
-                        recordSizeFailureLocked(target, now, handover == SwitchableVideoSink.Handover.LATE)
+                        recordSizeFailureLocked(target, now, onlyTiming = handover != SwitchableVideoSink.Handover.NOT_READY)
                         resolveSizeLocked(target, now)?.takeIf { it != target && it != currentSize }
                     }
                 }

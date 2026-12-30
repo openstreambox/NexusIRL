@@ -39,6 +39,9 @@ class SwitchableVideoSink(
 
         /** The replacement works, but none of its key frames came in time. */
         LATE,
+
+        /** The live encoder went without frames for long as well, which says nothing about the replacement. */
+        NO_FRAMES,
     }
 
     /** Output of the live encoder waiting for the hand-over to be decided. */
@@ -62,6 +65,8 @@ class SwitchableVideoSink(
     private val held = ArrayDeque<Held>()
     private var holding = false
     private var holdNanos = HOLD_NANOS
+    private var lastLiveNanos = 0L
+    private var longestPauseNanos = 0L
     private var stopped = false
 
     /** Returns a [MediaSink] bound to [generation] (must increase for each new encoder). */
@@ -89,6 +94,8 @@ class SwitchableVideoSink(
         if (!stopped) {
             holding = true
             holdNanos = HOLD_NANOS
+            lastLiveNanos = clock.nanoTime()
+            longestPauseNanos = 0
         }
     }
 
@@ -108,11 +115,14 @@ class SwitchableVideoSink(
         }
         abandonedGenerations.add(generation)
         val candidate = candidates.remove(generation)
+        if (holding) {
+            notePauseLocked()
+        }
         endHoldLocked()
-        if (candidate != null && candidate.hadKeyFrame && candidate.parameterSets.isComplete) {
-            Handover.LATE
-        } else {
-            Handover.NOT_READY
+        when {
+            candidate != null && candidate.hadKeyFrame && candidate.parameterSets.isComplete -> Handover.LATE
+            longestPauseNanos >= LONG_PAUSE_NANOS -> Handover.NO_FRAMES
+            else -> Handover.NOT_READY
         }
     }
 
@@ -235,11 +245,20 @@ class SwitchableVideoSink(
     private fun emitLocked(ptsUs: Long?, write: () -> Unit) {
         val item = Held(clock.nanoTime(), ptsUs, write)
         if (holding) {
+            if (ptsUs != null) {
+                notePauseLocked()
+            }
             held.addLast(item)
             releaseOverdueLocked()
         } else {
             writeLocked(item)
         }
+    }
+
+    private fun notePauseLocked() {
+        val now = clock.nanoTime()
+        longestPauseNanos = maxOf(longestPauseNanos, now - lastLiveNanos)
+        lastLiveNanos = now
     }
 
     private fun releaseOverdueLocked() {
@@ -283,6 +302,9 @@ class SwitchableVideoSink(
 
         /** For encoders slower than that; more would eat into the receiver's buffer. */
         const val MAX_HOLD_NANOS = 500_000_000L
+
+        /** Pause in the live encoder's output, as while a camera is slow to open, that ends without a verdict. */
+        const val LONG_PAUSE_NANOS = 1_000_000_000L
 
         const val KEY_FRAME_REQUEST_INTERVAL_NANOS = 250_000_000L
     }
