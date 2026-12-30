@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import io.github.mesmerize08.nexusirl.chat.ChatController
 import io.github.mesmerize08.nexusirl.diagnostics.Diagnostics
+import io.github.mesmerize08.nexusirl.ingest.IngestController
 import io.github.mesmerize08.nexusirl.location.LocationController
 import io.github.mesmerize08.nexusirl.media.pipeline.VideoEncoderSettings
 import io.github.mesmerize08.nexusirl.moblink.MoblinkController
@@ -91,6 +92,7 @@ import io.github.mesmerize08.nexusirl.ui.QuickButtonsScreen
 import io.github.mesmerize08.nexusirl.ui.RemoteAssistantScreen
 import io.github.mesmerize08.nexusirl.ui.RemoteControlScreen
 import io.github.mesmerize08.nexusirl.ui.RemoteImportDialog
+import io.github.mesmerize08.nexusirl.ui.RtmpServerScreen
 import io.github.mesmerize08.nexusirl.ui.SceneEditorScreen
 import io.github.mesmerize08.nexusirl.ui.ScenePicker
 import io.github.mesmerize08.nexusirl.ui.ScenesScreen
@@ -135,6 +137,7 @@ class MainActivity : ComponentActivity() {
         MoblinkStreamerController.start(this)
         ObsController.start(this)
         Microphones.start(this)
+        IngestController.start(this)
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 // Android 15+ draws edge to edge: keep content clear of the system bars, the camera
@@ -327,6 +330,8 @@ private sealed interface Screen {
 
     data object Obs : Screen
 
+    data object RtmpServer : Screen
+
     data class ConnectionPriorities(val streamId: UUID) : Screen
 }
 
@@ -439,12 +444,14 @@ private fun App(linkSession: SettingsLinkSession) {
             onMoblink = { screen = Screen.Moblink },
             onRemoteAssistant = { screen = Screen.RemoteAssistant },
             onObs = { screen = Screen.Obs },
+            onRtmpServer = { screen = Screen.RtmpServer },
             onConnectionPriorities = { store.current.selectedStream?.let { screen = Screen.ConnectionPriorities(it.id) } },
         )
         Screen.RemoteAssistant -> RemoteAssistantScreen(store, onBack = { screen = Screen.Main })
         Screen.Moblink -> MoblinkScreen(store, onBack = { screen = Screen.Main })
         is Screen.ConnectionPriorities -> ConnectionPrioritiesScreen(store, current.streamId, onBack = { screen = Screen.Main })
         Screen.Obs -> ObsScreen(store, onEditStream = { screen = Screen.EditStream(it) }, onBack = { screen = Screen.Main })
+        Screen.RtmpServer -> RtmpServerScreen(store, onBack = { screen = Screen.Main })
         Screen.RemoteControl -> RemoteControlScreen(store, onBack = { screen = Screen.Main })
         Screen.Location -> LocationScreen(store, onBack = { screen = Screen.Main })
         Screen.QuickButtons -> QuickButtonsScreen(store, onBack = { screen = Screen.Main })
@@ -493,6 +500,7 @@ private fun MainScreen(
     onMoblink: () -> Unit,
     onRemoteAssistant: () -> Unit,
     onObs: () -> Unit,
+    onRtmpServer: () -> Unit,
     onConnectionPriorities: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -594,6 +602,7 @@ private fun MainScreen(
         TextButton(onClick = onRemoteControl) { Text(stringResource(R.string.remote_control)) }
         TextButton(onClick = onMoblink) { Text(stringResource(R.string.moblink)) }
         TextButton(onClick = onRemoteAssistant) { Text(stringResource(R.string.remote_assistant)) }
+        TextButton(onClick = onRtmpServer) { Text(stringResource(R.string.rtmp_server)) }
         Text(stringResource(R.string.attribution), style = MaterialTheme.typography.bodySmall)
         TextButton(onClick = { showLicenses = true }) {
             Text(stringResource(R.string.open_source_licenses))

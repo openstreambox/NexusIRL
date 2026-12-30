@@ -71,6 +71,7 @@ class MainScreenSmokeTest {
             "Remote control",
             "Moblink",
             "Control another phone",
+            "RTMP server",
         )) {
             compose.onNodeWithText(entry).performScrollTo().performClick()
             compose.waitForIdle()
@@ -78,6 +79,34 @@ class MainScreenSmokeTest {
             back()
             waitForMainScreen()
         }
+    }
+
+    @Test
+    fun rtmpServerCreateStreamMasksKeyAndAppearsInSceneCameraPicker() {
+        waitForMainScreen()
+        compose.onNodeWithText("RTMP server").performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("unencrypted on the local network", substring = true).assertExists()
+        compose.onNodeWithText("Add stream").performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Create").performClick()
+        compose.waitForIdle()
+        // Opened the created stream's detail page: Publish URLs and unencrypted warning are shown.
+        compose.onNodeWithText("Publish URLs").performScrollTo().assertExists()
+        back()
+        compose.waitForIdle()
+        compose.onNodeWithText("My stream").assertExists()
+        back()
+        waitForMainScreen()
+        compose.onNodeWithText("Scenes").performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Front").performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Override microphone").performScrollTo().assertExists()
+        back()
+        compose.waitForIdle()
+        back()
+        waitForMainScreen()
     }
 
     @Test

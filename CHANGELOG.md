@@ -6,6 +6,13 @@ and versions follow [Semantic Versioning](https://semver.org) (0.x: anything may
 ## [Unreleased]
 
 ### Added
+- RTMP server ingest, as in Moblin (RTMP server): receive H.264/HEVC video and AAC audio over
+  Wi-Fi or hotspot from an action camera, drone or second phone, pick any configured RTMP stream
+  as a scene's camera (releasing the built-in camera while selected) or as a network microphone
+  (manually, via auto-switch, or through a scene's microphone override), see a status badge while
+  the server runs and status in remote control (`topRight.rtmpServer`), and copy Wi-Fi publish
+  URLs. Off by default and never enabled by settings imports; keys stay in encrypted storage and
+  are never logged.
 - The desktop SRTLA receiver accepts `--bind ADDRESS`. Use `--bind 127.0.0.1` for local tests.
 - `moblin://` setup links can also set up remote control, after a separate confirmation.
 
