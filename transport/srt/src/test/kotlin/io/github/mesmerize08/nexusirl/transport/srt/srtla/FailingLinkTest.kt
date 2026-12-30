@@ -176,6 +176,23 @@ class FailingLinkTest {
     }
 
     @Test
+    fun aNetworkThatGoesAwayDuringTheWaitIsNotOpenedAgain() {
+        links.broken.add("wlan0")
+        val client = client(passThrough = false, wifi, cellular)
+        run(100)
+        assertEquals(1, links.opens("wlan0"))
+        client.setInterfaces(listOf(cellular))
+        // The second attempt was due at 500 ms.
+        run(5_000)
+        assertEquals(1, links.opens("wlan0"))
+        assertEquals(listOf<String?>("rmnet0"), links.open.toList())
+        assertEquals(1, links.opens("rmnet0"))
+        assertEquals(null, links.closes["rmnet0"])
+        assertEquals(1, events.ready)
+        assertEquals(emptyList(), events.errors.toList())
+    }
+
+    @Test
     fun aFailingNetworkLeavesTheWorkingOneAlone() {
         links.broken.add("wlan0")
         client(passThrough = false, wifi, cellular).also { client ->
